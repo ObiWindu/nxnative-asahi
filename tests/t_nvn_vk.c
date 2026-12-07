@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 
 extern void *dm_nvn_test_lookup(const char *name);
 #define NVNF(name) ((NVNT_##name)dm_nvn_test_lookup(#name))
@@ -103,6 +104,39 @@ int main(void) {
           "NVN clear reached the guest texture corner: %u %u %u %u", px[0], px[1], px[2], px[3]);
     CHECK(mid[0] > 240 && mid[1] < 16 && mid[2] < 16 && mid[3] > 240,
           "NVN draw reached the guest texture center: %u %u %u %u", mid[0], mid[1], mid[2], mid[3]);
+    NVNsync sync;
+    CHECK(NVNF(nvnSyncInitialize)(&sync, &dev), "sync initializes");
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferSetViewport)(&cb, 0, 0, 64, 64);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    NVNF(nvnQueueFenceSync)(&q, &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNsyncWaitResult result = NVNF(nvnSyncWait)(&sync, 1000000000ull);
+    CHECK(result == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED ||
+          result == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED, "a state-only list completes its fence");
+    NVNF(nvnSyncFinalize)(&sync);
+
+    NVNeventBuilder eb;
+    NVNevent event;
+    NVNF(nvnEventBuilderSetDefaults)(&eb);
+    NVNF(nvnEventBuilderSetStorage)(&eb, &pool, 0x9000);
+    CHECK(NVNF(nvnEventInitialize)(&event, &eb), "event initializes");
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    for (unsigned i = 0; i < 70; i++)
+        NVNF(nvnCommandBufferSignalEvent)(&cb, &event, NVN_EVENT_SIGNAL_MODE_ADD,
+                                         NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 1);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    // The CPU can read the pool without calling into the graphics backend.
+    uint32_t value = 0;
+    for (unsigned i = 0; i < 1000; i++) {
+        value = __atomic_load_n((uint32_t *)(storage + 0x9000), __ATOMIC_ACQUIRE);
+        if (value == 70) break;
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    CHECK(value == 70, "signal-only list posts all 70 events without a GPU wait (got %u)", value);
+    NVNF(nvnQueueFinish)(&q);
+    NVNF(nvnEventFinalize)(&event);
     printf("\n%s (%d failure%s)\n", g_fail ? "NVN VK TEST FAILED" : "NVN VK TEST PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

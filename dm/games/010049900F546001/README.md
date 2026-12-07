@@ -6,7 +6,7 @@ Nintendo's N64 layer ("EmuAppNX64") on the Japanese Shindou ROM with English tex
 
 - the MIPS code is recompiled to arm64 in an NRO (`rom/Stardust_JP/05_UNSMJ3.002.nro`), which the game loads with `nn::ro`;
 - a precompiled block list goes through a JIT plugin (`nro/EmuSystemJITPlugin.nro`) under `nn::jit`, 14 MB of code at boot, and a few blocks are compiled in play;
-- it renders with Vulkan ([`hle_vk.m`](../../gfx/vk/hle_vk.m)).
+- it renders with Vulkan.
 
 Tested on the Mac: the Mario head, the file select, a new file through Peach's letter and Lakitu to the castle grounds, walking to the castle, at 30 fps; 0.64 GB resident there. The pause page and Return to title selection work.
 

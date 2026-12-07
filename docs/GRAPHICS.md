@@ -161,9 +161,8 @@ cost; a GPU-native indirect path remains future performance work.
 
 ## Path C: OpenGL titles
 
-The macOS GL layer (`dm/gfx/gl/hle_gl.m`) translates NVIDIA desktop GL to Metal.
-On Linux the equivalent is a native EGL/OpenGL context over Mesa's Asahi GL
-driver. This is lower priority than Vulkan and is not in the current build.
+Guest OpenGL titles lack a runtime backend. The Asahi build supports NVN
+translation and direct guest Vulkan forwarding.
 
 ## Presentation and pacing
 

@@ -1549,7 +1549,7 @@ def provisional_modules(g, exe_dir, nros):
     return set_keys(g, {'modules': (' '.join(mods), f'the NROs the game loads at run time import from {why}, which main does not')} if add else {}, 'After the NRO collection', edit=row)
 
 
-def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
+def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, boot_nro=None):
     """patch_nso.py on every code module (each writes its own <module>.* files, all the same build_src.sha256 line), each with its log, as many at once as the Mac has cores.
     The modules are the profile's and the NROs the game registers (collect_nros; nro.tsv beside them lists those); a provisional profile first gets the subsdks those NROs import from, and its build row every module it lists (provisional_modules).
     Reused when the modules, patch_nso.py (with nso.py, nso_code.py, nso_asm.py and the selected profile's function rules / the patch files of their builds), its switches and capstone are as at the
@@ -1574,7 +1574,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
                       {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME', 'DM_REWRITE_PLATFORM')}, own)
     if all((out / f'{m}.patched.bin').is_file() for m in names) and reused(kf, key) is not None:
         PROG.end(f'{", ".join(mods)}{f" and {len(nros)} NROs" if nros else ""}, reused (inputs unchanged)')
-        return capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional)
+        return capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional, boot_nro)
     tmp = out.with_name(out.name + '.partial'); rmtree(tmp); tmp.mkdir(parents=True); logs.mkdir(parents=True, exist_ok=True)
     if manifest.is_file(): shutil.copyfile(manifest, tmp / 'nro.tsv')   # refused-only manifests preserve the game's offline registration path too
     PROG.set(step=', '.join(mods) + (f' and {len(nros)} NROs' if nros else ''), done=0, total=len(names), unit='modules')
@@ -1600,13 +1600,13 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
         for f in logf.values(): f.close()
     rmtree(kf); swap_in(tmp, out); kf.write_text(f'{key}\n')
     PROG.end(', '.join(mods) + (f' and {len(nros)} NROs' if nros else ''))
-    return capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional)
+    return capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional, boot_nro)
 
 
 NRO_CAPTURE_SECS = 120   # Mario Tennis Fever's boot stub decodes its 24.7 MB NRO in under a second, with a cold file cache far less than this
 
 
-def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
+def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional, boot_nro):
     """An NRO its NRR registers and no file holds (nro_collect.py's missing.tsv): the game decodes it at run time, so boot the rewritten modules with DM_NRO_CAPTURE (dm/host/hle_ro.c), which writes the image
     of the first LoadModule the host has no rewritten copy of, by its SHA-256, and ends the run. That image joins the collected NROs, kept for the next build as they are, and the rewrite runs again with it.
     Mario Tennis Fever: main is a boot stub, and the game's code is one NRO in main's data segment. Returns the profile"""
@@ -1614,16 +1614,21 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     if not missing.is_file(): return g
     want = dict(l.split('\t') for l in missing.read_text().splitlines() if l)
     if not want: return g
-    PROG.add(2); PROG.stage('NRO capture', step='building the Mac host')   # and the rewrite again
+    PROG.add(2); PROG.stage('NRO capture', step='preparing the host')   # and the rewrite again
     work = out.parent
-    host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
     cap, rd, log = nro_dir / 'capture.partial', work / 'tmp/nro_run', logs / 'nro_capture.log'
     rmtree(cap); rmtree(rd); cap.mkdir(parents=True)
     for d in ('save', 'temp'): (rd / d).mkdir(parents=True)
     PROG.set(step='booting the game')
-    say(f'{len(want)} registered NRO(s) in no file: booting the game in the Mac host to capture what it decodes at run time')
+    say(f'{len(want)} registered NRO(s) in no file: booting the game to capture what it decodes at run time')
     henv = dict(env, DM_ROMFS=str(rfs.source(exe_dir.parent)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NRO_CAPTURE=str(cap))
-    boot_mac(host, out, henv, rd, log, NRO_CAPTURE_SECS, lambda: any(cap.glob('*.nro')))
+    def done():
+        return any(cap.glob('*.nro'))
+    if boot_nro is None:
+        host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+        boot_mac(host, out, henv, rd, log, NRO_CAPTURE_SECS, done)
+    else:
+        boot_nro(g, henv, rd, log, NRO_CAPTURE_SECS, done)
     got = sorted(cap.glob('*.nro'))
     if not got or got[0].stem not in want:
         PROG.end(ok=False)
@@ -1638,7 +1643,7 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     missing.write_text(''.join(f'{h}\t{n}\n' for h, n in want.items()))
     rmtree(cap); rmtree(rd)
     PROG.end(f'{name}, {(nro_dir / f"{name}.nro").stat().st_size / 2**20:.1f} MB')
-    return rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
+    return rewrite(py, repo, exe_dir, out, env, logs, g, provisional, boot_nro)
 
 
 def captured_nros(patched):   # the folder of the NROs of a build that captured some (capture_nro): the shader split reads them, as it reads main, and the file table of Camelot's archive is in one

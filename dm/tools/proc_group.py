@@ -1,4 +1,4 @@
-"""A subprocess in a process group of its own, which the caller owns with every process it starts (the NSP script's run, regress.py's run_heavy).
+"""A subprocess in a process group of its own, which the caller owns with every process it starts (the game-preparation script's run).
 
 The caller's interrupt does not reach that group by itself: Spyder's interrupt goes to its kernel alone, a front end's SIGTERM to the script alone, and a terminal's Ctrl-C to
 the terminal's foreground group, which this group is not in (a session of its own: no signal from the terminal reaches it, and a member that reads the terminal fails at once
@@ -12,46 +12,35 @@ instead of stopping on SIGTTIN). So the group is stopped here:
 
 A process that leaves the group itself (setsid, setpgid) is out of reach of group supervision: it is not listed, signalled or waited for (only a holder of the output is
 seen, by lines(), and fails the step unnamed)."""
-import codecs, ctypes, io, locale, os, selectors, signal, subprocess, sys, time
+import codecs, io, locale, os, selectors, signal, subprocess, sys, time
 
 GRACE = 5.0   # seconds the group has to end after the stopping signal, before SIGKILL
 DRAIN = 5.0   # seconds members may outlive the direct child's normal exit
-REAP = 2.0    # seconds for the killed members to go (launchd reaps the orphans among them)
+REAP = 2.0    # seconds for the killed members to go (the system reaps orphaned descendants)
 TICK = 0.05   # seconds between looks at the group while waiting for it to end
 
-_libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True) if sys.platform == 'darwin' else None
-if _libproc is not None:
-    _libproc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
-    _libproc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
-
-
 def members(pgid):
-    """[(pid, name)] of the live processes in process group pgid; zombies are not members (they write nothing; the caller or launchd reaps them)"""
-    if _libproc is None:   # Linux: /proc/<pid>/stat, field 5 is the process group
-        out = []
-        try: names = os.listdir('/proc')
-        except OSError: return []
-        for name in names:
-            if not name.isdigit(): continue
-            try: stat = open(f'/proc/{name}/stat', errors='replace').read()
-            except OSError: continue
-            close = stat.rfind(')')
-            if close < 0: continue
-            fields = stat[close + 2:].split()
-            if len(fields) < 3 or fields[0] == 'Z': continue
-            try: pg = int(fields[2])
-            except ValueError: continue
-            if pg == pgid: out.append((int(name), stat[stat.find('(') + 1:close]))
+    """Return (pid, name) for each live process in the group."""
+    out = []
+    group = str(pgid)
+    try:
+        names = os.listdir('/proc')
+    except OSError:
         return out
-    buf = (ctypes.c_int * 1024)()
-    n = _libproc.proc_listpids(2, pgid, buf, ctypes.sizeof(buf)) // ctypes.sizeof(ctypes.c_int)   # PROC_PGRP_ONLY
-    out, info = [], ctypes.create_string_buffer(136)   # struct proc_bsdinfo
-    for pid in buf[:max(n, 0)]:
-        if pid <= 0: continue
-        if _libproc.proc_pidinfo(pid, 3, 0, info, 136) != 136: continue   # PROC_PIDTBSDINFO; fails for a zombie or a process gone meanwhile
-        status, pg = int.from_bytes(info.raw[4:8], 'little'), int.from_bytes(info.raw[100:104], 'little')
-        if status == 5 or pg != pgid: continue   # SZOMB; a pid reused outside the group
-        out.append((pid, info.raw[64:96].split(b'\0')[0].decode(errors='replace') or info.raw[48:64].split(b'\0')[0].decode(errors='replace')))
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f'/proc/{name}/stat', errors='replace') as source:
+                stat = source.read()
+        except OSError:
+            continue
+        close = stat.rfind(')')
+        if close < 0:
+            continue
+        fields = stat[close + 2:].split()
+        if len(fields) >= 3 and fields[0] != 'Z' and fields[2] == group:
+            out.append((int(name), stat[stat.find('(') + 1:close]))
     return out
 
 
@@ -79,7 +68,7 @@ class Group:
     def _signal(self, sig):
         if self.p.returncode is not None and not members(self.pgid): return   # its leader reaped and its members gone: the number may be another group's now
         try: os.killpg(self.pgid, sig)
-        except (ProcessLookupError, PermissionError): pass   # every member gone, or only zombies left (macOS answers EPERM for those)
+        except (ProcessLookupError, PermissionError): pass   # the group disappeared or was replaced
 
     def pause(self): self._signal(signal.SIGSTOP); self.paused = True
 

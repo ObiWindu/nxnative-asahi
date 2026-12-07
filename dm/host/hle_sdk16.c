@@ -10,6 +10,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef NXNATIVE_FONTCONFIG
+#include <fontconfig/fontconfig.h>
+#endif
+
 // ---------- oe ----------
 HLE_FORCE("_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE", "CPU boost mode; the host does not scale clocks", void, h_oe_CpuBoost, int m) { (void)m; }
 // DisplayVersion = char[16] (the application's display version): the value from that version's control data (NACP), chosen by main's build ID (the game profile's build rows); unknown builds get 1.0.0
@@ -82,6 +86,31 @@ static font_t font_open(const char *path, const char *file) {   // path (an over
     if (f.p) LOG("shared font (%s): %s (%zu bytes, BFTTF 'decrypted' header + TTF as is)", file ? file : "fallback", path, f.n - 8);
     return f;
 }
+#ifdef NXNATIVE_FONTCONFIG
+static font_t font_open_system(void) {
+    font_t font = {0};
+    FcPattern *pattern = FcNameParse((const FcChar8 *)"sans-serif");
+    if (!pattern) return font;
+    FcConfigSubstitute(NULL, pattern, FcMatchPattern);
+    FcDefaultSubstitute(pattern);
+    FcPatternAddString(pattern, FC_FONTFORMAT, (const FcChar8 *)"TrueType");
+    FcPatternAddBool(pattern, FC_VARIABLE, FcFalse);
+    FcResult result;
+    FcPattern *match = FcFontMatch(NULL, pattern, &result);
+    FcPatternDestroy(pattern);
+    if (!match) return font;
+    FcChar8 *path;
+    int index;
+    if (FcPatternGetInteger(match, FC_INDEX, 0, &index) == FcResultMatch && index == 0 &&
+        FcPatternGetString(match, FC_FILE, 0, &path) == FcResultMatch) {
+        size_t length = strlen((const char *)path);
+        if (length >= 4 && !strcasecmp((const char *)path + length - 4, ".ttf"))
+            font = font_open((const char *)path, NULL);
+    }
+    FcPatternDestroy(match);
+    return font;
+}
+#endif
 static pthread_mutex_t font_mu = PTHREAD_MUTEX_INITIALIZER;
 #define FONT_TYPES 6
 static const char *const font_file[FONT_TYPES] = {"standard.ttf", "chinese_simplified.ttf", "chinese_simplified_ext.ttf", "chinese_traditional.ttf", "korean.ttf", "nintendo_ext.ttf"};
@@ -95,8 +124,12 @@ static font_t font_open_type(int type) {   // font_mu held; an empty font_t: the
     const char *one = getenv("DM_SHARED_FONT");   // one font for types 0-4
     if (type) return one && *one ? (font_t){0} : font_open(NULL, font_file[type]);
     font_t f = font_open(one, font_file[0]);
+#ifdef NXNATIVE_FONTCONFIG
+    if (!f.p && (!one || !*one)) f = font_open_system();
+#elif !defined(__linux__)
     if (!f.p && (f = font_open("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", NULL)).p)
         LOG("[YELLOW] no standard.ttf in DM_FONT_DIR: the shared fonts are macOS's Arial Unicode as it is, which some games' font engines cannot load (dm/tools/make_shared_fonts.py makes the set)");
+#endif
     if (!f.p) LOG("[RED] cannot open the standard shared font (DM_FONT_DIR with dm/tools/make_shared_fonts.py's fonts, or DM_SHARED_FONT naming a TTF)");
     return f;
 }

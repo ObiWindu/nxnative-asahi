@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-# C and Objective-C lint of dm/host and dm/gfx for a local check (CI does not run it). Two commands:
-#   compdb  writes the compile database dm/host/gen/compile_commands.json from dry runs of the Makefiles (make -n -B): the host (dm/host), the texture tests (dm/gfx/tex/tests),
-#           every graphics test (dm/gfx/tests), the host tests (dm/host/tests) and the Metal sample (dm/gfx/metal), all for one profile (--game, default GAME or Super Mario Bros. Wonder).
-#           A source compiled by several of them keeps the first command (the host's). Third-party sources (dm/third_party) are left out.
+# Local clang-tidy check for the Asahi host and graphics code. Two commands:
+#   compdb  exports the profile build's CMake compile database, filtered to C sources.
 #   tidy    runs clang-tidy (the checks in .clang-tidy) on every source of the database and counts its findings per file and check, without line numbers, so that moving code does not
 #           change them. The counts are a ratchet, as dm/tools/lint_python.py's: more findings than dm/tools/lint_c_baseline.tsv lists for a file and check fail (a new one), and so
 #           do fewer (a fixed finding still listed: run --update). So the baseline only shrinks:
@@ -13,19 +11,17 @@
 #           --report FILE writes every finding with its line. Sources named on the command line are checked alone: quicker while fixing, but such a run does not report fixed
 #           findings (a file's findings also come from the sources including it).
 # Under GitHub Actions, tidy also writes to the job summary.
-# LLVM's clang-tidy is needed (Apple's toolchain has none): LLVM=<folder with bin/> (a release from github.com/llvm/llvm-project), else Homebrew's llvm@23 or llvm, else PATH.
-# The baseline names the LLVM it was made with; another major version finds other things, and tidy says so. `--against` reads the LLVM pin from the upstream
-# `.github/workflows/lint-c.yml`, which this Asahi fork no longer carries.
+# Use clang-tidy from PATH or set LLVM to a release directory containing bin/clang-tidy.
+# The baseline names its LLVM version. When the workflow has an LLVM pin, --against uses it to detect upgrades.
 # Usage: lint_c.py compdb [--game ID] | tidy [--update | --rebaseline] [--against REV] [--report FILE] [-j N] [FILE...]
-import argparse, collections, concurrent.futures, json, os, pathlib, re, shlex, shutil, subprocess, sys
+import argparse, collections, concurrent.futures, json, os, pathlib, re, shutil, subprocess, sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 DB_DIR = REPO / 'dm' / 'host' / 'gen'
 BASELINE = REPO / 'dm' / 'tools' / 'lint_c_baseline.tsv'
 WORKFLOW = '.github/workflows/lint-c.yml'
-LINT_DIRS = ('dm/host', 'dm/gfx')
+LINT_DIRS = ('dm/host/', 'dm/gfx/', 'src/')
 SKIP = ('dm/third_party/', 'dm/host/gen/', 'dm/gfx/nvn/include/')   # third-party code, generated headers, the NVN API header
-SOURCES = ('.c', '.m', '.mm', '.cpp')
 DEFAULT_GAME = '010015100B514000'
 
 def llvm_tool(name):
@@ -33,12 +29,9 @@ def llvm_tool(name):
         p = pathlib.Path(os.environ['LLVM']) / 'bin' / name
         if p.exists(): return str(p)
         sys.exit(f'{p} not found (LLVM={os.environ["LLVM"]})')
-    for f in ('llvm@23', 'llvm') if shutil.which('brew') else ():
-        r = subprocess.run(['brew', '--prefix', f], capture_output=True, text=True)
-        p = pathlib.Path(r.stdout.strip()) / 'bin' / name
-        if r.returncode == 0 and p.exists(): return str(p)
-    if shutil.which(name): return shutil.which(name)
-    sys.exit(f'{name} not found: set LLVM=<LLVM folder> or brew install llvm@23')
+    if path := shutil.which(name):
+        return path
+    sys.exit(f'{name} not found: install it or set LLVM=<LLVM folder>')
 
 def rel(p):
     try: return pathlib.Path(p).resolve().relative_to(REPO).as_posix()
@@ -48,54 +41,22 @@ def linted(r):
     return r is not None and r.startswith(LINT_DIRS) and not r.startswith(SKIP)
 
 # ---------- compile database ----------
-def make_targets(d):
-    # every t_* target of a test Makefile (the graphics and host tests), without the sanitizer variants (their sources are the plain tests')
-    ts = re.findall(r'^(t_[a-z0-9_]+):', (REPO / d / 'Makefile').read_text(), re.M)
-    return sorted({t for t in ts if not re.search(r'tsan|asan|sanitize', t)})
-
-def dry_run(d, targets, game):
-    r = subprocess.run(['make', '-n', '-B', '-k', '-w', f'GAME={game}', *targets], cwd=REPO / d, capture_output=True, text=True)
-    dirs, out = [REPO / d], []   # make -w names the folder each recursive make enters and leaves
-    for line in r.stdout.split('\n'):
-        m = re.match(r"make(?:\[\d+\])?: (Entering|Leaving) directory [`']([^']+)'", line)
-        if m:
-            if m.group(1) == 'Entering': dirs.append(pathlib.Path(m.group(2)))
-            elif len(dirs) > 1: dirs.pop()
-            continue
-        out.append((dirs[-1], line))
-    return out
-
-def entries(cwd, line, sysroot):
-    try: argv = shlex.split(line)
-    except ValueError: return []
-    if not argv or os.path.basename(argv[0]) not in ('clang', 'cc', 'clang++', 'gcc'): return []
-    flags, srcs, i = [], [], 1
-    while i < len(argv):
-        a = argv[i]
-        if a in ('-o', '-framework', '-MF', '-MT', '-arch'): i += 2; continue
-        if a in ('-c', '-Werror', '-MMD', '-MD', '-MP') or a.startswith(('-fsanitize', '-l', '-L', '-Wl,')): i += 1; continue   # -MMD -MP: dm/host's dependency files
-        if a.startswith('-'):
-            flags.append(a)
-            if a in ('-I', '-D', '-include', '-isystem', '-x', '-isysroot', '-iquote'): flags.append(argv[i + 1]); i += 1
-        elif a.endswith(SOURCES): srcs.append(a)
-        i += 1
-    if sysroot and '-isysroot' not in flags: flags = ['-isysroot', sysroot] + flags
-    return [{'directory': str(cwd), 'file': str((cwd / s).resolve()), 'arguments': ['clang', *flags, '-c', str((cwd / s).resolve())]} for s in srcs]
-
 def compdb(game):
-    # the profile header, the host's shaders (host_msl_gen.h) and dmsh_chain.h must exist for the sources to parse: make writes the first two (game_profile, host_msl), the third is committed
-    subprocess.run(['make', '-s', '-C', str(REPO / 'dm/host'), f'GAME={game}', 'game_profile', 'host_msl'], check=True)
-    sysroot = subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True, text=True).stdout.strip() if sys.platform == 'darwin' else ''
-    runs = [('dm/host', ['dmhost']), ('dm/gfx/tex/tests', make_targets('dm/gfx/tex/tests')), ('dm/gfx/tests', make_targets('dm/gfx/tests')),
-            ('dm/host/tests', make_targets('dm/host/tests')), ('dm/gfx/metal', ['all'])]
-    db = merge_entries(e for d, targets in runs for cwd, line in dry_run(d, targets, game) for e in entries(cwd, line, sysroot))
-    DB_DIR.mkdir(parents=True, exist_ok=True)
+    build = DB_DIR / 'asahi'
+    subprocess.run(['cmake', '-S', str(REPO), '-B', str(build), '-G', 'Ninja',
+                    '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
+                    '-DNXNATIVE_BUILD_TESTS=ON', '-DNXNATIVE_BUILD_HOST=ON',
+                    f'-DNXNATIVE_GAME={game}'], check=True)
+    subprocess.run(['cmake', '--build', str(build), '--target', 'game_profile'], check=True)
+    commands = json.loads((build / 'compile_commands.json').read_text())
+    db = merge_entries(entry for entry in commands if entry['file'].endswith('.c'))
     (DB_DIR / 'compile_commands.json').write_text(json.dumps(db, indent=1) + '\n')
     print(f'{DB_DIR.relative_to(REPO)}/compile_commands.json: {len(db)} sources')
     return db
 
+
 def merge_entries(es):
-    # one entry per linted source, the first command that compiles it (the runs go host first), sorted by file
+    # Keep the first compilation command per source and sort by file.
     db, seen = [], set()
     for e in es:
         r = rel(e['file'])
@@ -176,9 +137,10 @@ def against(rev, base):
     # the baseline may not gain entries or counts over REV's, unless LLVM_VERSION was raised since (a new LLVM finds other things: --rebaseline)
     old = git('show', f'{rev}:{BASELINE.relative_to(REPO).as_posix()}')
     if old.returncode: print(f'lint_c: no baseline at {rev}: nothing to compare'); return 0
-    before, after = llvm_pin(git('show', f'{rev}:{WORKFLOW}').stdout), llvm_pin((REPO / WORKFLOW).read_text())
-    if after is None: print(f'[RED] lint_c: no LLVM_VERSION in {WORKFLOW}'); return 1
-    if before is not None and after > before: print(f'lint_c: LLVM_VERSION raised since {rev}: the baseline may be rewritten'); return 0
+    workflow = REPO / WORKFLOW
+    before = llvm_pin(git('show', f'{rev}:{WORKFLOW}').stdout)
+    after = llvm_pin(workflow.read_text()) if workflow.is_file() else None
+    if before is not None and after is not None and after > before: print(f'lint_c: LLVM_VERSION raised since {rev}: the baseline may be rewritten'); return 0
     was = parse_baseline(old.stdout)
     grown = [(k, n, was.get(k, 0)) for k, n in sorted(base.items()) if n > was.get(k, 0)]
     for (f, c), n, w in grown: print(f'::error file={BASELINE.relative_to(REPO).as_posix()}::baseline grew: {f} {c} {w} -> {n}')
@@ -233,7 +195,7 @@ def tidy(args):
     return rc
 
 def main():
-    ap = argparse.ArgumentParser(description='C and Objective-C lint of dm/host and dm/gfx (clang-tidy with a ratchet baseline)')
+    ap = argparse.ArgumentParser(description='Asahi C lint with clang-tidy and a ratchet baseline')
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('compdb'); p.add_argument('--game', default=os.environ.get('GAME') or DEFAULT_GAME)
     p = sub.add_parser('tidy')

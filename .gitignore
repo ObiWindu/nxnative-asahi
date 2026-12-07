@@ -12,6 +12,7 @@ dm/games/*/cb_extent.tsv
 
 # Kate AI writes this graph for its project tools
 .kateai/project_graph.json
+.kateai/project_graph.sqlite
 
 # Build output directories, at any depth (CMake/Ninja, IDE, packaging).
 # A source file such as build.sh is not a directory and is not ignored.

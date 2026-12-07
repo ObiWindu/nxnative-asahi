@@ -12,21 +12,12 @@
 #include <sched.h>
 #include <time.h>
 #include <stdatomic.h>
-#ifdef __APPLE__
-#include <mach/mach.h>
-#include <TargetConditionals.h>
-#include <CoreFoundation/CoreFoundation.h>   // the volume's free space with what the system can purge (guest_file_free_important)
-#if TARGET_OS_IPHONE
-#include <os/proc.h>   // os_proc_available_memory
-#endif
-#else
 #include "memory/nx_mem.h"
 #include <mach/mach.h>
 #include <linux/falloc.h>
 #include <sys/vfs.h>
 #ifndef MINCORE_MODIFIED
 #define MINCORE_MODIFIED 0x2
-#endif
 #endif
 
 #define SWITCH_ALIAS UINT64_C(0x1000000000)   // a Switch's alias region: 64 GB
@@ -84,9 +75,6 @@ static size_t env_size(const char *name, size_t min, size_t align) {
 // Mac that and 8 GB, as it can swap instead. A file is unlinked before it is sized, so one left behind holds nothing. guest_file_thread stops the game when the room left falls under the minimum later.
 // What the game gives back goes PROT_NONE in the files and its blocks are punched out (guest_release, guest_file_punch; DM_GUEST_FILE_PUNCH=0 keeps them), and it reads 0 when it is opened again
 // (alias_initialize, SetHeapSize)
-#ifdef __APPLE__
-int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);   // libproc.h, which the iOS SDK does not have
-#endif
 #define GF_MAX 1024
 static int g_gf_tab[GF_MAX];       // the files, open for reading and writing
 static int g_gf_n;                 // how many; 0 while the guest is anonymous. Set by mem_init_once, whose pthread_once orders it before every reader
@@ -104,14 +92,8 @@ static void guest_file_punch(uintptr_t lo, uintptr_t hi) {
     while (lo < hi) {
         size_t off = lo - (uintptr_t)g_as, k = off / g_gf_chunk, in = off - k * g_gf_chunk, fsz = (int)k == g_gf_n - 1 ? g_reserve - k * g_gf_chunk : g_gf_chunk;
         size_t len = hi - lo < fsz - in ? hi - lo : fsz - in;
-#ifdef __APPLE__
-        fpunchhole_t ph = {0}; ph.fp_offset = (off_t)in; ph.fp_length = (off_t)len;
-        if (!fcntl(g_gf_tab[k], F_PUNCHHOLE, &ph)) atomic_fetch_add(&g_gf_punched, len);
-        else { static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 4) LOG("[RED] [mem] guest file: F_PUNCHHOLE file %zu +%#zx+%#zx failed (errno %d): the range keeps its disk blocks", k, in, len, errno); }
-#else
         if (!fallocate(g_gf_tab[k], FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)in, (off_t)len)) atomic_fetch_add(&g_gf_punched, len);
         else { static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 4) LOG("[RED] [mem] guest file: punch hole file %zu +%#zx+%#zx failed (errno %d): the range keeps its disk blocks", k, in, len, errno); }
-#endif
         lo += len;
     }
 }
@@ -158,20 +140,9 @@ static void guest_file_sweep(void);
 // The query asks the system's cache-delete service: 4-65 ms on the Mac, where it gave 14.73 GB for 14.71 of f_bavail (little is purgeable there). -1 when it fails
 static char g_gf_dir[1024];
 static double guest_file_free_important(void) {
-#ifdef __APPLE__
-    CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)g_gf_dir, (CFIndex)strlen(g_gf_dir), true);   // a new URL each time: one caches the values it gave
-    double r = -1; int64_t x; CFTypeRef v = NULL;
-    if (!u) return r;
-    if (CFURLCopyResourcePropertyForKey(u, kCFURLVolumeAvailableCapacityForImportantUsageKey, &v, NULL) && v) {
-        if (CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &x) && x >= 0) r = (double)x;
-        CFRelease(v);
-    }
-    CFRelease(u); return r;
-#else
     struct statfs fs;
     if (!g_gf_dir[0] || statfs(g_gf_dir, &fs)) return -1;
     return (double)fs.f_bavail * fs.f_bsize;
-#endif
 }
 // Every second the room left on the files' disk (they all lie on one volume): its free space less what the files' dirty pages may take when the kernel writes them out. Under
 // DM_GUEST_FILE_MIN_FREE (default 2G) the game is stopped (exit code 87; the memory watchdog's is 86, hle_nvn.c), before a full disk leaves the kernel no room to write the guest's pages out.
@@ -180,50 +151,7 @@ static double guest_file_free_important(void) {
 // (saves, Metal's shader cache, the system's own files). The room counts f_bavail first; only when that is short does it ask for the free space with what the system can purge
 // (guest_file_free_important, at most every 10 s), and goes on on that while f_bavail's own room stays above half the minimum, since the system purges only as the disk fills.
 // Every 10th second one line, [RED] with under a gigabyte to the minimum: what the disk cost so far and the footprint's parts
-#ifdef __APPLE__
-static void *guest_file_thread(void *arg) {
-    (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize(); char *vec = malloc(g_reserve / pg + 1);
-    const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0;
-    double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0;
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-    for (unsigned sec = 1;; sec++) {
-        sleep(1);
-        struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
-        if (sec % 10 == 0) guest_file_sweep();
-        if (sec % 10 == 1) {   // every 10 s, from the first second (a burst of new dirty pages between two counts is what the margin's other half is for)
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            dirty = vec ? guest_file_dirty(vec, pg) : -1;
-            clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-        }
-        double need = dirty > 0 ? dirty : 0, held = 0;
-        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1, room = avail - need;
-        if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
-            if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
-            if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
-                LOG("[RED] [mem] guest file: %.1f GB free on its disk (%.1f with what the system can purge), %.1f GB of it still to be taken by dirty pages: under %.1f GB left, stopping the game",
-                    avail / G, imp / G, need / G, g_gf_min_free / G);
-                _exit(87);
-            }
-            if (!purge_told) { purge_told = 1; LOG("[mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of f_bavail)",
-                                                    avail / G, need / G, g_gf_min_free / G, imp / G, g_gf_min_free / 2.0 / G); }
-        }
-        if (sec % 10) continue;
-        if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
-        if (scan && vec && dirty >= 0 && sec % 30 == 0) guest_file_scan(vec, pg);
-        for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
-        int ru_ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) memset(&vi, 0, sizeof vi);
-        LOG("%s[mem] guest file: %.2f GB allocated on disk, %.2f GB dirty in memory (%.0f ms to count, every 10 s), %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
-            "footprint %.2f GB (internal %.2f, compressed %.2f, peak so far %.2f), file pages mapped (external) %.2f GB; %.1f GB free on its disk (%.1f with what the system can purge)",
-            g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, dirty / G, count_ms, atomic_load(&g_gf_punched) / G,
-            ru_ok ? ru.ri_diskio_bytesread / G : -1, ru_ok ? (unsigned long long)ru.ri_pageins : 0ull,
-            ru_ok ? ru.ri_logical_writes / G : -1, vi.phys_footprint / G, vi.internal / G, vi.compressed / G, ru_ok ? ru.ri_lifetime_max_phys_footprint / G : -1, vi.external / G, avail / G, imp / G);
-    }
-    return NULL;
-}
-#else
 static void *guest_file_thread(void *arg) { (void)arg; LOG("[RED] [mem] DM_GUEST_FILE is an iOS memory-limit feature and is not implemented on Linux; the guest stays anonymous"); return NULL; }
-#endif
 
 // The host's own memory to come, which the room at start (os_proc_available_memory, read before the game runs) has to hold beside the guest's pages: mostly graphics memory, Metal's
 // copies of the game's textures (Metal cannot sample the guest's block-linear storage), render targets and upload staging, then malloc. It follows what the game keeps in its pool, from
@@ -242,44 +170,17 @@ static uint64_t guest_host_margin(uint64_t pool) {
 // Whether the guest goes in files: DM_GUEST_FILE when it is set, otherwise when the game's memory pool and the host's margin (guest_host_margin) do not fit the room to the memory limit
 // (room 0: no limit known, as on the Mac)
 static int guest_file_wanted(const char *e, uint64_t pool, uint64_t host, uint64_t room) {
-#ifdef __APPLE__
-    return e && *e ? atoi(e) > 0 : room && pool + host > room;
-#else
     (void)e; (void)pool; (void)host; (void)room; return 0;
-#endif
 }
 // A new file of this process's own, never a link's target (O_EXCL, O_NOFOLLOW): one a dead process with the same number left is replaced
 static int guest_file_open(const char *path) {
     const int fl = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
     for (int i = 0;; i++) {
-#if TARGET_OS_IPHONE
-        // Protection class C (PROTECTION_CLASS_C, which the SDK's headers do not name), whose key stays from the first unlock until the phone restarts; also the class an app's files get by default, hence the plain open
-        int fd = open_dprotected_np(path, fl, 3, 0, 0600);
-        if (fd < 0 && errno != EEXIST) fd = open(path, fl, 0600);
-#else
         int fd = open(path, fl, 0600);
-#endif
         if (fd >= 0 || errno != EEXIST || i) return fd;
         unlink(path);
     }
 }
-#if TARGET_OS_IPHONE
-// Class C or D, setting C while the file is empty when it has another one; 0 with the class in why otherwise
-static int guest_file_class(int fd, char *why, size_t nwhy) {
-    int was = fcntl(fd, F_GETPROTECTIONCLASS), cls = was, err = 0;
-    if (cls != 3 && cls != 4) {
-#ifdef F_SETPROTECTIONCLASS
-        err = fcntl(fd, F_SETPROTECTIONCLASS, 3) ? errno : 0;
-        cls = fcntl(fd, F_GETPROTECTIONCLASS);
-#else
-        err = ENOTSUP;   // an SDK without F_SETPROTECTIONCLASS
-#endif
-    }
-    if (cls == 3 || cls == 4) return 1;
-    snprintf(why, nwhy, "protection class %d, not C (3) or D (4), and %d after setting C (errno %d)", was, cls, err);
-    return 0;
-}
-#endif
 // The block in files of chunk bytes, the last one holding the rest: 1 with the files in g_gf_tab and mapped; 0 with why filled in, every file closed and the whole block anonymous PROT_NONE again, as reserved
 static int guest_files_map(const char *dir, size_t chunk, int n, struct statfs *fs, char *why, size_t nwhy) {
     const double G = 1073741824.0; char path[1100]; int made = 0, ok = 1;
@@ -289,17 +190,10 @@ static int guest_files_map(const char *dir, size_t chunk, int n, struct statfs *
         if ((g_gf_tab[k] = guest_file_open(path)) < 0) { snprintf(why, nwhy, "cannot create %s, errno %d", path, errno); ok = 0; break; }
         made++;
         if (unlink(path)) { snprintf(why, nwhy, "cannot unlink %s, errno %d", path, errno); ok = 0; break; }
-#if TARGET_OS_IPHONE
-        ok = guest_file_class(g_gf_tab[k], why, nwhy);
-#endif
     }
     if (ok && fstatfs(g_gf_tab[0], fs)) { snprintf(why, nwhy, "cannot read their disk's free space, errno %d", errno); ok = 0; }
     if (ok) {
-#if TARGET_OS_IPHONE
-        uint64_t want = g_gf_min_free;   // under it guest_file_thread would stop the game at once
-#else
         uint64_t want = g_gf_min_free + ((uint64_t)8 << 30);
-#endif
         double avail = (double)fs->f_bavail * fs->f_bsize, imp = avail < want ? guest_file_free_important() : -1;   // the purgeable space counts as in guest_file_thread
         if (avail < want && (imp < want || avail < g_gf_min_free / 2.0)) { snprintf(why, nwhy, "%.1f GB free on their disk (%.1f with what the system can purge), under %.1f", avail / G, imp / G, want / G); ok = 0; }
     }
@@ -313,42 +207,7 @@ static int guest_files_map(const char *dir, size_t chunk, int n, struct statfs *
     if (mmap(g_as, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != g_as) die("reserve guest AS again after DM_GUEST_FILE (errno %d)", errno);   // whatever the maps left there
     return 0;
 }
-#ifdef __APPLE__
-static void guest_file_init(void) {
-    const double G = 1073741824.0; const char *e = getenv("DM_GUEST_FILE"), *d = getenv("DM_GUEST_FILE_DIR"), *mf = getenv("DM_GUEST_FILE_MIN_FREE");
-#if TARGET_OS_IPHONE
-    uint64_t room = os_proc_available_memory(), host = guest_host_margin(DM_GAME_APP_POOL);
-    int want = guest_file_wanted(e, DM_GAME_APP_POOL, host, room);
-    LOG("[mem] guest memory: memory pool %.2f GB and the host's margin %.2f GB (%s), room to the memory limit %.2f GB, DM_GUEST_FILE %s: %s", DM_GAME_APP_POOL / G, host / G,
-        getenv("DM_GUEST_FILE_HOST") && *getenv("DM_GUEST_FILE_HOST") ? "DM_GUEST_FILE_HOST" : "half the pool", room / G, e && *e ? e : "unset", want ? "in files" : "anonymous");
-#else
-    int want = guest_file_wanted(e, DM_GAME_APP_POOL, guest_host_margin(DM_GAME_APP_POOL), 0);   // no limit known: only the switch
-#endif
-    if (!want) return;
-    g_gf_min_free = mf && *mf ? env_size("DM_GUEST_FILE_MIN_FREE", 0, 0x100000) : (uint64_t)2 << 30;
-    size_t chunk = env_size("DM_GUEST_FILE_CHUNK", (size_t)64 << 20, 0x100000); if (!chunk) chunk = (size_t)1 << 30;
-    if ((g_reserve + chunk - 1) / chunk > GF_MAX) chunk = ((g_reserve + GF_MAX - 1) / GF_MAX + 0xfffff) & ~(size_t)0xfffff;
-    int n = (int)((g_reserve + chunk - 1) / chunk); char dir[1024] = "", why[1400]; struct statfs fs;
-    if (d && *d) snprintf(dir, sizeof dir, "%s", d);
-    else if (!confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof dir)) { LOG("[RED] [mem] guest memory: anonymous (DM_GUEST_FILE: no temporary folder, errno %d)", errno); return; }
-    snprintf(g_gf_dir, sizeof g_gf_dir, "%s", dir);
-    if (!guest_files_map(dir, chunk, n, &fs, why, sizeof why)) { LOG("[RED] [mem] guest memory: anonymous (DM_GUEST_FILE: %s)", why); return; }
-    g_gf_n = n; g_gf_chunk = chunk;
-    { const char *pu = getenv("DM_GUEST_FILE_PUNCH"); if (pu && *pu) g_gf_punch = atoi(pu) > 0; }
-    double avail = (double)fs.f_bavail * fs.f_bsize, imp = guest_file_free_important(), most = avail > imp ? avail : imp;
-    LOG("[mem] guest memory: %d files of %.2f GB in %s (unlinked, sparse, shared), %.2f GB in all, on the %s volume, %.1f GB free on it (%.1f with what the system can purge); holes punched where the game gives memory back: %s",
-        n, chunk / G, dir, g_reserve / G, fs.f_fstypename, avail / G, imp / G, g_gf_punch ? "on" : "off (DM_GUEST_FILE_PUNCH=0)");
-    // The files take up to what the game touches, at most about its memory pool while what it gives back is punched out
-    if (g_gf_min_free && most < DM_GAME_APP_POOL + g_gf_min_free)
-        LOG("[RED] [mem] guest file: the files may take up to the memory pool, %.1f GB, and %.1f GB is free: the game is stopped if under %.1f GB is left", DM_GAME_APP_POOL / G, most / G, g_gf_min_free / G);
-    if (strcmp(fs.f_fstypename, "apfs") || !(fs.f_flags & MNT_LOCAL)) LOG("[RED] [mem] guest file: not on a local APFS volume, where it may not be sparse, or be slow");
-    pthread_t th; int rc = pthread_create(&th, NULL, guest_file_thread, NULL);
-    if (!rc) pthread_detach(th);
-    else LOG("[RED] [mem] guest file: no thread to watch it (error %d): no 10-s line, and nothing stops the game when its disk fills", rc);
-}
-#else
 static void guest_file_init(void) { const char *e = getenv("DM_GUEST_FILE"); if (e && *e) LOG("[RED] [mem] DM_GUEST_FILE is an iOS memory-limit feature and is not implemented on Linux; the guest stays anonymous"); }
-#endif
 
 static void *alias_windows_thread(void *arg);
 static void *regions_thread(void *arg);
@@ -361,11 +220,7 @@ static void mem_init_once(void) {
     // The alias region is the Switch's 64 GB on the Mac (or the profile's, when larger): games lay their regions out for that much, and what the profile can give an iPhone (one
     // reservation of at most 6 GB) crashed Trails in the Sky 1st Chapter at launch and Just Dance within a minute. It is address space, not memory: the application pool bounds
     // what is mapped. DM_ALIAS_SIZE=<bytes> sets another size, the heap and stacks as they are; the profile's value reproduces an iPhone's address space on the Mac (the NSP script's heap check)
-#if TARGET_OS_IPHONE
-    size_t alias = DM_GAME_MEM_ALIAS;
-#else
     size_t alias = DM_GAME_MEM_ALIAS > SWITCH_ALIAS ? DM_GAME_MEM_ALIAS : SWITCH_ALIAS;
-#endif
     const char *as = getenv("DM_ALIAS_SIZE");
     if (as && *as) { alias = (size_t)strtoull(as, NULL, 0); if (alias < 0x10000000 || (alias & (pg - 1))) die("DM_ALIAS_SIZE %s: at least 256 MB, in whole host pages", as); }
     g_reserve = RESERVE - DM_GAME_MEM_ALIAS + alias;
@@ -993,14 +848,10 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             // The address lies in "the current host thread's stack": report the whole stack (state 0xB = stack). When the SDK initializes the main thread record it queries here with the sp at that moment and takes the reported range as the main thread stack;
             // later nn::os::GetCurrentStackInfo asserts that sp is still inside that range and aborts if not. Previously every address outside the guest address space was reported as "the 4 KiB page containing it",
             // so the main thread stack was recorded as one page. Whether the sp at init and a later sp share a page depends on the absolute position of the host stack top, which moves with the total length of environment variables / launch arguments (a different environment occasionally aborts at startup).
-#ifdef __APPLE__
-            uint64_t top = (uint64_t)pthread_get_stackaddr_np(pthread_self()), ssz = pthread_get_stacksize_np(pthread_self());
-#else
             uint64_t top = 0, ssz = 0;
             { pthread_attr_t a; void *sb = NULL; size_t sz = 0;
               if (!pthread_getattr_np(pthread_self(), &a) && !pthread_attr_getstack(&a, &sb, &sz)) { top = (uint64_t)(uintptr_t)sb + sz; ssz = sz; }
               pthread_attr_destroy(&a); }
-#endif
             if (top && addr < top && addr >= top - ssz) { base = top - ssz; size = ssz; state = 0xB/*Stack*/; perm = 3; }
             // Other host memory: report "free, no permissions" (the 4 KiB page around it) as Horizon does for unmapped addresses. It used to report Code+RX, and GetExceptionInfo walking back from main merged on through host memory down to 0
             else { base=addr & ~0xFFFull; size=0x1000; state=0/*Free*/; perm=0; } }

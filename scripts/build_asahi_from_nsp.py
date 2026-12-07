@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -246,21 +247,41 @@ def main(argv=None):
     aoc = nsp.extract_aoc(nx, keys, repo, work, app, fam, logs)
     dlc_roms = sorted(p for p in aoc.iterdir() if p.is_dir() or p.suffix == '.img') if aoc else []
     patched = work / f'patched_{pkg_ver}'
-    g = nsp.rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional)
-    nsp.chain_header(py, repo, env, logs)
-
     host_dir = work / 'host-asahi'
+
+    def build_host(profile):
+        run(['cmake', '-S', str(repo), '-B', str(host_dir), '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+             '-DNXNATIVE_BUILD_HOST=ON', '-DNXNATIVE_BUILD_TESTS=OFF', f'-DNXNATIVE_GAME={profile.id}',
+             f'-DNXNATIVE_GAME_PROFILE_DIR={profile.dir}'])
+        run(['cmake', '--build', str(host_dir), '-j', str(a.jobs)])
+        return host_dir / 'nxnative-asahi'
+
+    def boot_nro(profile, capture_env, cwd, capture_log, timeout, done):
+        if a.skip_host:
+            fail('capturing a runtime-decoded NRO requires the Asahi host; omit --skip-host')
+        runtime = build_host(profile)
+        capture_env = dict(capture_env, SDL_VIDEODRIVER='dummy', SDL_AUDIODRIVER='dummy')
+        deadline = time.monotonic() + timeout
+        with capture_log.open('w') as f, nsp.proc_group.Group(
+                [runtime, 'run', patched], env=capture_env, cwd=cwd,
+                stdout=f, stderr=subprocess.STDOUT) as group:
+            while group.p.poll() is None and not done() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if group.p.poll() is None:
+                group.stop()
+
+    nsp.chain_header(py, repo, env, logs)
+    g = nsp.rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional, boot_nro=boot_nro)
+    if captured := nsp.captured_nros(patched):
+        env['DM_NRO_DIR'] = str(captured)
+
     host = None
     host_command = None
     needs_game_decoder = workflow == 'nvn' and any(src[k][0] for k in ('ue_decode', 'oodle_packs', 'ue_legacy'))
     if needs_game_decoder:
         if a.skip_host:
             fail('this game stores shaders in an Oodle/Unreal format that needs the Linux host decoder; omit --skip-host')
-        run(['cmake', '-S', str(repo), '-B', str(host_dir), '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-             '-DNXNATIVE_BUILD_HOST=ON', '-DNXNATIVE_BUILD_TESTS=OFF', f'-DNXNATIVE_GAME={g.id}',
-             f'-DNXNATIVE_GAME_PROFILE_DIR={g.dir}'])
-        run(['cmake', '--build', str(host_dir), '-j', str(a.jobs)])
-        host = host_dir / 'nxnative-asahi'
+        host = build_host(g)
         host_command = [str(host), 'run', str(patched)]
         decode_runtime = work / 'tmp' / 'oodle_run'
         save = decode_runtime / 'save'; temp = decode_runtime / 'temp'
@@ -294,24 +315,19 @@ def main(argv=None):
         log(f'shader cache: {libs}')
     else:
         libs = sh / 'cache' / f'b-{nsp.chain_of(repo)}'
-    # The Asahi NVN host reads a shader directory, not the packed .img file.
-    # Direct Vulkan modules belong to the game and go straight to Mesa.
-    libdir = work / 'shaders' / f'b-{nsp.chain_of(repo)}' if libs is not None else None
-    if libs is not None and nsp.shader_lib.exists(libs):
-        libdir.mkdir(parents=True, exist_ok=True)
-        view = nsp.shader_lib.view(libs)
-        for p in view.iterdir():
-            if p.is_file():
-                (libdir / p.name).write_bytes(p.read_bytes())
-        log(f'host shader directory: {libdir}')
+    shader_source = libs
+    if libs is not None:
+        image = Path(nsp.shader_lib.image_of(libs))
+        legacy = work / 'shaders' / libs.name
+        if image.is_file() and not (libs / nsp.shader_lib.STAMP).is_file():
+            shader_source = image
+        elif not libs.is_dir() and legacy.is_dir():
+            shader_source = legacy
+        log(f'host shader cache: {shader_source}')
 
     if not a.skip_host:
         if host is None:
-            run(['cmake', '-S', str(repo), '-B', str(host_dir), '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-                 '-DNXNATIVE_BUILD_HOST=ON', '-DNXNATIVE_BUILD_TESTS=OFF', f'-DNXNATIVE_GAME={g.id}',
-                 f'-DNXNATIVE_GAME_PROFILE_DIR={g.dir}'])
-            run(['cmake', '--build', str(host_dir), '-j', str(a.jobs)])
-            host = host_dir / 'nxnative-asahi'
+            host = build_host(g)
     else:
         host = Path('<host>/nxnative-asahi')
 
@@ -328,8 +344,12 @@ def main(argv=None):
         dst = game_dir / name
         if dst.exists() or dst.is_symlink(): dst.unlink()
         os.symlink(os.path.abspath(rfs.source(game)), dst, target_is_directory=True)
+    # Include the tables consumed by the loader and the cheat engine.
+    module_suffixes = ('.patched.bin', '.fixups.tsv', '.gates.tsv', '.changed.tsv')
+    if not (patched / 'nro.tsv').is_file() and (game_dir / 'nro.tsv').is_symlink():
+        (game_dir / 'nro.tsv').unlink()
     for p in patched.iterdir():
-        if p.is_file() and (p.name.endswith('.patched.bin') or p.name.endswith('.fixups.tsv')):
+        if p.is_file() and (p.name == 'nro.tsv' or p.name.endswith(module_suffixes)):
             dst = game_dir / p.name
             if dst.exists() or dst.is_symlink(): dst.unlink()
             os.symlink(p.resolve(), dst)
@@ -340,11 +360,15 @@ def main(argv=None):
             else: link.unlink()
         os.symlink(capture_package.resolve(), link, target_is_directory=True)
         log(f'validated Vulkan runtime capture: {capture_report}')
-    if libdir is not None:
-        gl = game_dir / 'shaders'; gl.mkdir(exist_ok=True)
-        link = gl / f'b-{nsp.chain_of(repo)}'
-        if link.exists() or link.is_symlink(): link.unlink()
-        if libdir.is_dir(): os.symlink(libdir.resolve(), link, target_is_directory=True)
+    if shader_source is not None:
+        gl = game_dir / 'shaders'
+        gl.mkdir(exist_ok=True)
+        for link in (gl / libs.name, gl / (libs.name + '.img')):
+            if link.is_symlink():
+                link.unlink()
+        link = gl / shader_source.name
+        if shader_source.exists() and not link.exists():
+            os.symlink(shader_source.resolve(), link)
     al = game_dir / 'aoc'
     if al.exists() or al.is_symlink(): al.unlink()
     if aoc:
@@ -356,7 +380,7 @@ def main(argv=None):
 
     cmd = [str(host), 'run', str(patched)]
     runenv = {'DM_ROMFS': str(rfs.source(game)), 'DM_SAVE': str(save), 'DM_TEMP': str(temp)}
-    if libdir is not None: runenv['NX_NVN_SHADER_CACHE'] = str(libdir)
+    if shader_source is not None: runenv['NX_NVN_SHADER_CACHE'] = str(shader_source)
     if src['glslc_capture'][0]:
         # In the first --skip-shaders pass this folder is the capture output.
         # On later runs it may also collect newly encountered shader variants.

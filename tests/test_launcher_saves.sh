@@ -3,7 +3,7 @@
 # delete removes only the game's own save folders.
 set -euo pipefail
 launcher=$1
-tmp=$(mktemp -d /tmp/opencode/launcher-saves.XXXXXX)
+tmp=$(mktemp -d /tmp/launcher-saves.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 id=0100000000000000
 mkdir -p "$tmp/games/$id/save" "$tmp/games/$id/save_device"

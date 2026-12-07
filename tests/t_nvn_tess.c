@@ -45,7 +45,7 @@ static int put_shader(const char *dir, const char *key, const char *stage, const
 int main(void) {
     lib = dlopen("libshaderc_shared.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { printf("SKIP: libshaderc is not installed\n"); return 0; }
-    char dir[] = "/tmp/opencode/nvn-tess-XXXXXX";
+    char dir[] = "/tmp/nvn-tess-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     setenv("NX_NVN_SHADER_CACHE", dir, 1);
     const char *vs_src =

@@ -27,6 +27,7 @@ typedef struct {
     VkDescriptorType type;
     uint32_t count;             // 1 for non-arrays, 0 for runtime arrays
     int refl;                   // index into rb[], -1 when the JSON has no entry
+    VkImageViewType view_type;   // expected 2D image shape, or VK_IMAGE_VIEW_TYPE_MAX_ENUM
     char name[40];              // the SPIR-V variable name (route B names it after its MSL argument)
 } nvn_desc_bind;
 

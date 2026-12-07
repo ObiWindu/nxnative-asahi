@@ -2,6 +2,20 @@
 
 ## Game packages
 
+### Asahi launcher loads the complete module package
+
+- **Symptom:** A multi-module game aborts with `FATAL missing symbol _init_libc0` from the launcher. Module logs can also show zero gates when the rewrite generated gate records.
+- **Cause:** The launcher passed `main` as a module override, which left SDK and subsdk modules out. The staged game folder linked the patched images and their layouts but omitted the gate tables and NRO manifest.
+- **Fix:** The launcher lets the host select modules from the profile's main build ID. The packager links the gate tables, cheat write maps and NRO manifest alongside the patched modules. Re-preparing an existing package adds its runtime tables.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
+### Asahi reads shader libraries directly from images
+
+- **Symptom:** Preparing a game stores a second copy of its shader library and spends time unpacking thousands of files.
+- **Cause:** The shader compiler wrote a `DMROMFS1` image. The Asahi packager expanded it because the runtime only read loose files.
+- **Fix:** The packager links the image into the game directory. The runtime validates and caches its index, then reads each requested shader and its metadata directly from the image. Existing loose libraries still load.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
 ### PFS0 file-name table missing its final NUL
 
 - **Symptom:** package identification stops with `ValueError: subsection not found` in `pfs0_names`, or LibHac reports `ResultFsPathNotFound` opening the last file of an NSP.

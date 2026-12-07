@@ -4,6 +4,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                                VkDebugUtilsMessageTypeFlagsEXT type,
@@ -76,11 +77,23 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     // when the loader has it also gives CI a real VkSurfaceKHR to present to.
     if (next < 15 && has_instance_ext(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME))
         exts[next++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
+    int surface_maintenance = 0;
     if (cfg->window) {
-        unsigned nw = 0; const char *const *wn = NULL;
+        unsigned nw = 0;
+        const char *const *wn = NULL;
         if (nx_window_vulkan_extensions((NxWindow *)cfg->window, &nw, &wn) == 0) {
-            for (unsigned i = 0; i < nw && next < 16; i++)
-                if (wn[i] && has_instance_ext(wn[i])) exts[next++] = wn[i];
+            for (unsigned i = 0; i < nw && next < 16; i++) {
+                if (!wn[i] || !has_instance_ext(wn[i])) continue;
+                uint32_t j = 0;
+                while (j < next && strcmp(wn[i], exts[j])) j++;
+                if (j == next) exts[next++] = wn[i];
+            }
+            if (next <= 14 && has_instance_ext(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&
+                has_instance_ext(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)) {
+                exts[next++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+                exts[next++] = VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
+                surface_maintenance = 1;
+            }
         } else NX_LOGW("window does not provide Vulkan instance extensions; presentation is disabled");
     }
 
@@ -240,7 +253,7 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     vk->present_family = (uint32_t)qf;
 
     uint32_t next_ext = 0;
-    const char *dexts[16];
+    const char *dexts[17];
     static const char *const wanted[] = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
@@ -259,9 +272,24 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         VK_EXT_BLEND_OPERATION_ADVANCED_EXTENSION_NAME,
         VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME,
     };
-    for (size_t i = 0; i < sizeof wanted / sizeof *wanted && next_ext < sizeof dexts / sizeof *dexts; i++) {
+    for (size_t i = 0; i < sizeof wanted / sizeof *wanted && next_ext < sizeof dexts / sizeof *dexts - 1; i++) {
         if (i == 0 && !cfg->enable_swapchain && !vk->surface) continue;
         if (has_device_ext(vk->physical, wanted[i])) dexts[next_ext++] = wanted[i];
+    }
+
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+    };
+    if (vk->surface && surface_maintenance &&
+        has_device_ext(vk->physical, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 features = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &maintenance,
+        };
+        vkGetPhysicalDeviceFeatures2(vk->physical, &features);
+        if (maintenance.swapchainMaintenance1)
+            dexts[next_ext++] = VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+        vk->swap_maintenance = maintenance.swapchainMaintenance1;
     }
 
     VkPhysicalDeviceFeatures enabled = vk->caps.features;
@@ -304,6 +332,10 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         if (dci.pNext) image2d_enable.pNext = &adv_enable;
         else dci.pNext = &adv_enable;
     }
+    if (vk->swap_maintenance) {
+        maintenance.pNext = (void *)dci.pNext;
+        dci.pNext = &maintenance;
+    }
     r = vkCreateDevice(vk->physical, &dci, NULL, &vk->device);
     if (r != VK_SUCCESS) {
         NX_LOGE("vkCreateDevice failed: %d", (int)r);
@@ -341,14 +373,38 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     return 0;
 }
 
+// The device must be idle when the swapchain and its synchronization are freed.
+static void swap_destroy(NxVk *vk) {
+    for (size_t i = 0; i < sizeof vk->swap_presented / sizeof *vk->swap_presented; i++) {
+        VkFence present = vk->swap_presented[i];
+        if (vk->swap_present_pending[i])
+            vkWaitForFences(vk->device, 1, &present, VK_TRUE, UINT64_MAX);
+        if (present) vkDestroyFence(vk->device, present, NULL);
+        vk->swap_presented[i] = VK_NULL_HANDLE;
+        vk->swap_present_pending[i] = VK_FALSE;
+    }
+    vk->swap_present_cursor = 0;
+    for (uint32_t i = 0; i < vk->swap_count; i++) {
+        if (vk->swap_ready[i]) vkDestroySemaphore(vk->device, vk->swap_ready[i], NULL);
+        vk->swap_ready[i] = VK_NULL_HANDLE;
+    }
+    vk->swap_count = 0;
+    for (size_t i = 0; i < sizeof vk->present_slots / sizeof *vk->present_slots; i++) {
+        NxVkPresentSlot *slot = &vk->present_slots[i];
+        if (slot->commands) vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &slot->commands);
+        if (slot->acquired) vkDestroySemaphore(vk->device, slot->acquired, NULL);
+        if (slot->copied) vkDestroyFence(vk->device, slot->copied, NULL);
+        *slot = (NxVkPresentSlot){0};
+    }
+    if (vk->swapchain) vkDestroySwapchainKHR(vk->device, vk->swapchain, NULL);
+    vk->swapchain = VK_NULL_HANDLE;
+}
+
 void nx_vk_shutdown(NxVk *vk) {
     if (!vk) return;
     if (vk->device) {
         vkDeviceWaitIdle(vk->device);
-        for (uint32_t i = 0; i < vk->swap_count; i++) if (vk->swap_views[i]) vkDestroyImageView(vk->device, vk->swap_views[i], NULL);
-        vk->swap_count = 0;
-        if (vk->swapchain) vkDestroySwapchainKHR(vk->device, vk->swapchain, NULL);
-        vk->swapchain = VK_NULL_HANDLE;
+        swap_destroy(vk);
         if (vk->pipeline_cache) vkDestroyPipelineCache(vk->device, vk->pipeline_cache, NULL);
         if (vk->cmd_pool) vkDestroyCommandPool(vk->device, vk->cmd_pool, NULL);
         vkDestroyDevice(vk->device, NULL);
@@ -636,14 +692,17 @@ int nx_vk_pipeline_cache_save(NxVk *vk, const char *path) {
     void *data = malloc(size);
     if (!data) return -1;
     if (vkGetPipelineCacheData(vk->device, vk->pipeline_cache, &size, data) != VK_SUCCESS) { free(data); return -1; }
-    char tmp[1200];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { free(data); return -1; }
+    char tmp[1240];
+    int length = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    if (length < 0 || (size_t)length >= sizeof tmp) { free(data); return -1; }
+    int fd = mkstemp(tmp);
+    if (fd < 0) { free(data); return -1; }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); remove(tmp); free(data); return -1; }
     size_t wrote = fwrite(data, 1, size, f);
-    fclose(f); free(data);
-    if (wrote != size) { remove(tmp); return -1; }
-    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
+    int flush = fclose(f);
+    free(data);
+    if (wrote != size || flush != 0 || rename(tmp, path) != 0) { remove(tmp); return -1; }
     NX_LOGI("pipeline cache: saved %zu bytes to %s", size, path);
     return 0;
 }
@@ -695,8 +754,7 @@ static int swap_create(NxVk *vk) {
     if (!extent.width || !extent.height) return 1;   // minimized
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!(caps.supportedUsageFlags & usage)) usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return -1;
     VkSwapchainCreateInfoKHR ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     ci.surface = vk->surface;
@@ -705,70 +763,107 @@ static int swap_create(NxVk *vk) {
     ci.imageColorSpace = chosen.colorSpace;
     ci.imageExtent = extent;
     ci.imageArrayLayers = 1;
-    ci.imageUsage = usage;
+    ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     ci.presentMode = mode;
     ci.clipped = VK_TRUE;
-    ci.oldSwapchain = vk->swapchain;
-    VkSwapchainKHR sc = VK_NULL_HANDLE;
-    VkResult scr = vkCreateSwapchainKHR(vk->device, &ci, NULL, &sc);
-    if (scr != VK_SUCCESS) { NX_LOGE("vkCreateSwapchainKHR(%ux%u, format %d, %u images) failed: %d", extent.width, extent.height, (int)chosen.format, count, (int)scr); return -1; }
-    uint32_t n = 0;
-    vkGetSwapchainImagesKHR(vk->device, sc, &n, NULL);
-    if (!n || n > 8) { vkDestroySwapchainKHR(vk->device, sc, NULL); return -1; }
-    VkImage imgs[8];
-    vkGetSwapchainImagesKHR(vk->device, sc, &n, imgs);
-    for (uint32_t i = 0; i < vk->swap_count; i++) if (vk->swap_views[i]) vkDestroyImageView(vk->device, vk->swap_views[i], NULL);
-    if (vk->swapchain) vkDestroySwapchainKHR(vk->device, vk->swapchain, NULL);
-    vk->swapchain = sc;
+    if (vk->swapchain) {
+        if (vkDeviceWaitIdle(vk->device) != VK_SUCCESS) return -1;
+        swap_destroy(vk);
+    }
+    VkResult scr = vkCreateSwapchainKHR(vk->device, &ci, NULL, &vk->swapchain);
+    if (scr != VK_SUCCESS) {
+        NX_LOGE("vkCreateSwapchainKHR(%ux%u, format %d, %u images) failed: %d",
+                extent.width, extent.height, (int)chosen.format, count, (int)scr);
+        return -1;
+    }
+    uint32_t n = sizeof vk->swap_images / sizeof *vk->swap_images;
+    if (vkGetSwapchainImagesKHR(vk->device, vk->swapchain, &n, vk->swap_images) != VK_SUCCESS || !n) {
+        swap_destroy(vk);
+        return -1;
+    }
+    vk->swap_count = n;
     vk->swap_format = chosen.format;
     vk->swap_color_space = chosen.colorSpace;
     vk->swap_extent = extent;
-    vk->swap_count = n;
+    VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < n; i++) {
-        vk->swap_images[i] = imgs[i];
-        VkImageViewCreateInfo vi = {0};
-        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        vi.image = imgs[i]; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = chosen.format;
-        vi.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(vk->device, &vi, NULL, &vk->swap_views[i]) != VK_SUCCESS) vk->swap_views[i] = VK_NULL_HANDLE;
+        if (vkCreateSemaphore(vk->device, &si, NULL, &vk->swap_ready[i]) != VK_SUCCESS) {
+            swap_destroy(vk);
+            return -1;
+        }
     }
     vk->swap_dirty = 0;
-    NX_LOGI("swapchain: %ux%u, format %d, %u images, mode %d", extent.width, extent.height, (int)chosen.format, n, (int)mode);
+    NX_LOGI("swapchain: %ux%u, format %d, %u images, mode %d, present fences %s",
+            extent.width, extent.height, (int)chosen.format, n, (int)mode, vk->swap_maintenance ? "enabled" : "unavailable");
     return 0;
 }
 
-int nx_vk_present_image(NxVk *vk, VkImage src, VkImageLayout src_layout, uint32_t width, uint32_t height, const int crop[4], int flip_y) {
-    if (!vk || !vk->surface || !src) return 1;
-    if (!vk->swapchain || vk->swap_dirty) {
-        int r = swap_create(vk);
-        if (r) return r;
-    }
-    VkSemaphoreCreateInfo si = {0};
-    si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    VkSemaphore acquire = VK_NULL_HANDLE, done = VK_NULL_HANDLE;
-    VkFenceCreateInfo fi = {0};
-    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    if (vkCreateSemaphore(vk->device, &si, NULL, &acquire) != VK_SUCCESS ||
-        vkCreateSemaphore(vk->device, &si, NULL, &done) != VK_SUCCESS ||
-        vkCreateFence(vk->device, &fi, NULL, &fence) != VK_SUCCESS) {
-        if (acquire) vkDestroySemaphore(vk->device, acquire, NULL);
-        if (done) vkDestroySemaphore(vk->device, done, NULL);
+static int present_slot_prepare(NxVk *vk, NxVkPresentSlot *slot) {
+    if (slot->ticket && vkWaitForFences(vk->device, 1, &slot->copied, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         return -1;
+    slot->ticket = 0;
+    VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkCommandBufferAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = vk->cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    if (!slot->acquired && vkCreateSemaphore(vk->device, &si, NULL, &slot->acquired) != VK_SUCCESS)
+        return -1;
+    if (!slot->copied && vkCreateFence(vk->device, &fi, NULL, &slot->copied) != VK_SUCCESS)
+        return -1;
+    if (!slot->commands && vkAllocateCommandBuffers(vk->device, &ai, &slot->commands) != VK_SUCCESS)
+        return -1;
+    return 0;
+}
+
+int nx_vk_present_wait(NxVk *vk, uint64_t ticket) {
+    if (!ticket) return 0;
+    for (size_t i = 0; i < sizeof vk->present_slots / sizeof *vk->present_slots; i++) {
+        NxVkPresentSlot *slot = &vk->present_slots[i];
+        if (slot->ticket != ticket) continue;
+        if (vkWaitForFences(vk->device, 1, &slot->copied, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+            return -1;
+        slot->ticket = 0;
     }
+    return 0;
+}
+
+int nx_vk_present_image(NxVk *vk, VkImage src, VkImageLayout src_layout, uint32_t width, uint32_t height,
+                        const int crop[4], int flip_y, uint64_t *copy_ticket) {
+    if (copy_ticket) *copy_ticket = 0;
+    if (!vk || !vk->surface || !src) return 1;
+    if (!width || !height) return -1;
+    if (!vk->swapchain || vk->swap_dirty) {
+        int result = swap_create(vk);
+        if (result) return result;
+    }
+    size_t slot_index = vk->present_ticket % (sizeof vk->present_slots / sizeof *vk->present_slots);
+    NxVkPresentSlot *slot = &vk->present_slots[slot_index];
+    if (present_slot_prepare(vk, slot) != 0) return -1;
     uint32_t index = 0;
-    VkResult ar = vkAcquireNextImageKHR(vk->device, vk->swapchain, UINT64_MAX, acquire, VK_NULL_HANDLE, &index);
-    if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_SUBOPTIMAL_KHR) {
-        vk->swap_dirty = 1;
-        if (swap_create(vk) != 0) { vkDestroySemaphore(vk->device, acquire, NULL); vkDestroySemaphore(vk->device, done, NULL); vkDestroyFence(vk->device, fence, NULL); return 1; }
-        ar = vkAcquireNextImageKHR(vk->device, vk->swapchain, UINT64_MAX, acquire, VK_NULL_HANDLE, &index);
-    }
-    if (ar != VK_SUCCESS) {
-        vkDestroySemaphore(vk->device, acquire, NULL); vkDestroySemaphore(vk->device, done, NULL); vkDestroyFence(vk->device, fence, NULL);
+    VkResult ar = vkAcquireNextImageKHR(vk->device, vk->swapchain, UINT64_MAX, slot->acquired, VK_NULL_HANDLE, &index);
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR) { vk->swap_dirty = 1; return 1; }
+    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR)
         return ar == VK_ERROR_SURFACE_LOST_KHR ? 1 : -1;
+    // A present fence is independent of the acquired image. Rotate through
+    // enough fences to avoid a host wait when the image is acquired before
+    // its previous presentation completes.
+    size_t present_slot = vk->swap_present_cursor;
+    VkFence *presented = &vk->swap_presented[present_slot];
+    if (vk->swap_maintenance) {
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (!*presented && vkCreateFence(vk->device, &fi, NULL, presented) != VK_SUCCESS) goto fail;
+        if (vk->swap_present_pending[present_slot]) {
+            if (vkWaitForFences(vk->device, 1, presented, VK_TRUE, UINT64_MAX) != VK_SUCCESS) goto fail;
+            vk->swap_present_pending[present_slot] = VK_FALSE;
+            if (vkResetFences(vk->device, 1, presented) != VK_SUCCESS) goto fail;
+        }
     }
     uint32_t sx = 0, sy = 0, sw = width, sh = height;
     if (crop && crop[2] > 0 && crop[3] > 0) {
@@ -780,19 +875,12 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkImageLayout src_layout, uint32_
     }
     if (sw > width - sx) sw = width - sx;
     if (sh > height - sy) sh = height - sy;
-    if (!sw || !sh) {
-        vkDestroySemaphore(vk->device, acquire, NULL); vkDestroySemaphore(vk->device, done, NULL); vkDestroyFence(vk->device, fence, NULL);
-        return -1;
-    }
-    VkCommandBufferAllocateInfo ai = {0};
-    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = vk->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(vk->device, &ai, &cb) != VK_SUCCESS) return -1;
-    VkCommandBufferBeginInfo bi = {0};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb, &bi);
+    VkCommandBuffer cb = slot->commands;
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) goto fail;
     VkImageMemoryBarrier sb = {0};
     sb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     sb.oldLayout = src_layout;
@@ -841,26 +929,43 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkImageLayout src_layout, uint32_
         rb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &rb);
     }
-    vkEndCommandBuffer(cb);
-    VkSubmitInfo sub = {0};
-    sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) goto fail;
+    if (vkResetFences(vk->device, 1, &slot->copied) != VK_SUCCESS) goto fail;
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    sub.waitSemaphoreCount = 1; sub.pWaitSemaphores = &acquire; sub.pWaitDstStageMask = &wait;
-    sub.commandBufferCount = 1; sub.pCommandBuffers = &cb;
-    sub.signalSemaphoreCount = 1; sub.pSignalSemaphores = &done;
-    VkResult r = vkQueueSubmit(vk->queue, 1, &sub, fence);
-    if (r == VK_SUCCESS) r = vkWaitForFences(vk->device, 1, &fence, VK_TRUE, UINT64_MAX);
-    if (r == VK_SUCCESS) {
-        VkPresentInfoKHR pi = {0};
-        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &done;
-        pi.swapchainCount = 1; pi.pSwapchains = &vk->swapchain; pi.pImageIndices = &index;
-        VkResult pr = vkQueuePresentKHR(vk->queue, &pi);
-        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) vk->swap_dirty = 1;
+    // The WSI engine owns its wait semaphore until this same image is acquired
+    // again. The copy fence only covers the command buffer and acquire wait.
+    VkSemaphore *ready = &vk->swap_ready[index];
+    VkSubmitInfo sub = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &slot->acquired, .pWaitDstStageMask = &wait,
+        .commandBufferCount = 1, .pCommandBuffers = &cb,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = ready,
+    };
+    if (vkQueueSubmit(vk->queue, 1, &sub, slot->copied) != VK_SUCCESS) goto fail;
+    slot->ticket = ++vk->present_ticket;
+    if (copy_ticket) *copy_ticket = slot->ticket;
+    VkSwapchainPresentFenceInfoEXT present_fence = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+        .swapchainCount = 1, .pFences = presented,
+    };
+    VkPresentInfoKHR pi = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .pNext = vk->swap_maintenance ? &present_fence : NULL,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = ready,
+        .swapchainCount = 1, .pSwapchains = &vk->swapchain, .pImageIndices = &index,
+    };
+    VkResult pr = vkQueuePresentKHR(vk->queue, &pi);
+    if (vk->swap_maintenance && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
+        vk->swap_present_pending[present_slot] = VK_TRUE;
+        vk->swap_present_cursor = (present_slot + 1) % (sizeof vk->swap_presented / sizeof *vk->swap_presented);
     }
-    vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cb);
-    vkDestroySemaphore(vk->device, acquire, NULL);
-    vkDestroySemaphore(vk->device, done, NULL);
-    vkDestroyFence(vk->device, fence, NULL);
-    return r == VK_SUCCESS ? 0 : -1;
+    if (ar == VK_SUBOPTIMAL_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR)
+        vk->swap_dirty = 1;
+    if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR && pr != VK_ERROR_OUT_OF_DATE_KHR)
+        goto fail;
+    return 0;
+
+fail:
+    vk->swap_dirty = 1;
+    return -1;
 }

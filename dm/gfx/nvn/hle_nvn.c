@@ -20,33 +20,15 @@
 #include "nvn_timestamp.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
-#ifdef __APPLE__
-#include <mach/mach_time.h>
-#include <CommonCrypto/CommonDigest.h>
-#include <CoreFoundation/CoreFoundation.h>
-#include <mach/mach.h>
-#include <TargetConditionals.h>
-#include <pthread/qos.h>
-#include <sys/sysctl.h>
-#include <mach/thread_policy.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
-#else
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
-#include <TargetConditionals.h>
 #include <pthread/qos.h>
 #include "horizon/linux_compat.h"
-#endif
 #include <unistd.h>
 #include <sys/mman.h>
 #include <errno.h>
-#if TARGET_OS_OSX
-#define DM_MEM_CAP_DEFAULT_GB 24
-#else
 #define DM_MEM_CAP_DEFAULT_GB 0
-#endif
 #include <sys/resource.h>
 #include <assert.h>
 #include <stdatomic.h>
@@ -105,15 +87,9 @@ static void nvn_init_slots(void) {
     static int done; if (done) return; done = 1;
     g_log = getenv("DM_NVN_LOG") != NULL;
     unsigned nim = 0, hit = 0;
-#ifdef __APPLE__
-    unsigned long sz;
-    const nvn_impl *im = (const nvn_impl *)getsectiondata(&_mh_execute_header, "__DATA", "swnvn", &sz);
-    nim = im ? (unsigned)(sz / sizeof *im) : 0;
-#else
     extern const nvn_impl __start_swnvn[], __stop_swnvn[];
     const nvn_impl *im = __start_swnvn;
     nim = (unsigned)(__stop_swnvn - __start_swnvn);
-#endif
     for (unsigned i = 0; i < NVN_NFUNC; i++) nvn_slot[i].fn = (void *)nvn_unimpl_entry;
     for (unsigned k = 0; k < nim; k++) {
         unsigned i = 0;
@@ -808,17 +784,6 @@ NVN(nvnProgramFinalize, void, NVNprogram *p) {
 // outlive the program it was made from, and the host cannot see when the last copy goes. The Metal side finds a program's translation by its serial too (prog_get)
 typedef struct { uint8_t key[6][8]; uint8_t ok; } prog_keys_t;
 static pthread_mutex_t g_pk_mu = PTHREAD_MUTEX_INITIALIZER;   // serial → record
-#ifdef __APPLE__
-static CFMutableDictionaryRef g_pk;
-static prog_keys_t *pk_get(uint64_t serial) {
-    pthread_mutex_lock(&g_pk_mu);
-    if (!g_pk) g_pk = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
-    prog_keys_t *k = (prog_keys_t *)CFDictionaryGetValue(g_pk, (const void *)(uintptr_t)serial);
-    if (!k) { k = calloc(1, sizeof *k); CFDictionarySetValue(g_pk, (const void *)(uintptr_t)serial, k); }
-    pthread_mutex_unlock(&g_pk_mu);
-    return k;
-}
-#else
 typedef struct { uint64_t serial; prog_keys_t *k; } pk_ent;
 static pk_ent *g_pk; static size_t g_pk_cap, g_pk_n;
 static void pk_grow(void) {
@@ -844,7 +809,6 @@ static prog_keys_t *pk_get(uint64_t serial) {
     pthread_mutex_unlock(&g_pk_mu);
     return k;
 }
-#endif
 // mapped = 1: computed only when the code area is in a registered memory pool (at SetShaders: Mario sets some programs with an unmapped address first and fills it in before the first draw)
 // The control section's bytes in the key and the code area's length. NVN: +0x704 is the code area's length; +0x20 holds the section's own length: sections of at least
 // 0x880 bytes (all of Mario's, Engage's, Dread's and 13 Sentinels') use the first 0x880; SDK 10's 3D World has 0x850-byte ones followed by other data, so only their own
@@ -902,12 +866,6 @@ int prog_key_store(prog_t *p, unsigned st, const uint8_t key[8]) {
 }
 void prog_key_forget(uint64_t serial) {
     if (!serial) return;
-#ifdef __APPLE__
-    pthread_mutex_lock(&g_pk_mu);
-    prog_keys_t *k = g_pk ? (prog_keys_t *)CFDictionaryGetValue(g_pk, (const void *)(uintptr_t)serial) : NULL;
-    if (k) { CFDictionaryRemoveValue(g_pk, (const void *)(uintptr_t)serial); free(k); }
-    pthread_mutex_unlock(&g_pk_mu);
-#else
     pthread_mutex_lock(&g_pk_mu);
     size_t mask = g_pk_cap - 1;
     size_t i = (size_t)(serial * 0x9E3779B97F4A7C15ull) & mask;
@@ -924,7 +882,6 @@ void prog_key_forget(uint64_t serial) {
         }
     }
     pthread_mutex_unlock(&g_pk_mu);
-#endif
 }
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
@@ -2299,7 +2256,20 @@ static void slow_emit(uint64_t f) {
 // 33 ms on the efficiency cores, the replay thread took 23 ms of CPU a frame at 1.55 GHz behind it, and the process ran 1-5% of its CPU time on performance cores at 25 fps.
 // DM_RT=0 leaves every thread on its QoS (for power A/B); DM_RT_FRAME=0 declares on the acquire thread only; DM_RT_COMP=<ms> fixes the acquire thread's computation
 // (default auto). The acquire thread declares 2 ms at its first period, before any window, as it always has.
-static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: no thread gets a time-constraint policy (QoS only)"); } return v; }
+static int rt_on(void) {
+#ifdef __linux__
+    // The Mach time-constraint policy has no implementation in the Linux host.
+    return 0;
+#else
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_RT");
+        v = !(e && !strcmp(e, "0"));
+        if (!v) LOG("[nvn] DM_RT=0: no thread gets a time-constraint policy (QoS only)");
+    }
+    return v;
+#endif
+}
 static int rt_frame_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT_FRAME"); v = !(e && !strcmp(e, "0")); if (!v && rt_on()) LOG("[nvn] DM_RT_FRAME=0: only the acquire thread declares a time-constraint policy"); } return v; }
 static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_RT_COMP"); v = e && *e && strcmp(e, "auto") ? atoi(e) : -1; } return v; }   // −1 = auto
 #define RT_THREADS 8
@@ -2968,11 +2938,7 @@ static void vpool_taken(const pool_t *o) {
 }
 static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     if (!(o->flags & 0x200)) return NULL;
-#if TARGET_OS_IPHONE   // 1 GB: Monster Hunter Rise's buffers stay under 0x20100000 through its opening, its textures (32 GB in) are read through the page table, and 4 GB guest + 1 GB stays near the 5 GB proven on a phone
-    uint64_t len = o->size < (1ull << 30) ? o->size : 1ull << 30;
-#else
     uint64_t len = o->size < (64ull << 30) ? o->size : 64ull << 30;
-#endif
     len = (len + (uint64_t)getpagesize() - 1) & ~((uint64_t)getpagesize() - 1);
     void *a = mmap(NULL, len, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (a == MAP_FAILED) { LOG("[RED] virtual pool %p: cannot reserve %#llx bytes of address space (errno %d)", (const void *)o, (unsigned long long)len, errno); return NULL; }

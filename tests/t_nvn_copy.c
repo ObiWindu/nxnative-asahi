@@ -8,6 +8,7 @@
 #include <string.h>
 
 extern void *dm_nvn_test_lookup(const char *name);
+extern void nvn_queue_test_hold(int on);
 extern void mtl_read_texels(const void *texture, unsigned level, unsigned layer,
                             const NVNcopyRegion *region, uint8_t *dst,
                             size_t row_stride, size_t image_stride);
@@ -401,6 +402,33 @@ int main(void) {
     CHECK(partial_volume_clear_ok,
           "3D partial clear updates the requested voxel and preserves its neighboring voxel");
 
+    NVNtextureView volume_attachment;
+    NVNF(nvnTextureViewSetDefaults)(&volume_attachment);
+    NVNF(nvnTextureViewSetLayers)(&volume_attachment, 1, 1);
+    const NVNtexture *volume_targets[] = {&volume};
+    const NVNtextureView *volume_views[] = {&volume_attachment};
+    const float volume_red[4] = {1, 0, 0, 1}, volume_blue[4] = {0, 0, 1, 1};
+    uint8_t volume_result[2 * 4 * 4 * 4] = {0};
+    NVNcopyRegion first_two_slices = {0, 0, 0, 4, 4, 2};
+    NVNcopyRegion full_volume = {0, 0, 0, 4, 4, 4};
+    NVNF(nvnCommandBufferBeginRecording)(&cb_read_volume_slice);
+    NVNF(nvnCommandBufferClearTexture)(&cb_read_volume_slice, &volume, NULL, &full_volume, volume_red, 0xf);
+    NVNF(nvnCommandBufferSetRenderTargets)(&cb_read_volume_slice, 1, volume_targets,
+                                          volume_views, NULL, NULL);
+    NVNF(nvnCommandBufferSetScissor)(&cb_read_volume_slice, 0, 0, 4, 4);
+    NVNF(nvnCommandBufferClearColor)(&cb_read_volume_slice, 0, volume_blue, 0xf);
+    NVNF(nvnCommandBufferCopyTextureToBuffer)(&cb_read_volume_slice, &volume, NULL,
+        &first_two_slices, (NVNbufferAddress)(uintptr_t)volume_result, 0);
+    hrv = NVNF(nvnCommandBufferEndRecording)(&cb_read_volume_slice);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &hrv);
+    NVNF(nvnQueueFinish)(&q);
+    int slice_clear_ok = 1;
+    for (unsigned i = 0; i < 16; i++) {
+        slice_clear_ok &= memcmp(volume_result + i * 4, (const uint8_t[]){255, 0, 0, 255}, 4) == 0;
+        slice_clear_ok &= memcmp(volume_result + 64 + i * 4, (const uint8_t[]){0, 0, 255, 255}, 4) == 0;
+    }
+    CHECK(slice_clear_ok, "clearing a 3D framebuffer view affects only its selected slice");
+
     // A full clear through a texture view affects only the selected mip and
     // array layer; it must not broaden to the backing image's other subresources.
     const float view_clear[4] = {0, 0, 1, 1};
@@ -425,6 +453,20 @@ int main(void) {
                       unselected[i * 4 + 2] == 0 && unselected[i * 4 + 3] == 0;
     }
     CHECK(selected_blue && other_zero, "texture-view clear touches only mip 1, array layer 1");
+    // Hold replay until the guest has finalized the texture used by the
+    // queued readback. Its GPU-only result must survive the finalization.
+    uint8_t retired[16] = {0};
+    NVNF(nvnCommandBufferBeginRecording)(&cb_view_clear);
+    NVNF(nvnCommandBufferCopyTextureToBuffer)(&cb_view_clear, &aa, &av, &view_clear_region,
+        (NVNbufferAddress)(uintptr_t)retired, 0);
+    hvclear = NVNF(nvnCommandBufferEndRecording)(&cb_view_clear);
+    nvn_queue_test_hold(1);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &hvclear);
+    NVNF(nvnTextureFinalize)(&aa);
+    nvn_queue_test_hold(0);
+    NVNF(nvnQueueFinish)(&q);
+    CHECK(memcmp(retired, selected, sizeof retired) == 0,
+          "queued readback preserves the finalized texture's GPU contents");
     printf("\n%s (%d failure%s)\n", g_fail ? "NVN COPY TEST FAILED" : "NVN COPY TEST PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

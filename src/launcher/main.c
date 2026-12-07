@@ -20,6 +20,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "dmsh_chain.h"
+
 #ifndef NXNATIVE_DEFAULT_GAMES_DIR
 #define NXNATIVE_DEFAULT_GAMES_DIR ""
 #endif
@@ -303,19 +305,13 @@ static char **env_build(const game_t *g, char **buf, int *n) {
     snprintf(tmp, sizeof tmp, "DM_SAVE=%s", save); v[(*n)++] = strdup(tmp);
     snprintf(tmp, sizeof tmp, "DM_TEMP=%s", temp); v[(*n)++] = strdup(tmp);
     if (is_dir(shaders)) {
-        // Prefer a b-<chain> directory inside <game>/shaders; the runtime wants
-        // the versioned directory itself.
-        char use[1600]; snprintf(use, sizeof use, "%s", shaders);
-        DIR *sd = opendir(shaders);
-        if (sd) {
-            struct dirent *de;
-            while ((de = readdir(sd))) {
-                if (de->d_name[0] != 'b' || de->d_name[1] != '-') continue;
-                char cand[1800]; snprintf(cand, sizeof cand, "%s/%s", shaders, de->d_name);
-                if (is_dir(cand)) { snprintf(use, sizeof use, "%s", cand); break; }
-            }
-            closedir(sd);
-        }
+        char image[1600], loose[1600];
+        snprintf(image, sizeof image, "%s/b-%s.img", shaders, DMSH_CHAIN);
+        snprintf(loose, sizeof loose, "%s/b-%s", shaders, DMSH_CHAIN);
+        const char *use = shaders;
+        struct stat st;
+        if (stat(image, &st) == 0 && S_ISREG(st.st_mode)) use = image;
+        else if (is_dir(loose)) use = loose;
         snprintf(tmp, sizeof tmp, "NX_NVN_SHADER_CACHE=%s", use); v[(*n)++] = strdup(tmp);
     }
     if (g->fps) { snprintf(tmp, sizeof tmp, "DM_FPS_TARGET=%d", g->fps); v[(*n)++] = strdup(tmp); }
@@ -348,7 +344,6 @@ static int launch(const game_t *g, int dry_run) {
     argv[ac++] = g->runtime;
     argv[ac++] = "run";
     argv[ac++] = g->dir;
-    argv[ac++] = "main";
     argv[ac] = NULL;
     if (dry_run) {
         printf("game: %s (%s)\n", g->name, g->id);

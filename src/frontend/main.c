@@ -27,7 +27,8 @@ static void usage(const char *argv0) {
            "commands:\n"
            "  sysinfo              print host, page-size and memory information\n"
            "  vk-info              initialize Vulkan and print the capability matrix\n"
-           "  run <game-dir>       run a prepared game directory (host build required)\n"
+           "  run <game-dir> [mod...] [-- game arguments...]\n"
+           "                       run the profile modules unless named explicitly\n"
            "  version              print the version\n"
            "  profile              print the compiled profile (title ID and name)\n"
            "  help                 this text\n"
@@ -73,7 +74,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "run")) {
         if (argc < 3) { NX_LOGE("run needs a prepared game directory"); return 2; }
         /* The host takes argv[0] as the program name and argv[1] as the module
-           directory; pass any guest arguments through after it. */
+           directory; pass optional module names and guest arguments through. */
         int hargc = argc - 1;
         char **hargv = calloc((size_t)hargc + 1, sizeof *hargv);
         if (!hargv) return 1;

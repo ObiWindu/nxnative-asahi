@@ -36,6 +36,13 @@ typedef struct {
 } NxVkCaps;
 
 typedef struct {
+    VkCommandBuffer commands;
+    VkSemaphore acquired;
+    VkFence copied;
+    uint64_t ticket;
+} NxVkPresentSlot;
+
+typedef struct {
     VkInstance instance;
     VkPhysicalDevice physical;
     VkDevice device;
@@ -56,7 +63,13 @@ typedef struct {
     VkExtent2D swap_extent;
     uint32_t swap_count;
     VkImage swap_images[8];
-    VkImageView swap_views[8];
+    VkSemaphore swap_ready[8];
+    VkFence swap_presented[8];
+    VkBool32 swap_present_pending[8];
+    uint32_t swap_present_cursor;
+    VkBool32 swap_maintenance;
+    NxVkPresentSlot present_slots[2];
+    uint64_t present_ticket;
     int swap_dirty;
 } NxVk;
 
@@ -100,10 +113,12 @@ int nx_vk_oneshot_end(NxVk *vk, VkCommandBuffer cb);
 int nx_vk_wait_idle(NxVk *vk);
 
 // Presentation: blit an image into the window's swapchain and present it. The
-// image is left in `src_layout`. Returns 0 on success, 1 when there is no
-// surface/swapchain (headless), -1 on a Vulkan failure.
+// image is left in `src_layout`. A returned copy ticket protects the source
+// image until the blit completes. Returns 0 on success, 1 when presentation
+// is unavailable, or -1 on a Vulkan failure.
 int nx_vk_present_image(NxVk *vk, VkImage src, VkImageLayout src_layout, uint32_t width, uint32_t height,
-                        const int crop[4], int flip_y);
+                        const int crop[4], int flip_y, uint64_t *copy_ticket);
+int nx_vk_present_wait(NxVk *vk, uint64_t ticket);
 int nx_vk_has_surface(const NxVk *vk);
 
 // Capability checks used before creating pipelines.

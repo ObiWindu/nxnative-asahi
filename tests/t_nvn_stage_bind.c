@@ -32,7 +32,7 @@ int main(void) {
     int (*st)(void *) = (void *)dlsym(lib, "shaderc_result_get_compilation_status");
     if (!ci || !oi || !co || !by || !le || !st) { printf("SKIP: shaderc entry points are missing\n"); return 0; }
 
-    char dir[] = "/tmp/opencode/nvn-stage-XXXXXX";
+    char dir[] = "/tmp/nvn-stage-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     setenv("NX_NVN_SHADER_CACHE", dir, 1);
     const char *vs_src =

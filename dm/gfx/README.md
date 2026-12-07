@@ -84,25 +84,14 @@ Binding conventions followed during translation (the NVN driver's layout, the sa
 
 | Location | Contents |
 |---|---|
-| `nvn/hle_nvn.c` | Interface layer: NVN takeover, object implementations, command recording, presentation pacing |
-| `nvn/nvn_mtl.m`, `nvn/nvn_mtl.h` | Replay layer: Metal device, memory pools, textures, shader loading, pipelines, drawing, presentation |
-| `nvn/nvn_owner.m`, `nvn/nvn_owner.h` | The resource owner: live and ghost serials, live texture objects, texture and program pins, the held counts, the sharing table and its index, the change generation, retirement's eligibility |
-| `nvn/nvn_obj.h` | Host-side object layouts and the command record format, shared by both layers |
-| `nvn/nvn_entry.S`, `nvn/nvn_thunks.S` | Entries for the unimplemented stub and the timing wrapper, per-function thunks |
-| `nvn/nvn_tex.c`, `nvn/nvn_tex.h` | Storage size, alignment and per-level offsets of block-linear textures (ported from deko3d) |
-| `nvn/nvn_dirty.c`, `nvn/nvn_dirty.h` | Tracks dirty pages of game memory with write protection, to decide whether texture contents have changed and need re-uploading |
-| `nvn/nvn_refl.m`, `nvn/nvn_refl.h` | Converts shader reflection json into fixed-length C arrays, so that drawing only walks arrays |
-| `nvn/nvn_hmap.h`, `nvn/nvn_pace.h`, `nvn/nvn_pso_skey.h`, `nvn/nvn_primitive.h` | Hash table, presentation pacer, pipeline manifest key, indexed triangle fans and quads as triangle lists (primitive restart kept) |
-| `nvn/nvn_builtin.h` | Hand-written MSL for the 4 compute shaders embedded in the main program |
-| `nvn/include/nvn.h` | NVN interface declarations (third party; for the license see the file header) |
-| `nvn/names.txt` | The NVN API name list. The per-game tables described above live in the game profile `dm/games/<id>/` (named after the base game's title ID; tools pick it with `DM_GAME`, make with `GAME`; there is no default game) |
-| `tex/` | Texture format mapping, deswizzling, BC decompression, see [tex/README.md](tex/README.md) |
-| `vk/hle_vk.m` | Vulkan on Metal, for games that render with Vulkan (Hades, Super Mario Galaxy); their SPIR-V shaders are translated by `tools/vk_shaders.py` |
-| `gl/hle_gl.m` | OpenGL through EGL on Metal, for games that render with NVIDIA's GL driver (Digimon Story Cyber Sleuth: Complete Edition; Balatro, LÖVE on its core-profile paths); their GLSL sources are translated by `tools/gl_shaders.py` (glslang, then SPIRV-Cross) |
-| `metal/` | A standalone minimal Metal offscreen example, not compiled into the host, see [metal/README.md](metal/README.md) |
-| `tools/` | Offline tools, see below |
-| `tests/` | Unit tests |
-| `hle_vi.c`, `hle_nv.c` | Glue layer for display service and graphics driver initialization: returns host static objects or does nothing |
+| `nvn/hle_nvn.c`, `nvn/nvn_queue.inc` | NVN entry points, command recording and queue pacing |
+| `nvn/nvn_obj.h` | NVN object layouts and command records |
+| `nvn/nvn_tex.c`, `nvn/nvn_dirty.c` | Block-linear texture layouts and dirty tracking |
+| `tex/` | Texture format handling and deswizzling |
+| `tools/` | Shader extraction, translation and reflection |
+| `hle_vi.c`, `hle_nv.c` | Display service and graphics driver glue |
+
+The [Asahi graphics architecture](../../docs/GRAPHICS.md) describes the Vulkan replay, the direct Vulkan API and the Linux tests.
 
 The scripts in `tools/`; usage is written in each file's header:
 

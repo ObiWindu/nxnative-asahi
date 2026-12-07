@@ -1,10 +1,9 @@
-"""proc_group.py and its two callers, the NSP script's run and regress.py's run_heavy, on real process trees (fixtures/proc_tree.py: a wrapper and a child of it in the
+"""proc_group.py and the NSP script's run on real process trees (fixtures/proc_tree.py: a wrapper and a child of it in the
 group the supervisor owns, each ready before the test acts): a cancellation (an interrupt raised in the progress callback, a SIGTERM, a SIGHUP, an error writing the log, a second
 interrupt, a paused job) stops the whole group within its grace period, a child left running after the wrapper's normal exit (holding the output or not) is stopped and
 fails the step, exit codes in ok pass and others fail, and cli gives SIGTERM's and SIGHUP's handlers back. Every check is that no process of the group is left, not only the wrapper.
 No game files needed; a temporary folder per test."""
 import contextlib
-import ctypes
 import importlib.util
 import io
 import os
@@ -15,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
 
@@ -33,7 +31,6 @@ def load(name, path):
 
 
 nsp = load('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
-regress = load('regress', REPO / 'scripts/regress.py')
 BOUND = 10.0   # seconds any one stop may take here (the grace periods below are shorter)
 
 
@@ -213,53 +210,6 @@ class Cli(Tree):
         self.assertEqual(self.marks(), ['TERM'])
 
 
-class Heavy(Tree):
-    """regress.py's run_heavy: the output goes to a file, the group is paused while the measuring lock is held"""
-    def setUp(self):
-        super().setUp()
-        for cm in (mock.patch.object(regress, 'say'), mock.patch.object(regress, 'HEAVY_POLL', 0.01)):
-            cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
-        self.log.parent.mkdir()
-        self.a = NS(pause_lock=self.dir / 'lock')
-
-    def heavy(self, *opts, holders):   # holders: what lock_holder returns, call by call (a callable is called; the first call waits for READY)
-        calls, ids = iter(holders), []
-        def holder(_):
-            if not ids: ids.append(self.wait_ready())
-            h = next(calls, None)
-            return h() if callable(h) else h
-        with mock.patch.object(regress.bench, 'lock_holder', side_effect=holder):
-            try: r = regress.run_heavy(self.cmd(*opts, fifo=True), self.log, self.dir, None, self.a, 'job')
-            except BaseException as e: r = e   # noqa: BLE001
-        return r, ids[0] if ids else (-1, -1)
-
-    def test_an_interrupt_while_paused_resumes_then_stops(self):   # a paused group gets the interrupt only once resumed: its handler marks it
-        seen = []
-        def interrupt():
-            seen.append([proc_status(p) for p, _ in proc_group.members(self.pgids[-1])])
-            raise KeyboardInterrupt
-        r, (w, c) = self.heavy(holders=[0, interrupt])   # pid 0: an owner the lock file does not name still pauses the job
-        self.assertIsInstance(r, KeyboardInterrupt)
-        self.assertEqual(seen, [['stopped', 'stopped']])
-        self.assert_gone(w, c)
-        self.assertEqual(self.marks(), ['INT'])
-
-    def test_paused_seconds(self):
-        clock = iter([100.0, 130.0])
-        with mock.patch.object(regress, 'time', NS(time=lambda: next(clock))):
-            r, (w, c) = self.heavy('--child', 'mark+cont', '--wrapper', 'join:0', holders=[4242, None])
-        self.assertEqual(r, (0, 30))
-        self.assertEqual(self.marks(), ['CONT'])
-        self.assert_gone(w, c)
-
-    def test_exit_status_and_stragglers(self):
-        r, _ = self.heavy('--child', 'exit', '--wrapper', 'join:7', holders=[])
-        self.assertEqual(r, (7, 0))
-        r, (w, c) = self.heavy('--wrapper', 'exit:0', holders=[])
-        self.assertEqual(r, (1, 0))
-        self.assert_gone(w, c)
-        self.assertIn(f'pid {c}', self.log.read_text().splitlines()[-1])
-
 
 class Supervisor(Tree):
     """proc_group.Group on its own"""
@@ -290,14 +240,13 @@ class Supervisor(Tree):
 
 
 def proc_status(pid):   # a process's state: gone, zombie, stopped or running
-    if proc_group._libproc is None:   # Linux: /proc
-        try:
-            state = open(f'/proc/{pid}/stat').read().split()[2]
-        except OSError: return 'gone'
-        return {'Z': 'zombie', 'T': 'stopped', 't': 'stopped'}.get(state, 'running')
-    info = ctypes.create_string_buffer(136)
-    if proc_group._libproc.proc_pidinfo(pid, 3, 0, info, 136) != 136: return 'gone'
-    return {5: 'zombie', 4: 'stopped'}.get(int.from_bytes(info.raw[4:8], 'little'), 'running')
+    try:
+        with open(f'/proc/{pid}/stat') as source:
+            stat = source.read()
+    except OSError:
+        return 'gone'
+    state = stat[stat.rfind(')') + 2:].split()[0]
+    return {'Z': 'zombie', 'T': 'stopped', 't': 'stopped'}.get(state, 'running')
 
 
 if __name__ == '__main__':

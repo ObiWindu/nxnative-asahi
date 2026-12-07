@@ -2,6 +2,7 @@
 #include "platform/linux/nx_platform.h"
 
 #include <dlfcn.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dm_input.h"   // host input seam (dm/host/dm_input.h)
@@ -18,10 +19,11 @@ typedef struct SDL_Window SDL_Window;
 typedef struct SDL_Gamepad SDL_Gamepad;
 typedef uint32_t SDL_InitFlags;
 typedef uint64_t SDL_WindowFlags;
-typedef uint64_t SDL_JoystickID;
+typedef uint32_t SDL_JoystickID;
 
 enum { SDL_INIT_VIDEO = 0x00000020u, SDL_INIT_JOYSTICK = 0x00000200u, SDL_INIT_GAMEPAD = 0x00002000u, SDL_INIT_AUDIO = 0x00000010u };
 enum { SDL_WINDOW_VULKAN = 0x10000000ull, SDL_WINDOW_RESIZABLE = 0x00000020ull };
+enum { SDL_EVENT_QUIT = 0x100, SDL_EVENT_WINDOW_CLOSE_REQUESTED = 0x210 };
 
 typedef struct {
     void *pfn;
@@ -39,25 +41,25 @@ struct NxWindow {
 
 static void *g_sdl;
 static int g_sdl_refs;
-static int (*p_SDL_Init)(SDL_InitFlags);
-static int (*p_SDL_InitSubSystem)(SDL_InitFlags);
+static bool (*p_SDL_Init)(SDL_InitFlags);
+static bool (*p_SDL_InitSubSystem)(SDL_InitFlags);
 static void (*p_SDL_Quit)(void);
 static const char *(*p_SDL_GetError)(void);
 static SDL_Window *(*p_SDL_CreateWindow)(const char *, int, int, SDL_WindowFlags);
 static void (*p_SDL_DestroyWindow)(SDL_Window *);
-static int (*p_SDL_PollEvent)(void *);
-static int (*p_SDL_GetWindowSizeInPixels)(SDL_Window *, int *, int *);
+static bool (*p_SDL_PollEvent)(void *);
+static bool (*p_SDL_GetWindowSizeInPixels)(SDL_Window *, int *, int *);
 static const char *(*p_SDL_GetCurrentVideoDriver)(void);
-static int (*p_SDL_Vulkan_GetInstanceExtensions)(SDL_Window *, unsigned *, const char *const **);
-static int (*p_SDL_Vulkan_CreateSurface)(SDL_Window *, VkInstance, const VkAllocationCallbacks *, VkSurfaceKHR *);
-static int (*p_SDL_SetWindowTitle)(SDL_Window *, const char *);
-static int (*p_SDL_SetWindowSize)(SDL_Window *, int, int);
+static const char *const *(*p_SDL_Vulkan_GetInstanceExtensions)(uint32_t *);
+static bool (*p_SDL_Vulkan_CreateSurface)(SDL_Window *, VkInstance, const VkAllocationCallbacks *, VkSurfaceKHR *);
+static bool (*p_SDL_SetWindowTitle)(SDL_Window *, const char *);
+static bool (*p_SDL_SetWindowSize)(SDL_Window *, int, int);
 static const uint8_t *(*p_SDL_GetKeyboardState)(int *);
 static SDL_JoystickID *(*p_SDL_GetGamepads)(int *);
 static void (*p_SDL_free)(void *);
 static SDL_Gamepad *(*p_SDL_OpenGamepad)(SDL_JoystickID);
 static void (*p_SDL_CloseGamepad)(SDL_Gamepad *);
-static int (*p_SDL_GetGamepadButton)(SDL_Gamepad *, int);
+static bool (*p_SDL_GetGamepadButton)(SDL_Gamepad *, int);
 static int16_t (*p_SDL_GetGamepadAxis)(SDL_Gamepad *, int);
 static const char *(*p_SDL_GetGamepadName)(SDL_Gamepad *);
 
@@ -198,12 +200,12 @@ static void poll_input(NxWindow *w) {
 
 int nx_window_poll(NxWindow *w) {
     if (!w) return 0;
-    unsigned char ev[256];
+    _Alignas(uint64_t) unsigned char ev[256];
     while (p_SDL_PollEvent(ev)) {
         uint32_t type;
         memcpy(&type, ev, sizeof type);
-        if (type == 0x100u) w->should_close = 1;          // SDL_EVENT_QUIT
-        else if (type == 0x101u) w->should_close = 1;     // SDL_EVENT_WINDOW_CLOSE_REQUESTED
+        if (type == SDL_EVENT_QUIT || type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+            w->should_close = 1;
     }
     poll_input(w);
     return !w->should_close;
@@ -235,11 +237,15 @@ VkSurfaceKHR nx_window_vulkan_surface(NxWindow *w, VkInstance instance) {
 }
 
 int nx_window_vulkan_extensions(NxWindow *w, unsigned *count, const char *const **names) {
-    if (!w || !w->win) return -1;
-    if (!p_SDL_Vulkan_GetInstanceExtensions(w->win, count, names)) {
+    if (!w || !w->win || !w->vulkan) return -1;
+    uint32_t extension_count = 0;
+    const char *const *extensions = p_SDL_Vulkan_GetInstanceExtensions(&extension_count);
+    if (!extensions) {
         NX_LOGE("SDL_Vulkan_GetInstanceExtensions failed: %s", p_SDL_GetError());
         return -1;
     }
+    *count = extension_count;
+    *names = extensions;
     return 0;
 }
 

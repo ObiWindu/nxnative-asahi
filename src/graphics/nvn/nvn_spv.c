@@ -8,6 +8,9 @@
 #include "nvn_spv.h"
 #include "nvn_json.h"
 #include "platform/linux/nx_platform.h"
+#include "romfs_image.h"
+
+#include <pthread.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +30,7 @@ typedef struct {
     int kind;
     uint32_t elem;
     uint32_t count;
-    uint32_t sampled, dim;
+    uint32_t sampled, dim, arrayed;
     int block;
 } spv_type;
 
@@ -74,7 +77,7 @@ static int spv_parse(const uint32_t *w, size_t n, spv_mod *m) {
         case SPV_OP_TYPE_IMAGE:
             if (nops >= 8) {
                 if (!spv_id_valid(m, o[0])) { spv_free(m); return -1; }
-                m->type_of[o[0]] = SPV_OP_TYPE_IMAGE; m->types[o[0]].sampled = o[6]; m->types[o[0]].dim = o[2];
+                m->type_of[o[0]] = SPV_OP_TYPE_IMAGE; m->types[o[0]].sampled = o[6]; m->types[o[0]].dim = o[2]; m->types[o[0]].arrayed = o[4];
             } else { spv_free(m); return -1; }
             break;
         case SPV_OP_TYPE_SAMPLER:
@@ -153,8 +156,10 @@ static uint32_t spv_const_value(const spv_mod *m, uint32_t type_id) {
 }
 
 // Resolve a pointee type into a Vulkan descriptor type and array length.
-static VkDescriptorType spv_descriptor(const spv_mod *m, uint32_t type_id, uint32_t *count, int storage_class) {
+static VkDescriptorType spv_descriptor(const spv_mod *m, uint32_t type_id, uint32_t *count,
+                                       int storage_class, VkImageViewType *view_type) {
     *count = 1;
+    *view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
     for (int depth = 0; depth < 8 && type_id && type_id < m->bound; depth++) {
         uint32_t k = m->type_of[type_id];
         if (k == SPV_OP_TYPE_ARRAY || k == SPV_OP_TYPE_RUNTIME_ARRAY) {
@@ -167,16 +172,18 @@ static VkDescriptorType spv_descriptor(const spv_mod *m, uint32_t type_id, uint3
             type_id = m->types[type_id].elem;
             continue;
         }
-        if (k == SPV_OP_TYPE_SAMPLED_IMAGE) {
-            uint32_t img = m->types[type_id].elem;
-            if (img < m->bound && m->type_of[img] == SPV_OP_TYPE_IMAGE && m->types[img].dim == 5)
-                return m->types[img].sampled == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-            return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        }
         if (k == SPV_OP_TYPE_SAMPLER) return VK_DESCRIPTOR_TYPE_SAMPLER;
-        if (k == SPV_OP_TYPE_IMAGE) {
-            if (m->types[type_id].dim == 5) return m->types[type_id].sampled == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-            return m->types[type_id].sampled == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        if (k == SPV_OP_TYPE_IMAGE || k == SPV_OP_TYPE_SAMPLED_IMAGE) {
+            uint32_t image = k == SPV_OP_TYPE_IMAGE ? type_id : m->types[type_id].elem;
+            if (!spv_id_valid(m, image) || m->type_of[image] != SPV_OP_TYPE_IMAGE)
+                return VK_DESCRIPTOR_TYPE_MAX_ENUM;
+            const spv_type *t = &m->types[image];
+            if (t->dim == 1)  // SPIR-V Dim2D
+                *view_type = t->arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+            if (t->dim == 5)
+                return t->sampled == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            if (k == SPV_OP_TYPE_SAMPLED_IMAGE) return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            return t->sampled == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         }
         if (k == SPV_OP_TYPE_STRUCT) {
             if (storage_class == SPV_STORAGE_STORAGE_BUFFER) return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -231,12 +238,16 @@ static int spv_reflect(const spv_mod *m, nvn_desc_bind *out, int max) {
                     j += w2;
                 }
                 uint32_t count = 1;
-                VkDescriptorType dt = spv_descriptor(m, pointee, &count, sc);
+                VkImageViewType view_type;
+                VkDescriptorType dt = spv_descriptor(m, pointee, &count, sc, &view_type);
                 if (dt == VK_DESCRIPTOR_TYPE_MAX_ENUM || n >= max) return -1;
                 uint32_t desc_set = set >= 0 ? (uint32_t)set : 0;
                 for (int j = 0; j < n; j++)
                     if (out[j].binding == (uint32_t)binding && out[j].set == desc_set) return -1;
-                out[n] = (nvn_desc_bind){(uint32_t)binding, desc_set, dt, count, -1};
+                out[n] = (nvn_desc_bind){
+                    .binding = (uint32_t)binding, .set = desc_set, .type = dt,
+                    .count = count, .refl = -1, .view_type = view_type,
+                };
                 spv_var_name(m, id, out[n].name, sizeof out[n].name);
                 n++;
             }
@@ -294,7 +305,41 @@ void nvn_shader_key_hex(const uint8_t key[8], char out[17]) {
     for (int i = 0; i < 8; i++) snprintf(out + 2 * i, 3, "%02x", key[i]);
 }
 
-static uint8_t *read_file(const char *path, size_t *n) {
+// Keep the index open while loading a library. A new path replaces it, and
+// each returned blob is private because replay rewrites the SPIR-V in place.
+static uint8_t *read_image_file(const char *path, const char *name, size_t *size) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static romfs_img *image;
+    static char *image_path;
+    uint8_t *bytes = NULL;
+    pthread_mutex_lock(&lock);
+    if (!image_path || strcmp(image_path, path)) {
+        romfs_image_close(image);
+        free(image_path);
+        image = romfs_image_open(path);
+        image_path = image ? strdup(path) : NULL;
+    }
+    const img_ent *entry = image ? romfs_image_find_child(image, &image->e[0], name, strlen(name)) : NULL;
+    if (entry && entry->type && entry->b && entry->b <= SIZE_MAX) {
+        size_t length = (size_t)entry->b;
+        bytes = malloc(length);
+        if (bytes && !romfs_image_read(image->fd, bytes, length, (off_t)entry->a)) {
+            free(bytes);
+            bytes = NULL;
+        }
+        if (bytes) *size = length;
+    }
+    pthread_mutex_unlock(&lock);
+    return bytes;
+}
+
+static uint8_t *read_file(const char *dir, const char *name, size_t *n) {
+    size_t dir_len = strlen(dir);
+    if (dir_len >= 4 && !strcmp(dir + dir_len - 4, ".img"))
+        return read_image_file(dir, name, n);
+    char path[1200];
+    int written = snprintf(path, sizeof path, "%s/%s", dir, name);
+    if (written < 0 || (size_t)written >= sizeof path) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
@@ -314,27 +359,27 @@ static int shader_load_impl(const char *dir, const char *key, int geo, nvn_shade
     snprintf(out->entry, sizeof out->entry, "main");
     out->pos_attr = -1;
     if (!dir || !key) { snprintf(out->load_error, sizeof out->load_error, "no shader cache directory"); return -1; }
-    char path[1200], suffix[16] = "_b";
+    char path[64], suffix[16] = "_b";
     size_t n = 0;
     uint8_t *spv = NULL;
     if (geo >= 0) {
         // A geometry shader has one SPIR-V module per input topology, named as
         // its JSON is (dmsh_build's geometry_finish).
         snprintf(suffix, sizeof suffix, "_bg%d", geo);
-        snprintf(path, sizeof path, "%s/%s%s.spv", dir, key, suffix);
-        spv = read_file(path, &n);
+        snprintf(path, sizeof path, "%s%s.spv", key, suffix);
+        spv = read_file(dir, path, &n);
     } else {
-        snprintf(path, sizeof path, "%s/%s_b.spv", dir, key);
-        spv = read_file(path, &n);
+        snprintf(path, sizeof path, "%s_b.spv", key);
+        spv = read_file(dir, path, &n);
         if (!spv) {
-            snprintf(path, sizeof path, "%s/%s.spv", dir, key);
-            spv = read_file(path, &n);
+            snprintf(path, sizeof path, "%s.spv", key);
+            spv = read_file(dir, path, &n);
         }
         if (!spv) {
             // A geometry shader's base variant is <key>_bg0; the JSON has the
             // same suffix. Draws pick the topology-specific variant later.
-            snprintf(path, sizeof path, "%s/%s_bg0.spv", dir, key);
-            spv = read_file(path, &n);
+            snprintf(path, sizeof path, "%s_bg0.spv", key);
+            spv = read_file(dir, path, &n);
             if (spv) snprintf(suffix, sizeof suffix, "%s", "_bg0");
         }
     }
@@ -367,9 +412,9 @@ static int shader_load_impl(const char *dir, const char *key, int geo, nvn_shade
     spv_free(&m);
     if (!out->entry[0]) snprintf(out->entry, sizeof out->entry, "main");
 
-    snprintf(path, sizeof path, "%s/%s%s.json", dir, key, suffix);
+    snprintf(path, sizeof path, "%s%s.json", key, suffix);
     size_t jn = 0;
-    uint8_t *jt = read_file(path, &jn);
+    uint8_t *jt = read_file(dir, path, &jn);
     if (jt) {
         nj_arena arena;
         nj_val *root = nj_parse((const char *)jt, jn, &arena);

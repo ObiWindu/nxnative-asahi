@@ -19,7 +19,7 @@ extern void *dm_nvn_test_lookup(const char *name);
 int main(void) {
     void *lib = dlopen("libshaderc_shared.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { printf("SKIP: libshaderc is not installed\n"); return 0; }
-    char dir[] = "/tmp/opencode/nvn-compute-XXXXXX";
+    char dir[] = "/tmp/nvn-compute-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     setenv("NX_NVN_SHADER_CACHE", dir, 1);
     const char *src =

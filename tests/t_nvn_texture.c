@@ -40,7 +40,7 @@ static int put(const char *path, const void *p, size_t n) {
 int main(void) {
     void *lib = dlopen("libshaderc_shared.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { printf("SKIP: libshaderc is not installed\n"); return 0; }
-    char dir[] = "/tmp/opencode/nvn-draw-XXXXXX";
+    char dir[] = "/tmp/nvn-draw-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     setenv("NX_NVN_SHADER_CACHE", dir, 1);
     const char *vs_src =
@@ -108,8 +108,8 @@ int main(void) {
     enum { ARRAY_TEX_COUNT = 17 };
     NVNtextureBuilder stb; NVNtexture src[ARRAY_TEX_COUNT];
     NVNF(nvnTextureBuilderSetDefaults)(&stb); NVNF(nvnTextureBuilderSetDevice)(&stb, &dev);
-    NVNF(nvnTextureBuilderSetTarget)(&stb, NVN_TEXTURE_TARGET_2D);
-    NVNF(nvnTextureBuilderSetSize2D)(&stb, 1, 1);
+    NVNF(nvnTextureBuilderSetTarget)(&stb, NVN_TEXTURE_TARGET_2D_ARRAY);
+    NVNF(nvnTextureBuilderSetSize3D)(&stb, 1, 1, 1);
     NVNF(nvnTextureBuilderSetFormat)(&stb, NVN_FORMAT_RGBA8);
     NVNF(nvnTextureBuilderSetFlags)(&stb, NVN_TEXTURE_FLAGS_LINEAR);
     for (int i = 0; i < ARRAY_TEX_COUNT; i++) {
@@ -130,6 +130,9 @@ int main(void) {
     float *tint = (float *)(storage + 0x60000);
     tint[0] = 0; tint[1] = 0; tint[2] = 1; tint[3] = 1;
     *(uint32_t *)(storage + 0x60010) = 16;
+    float *second_tint = (float *)(storage + 0x60020);
+    second_tint[0] = 1; second_tint[1] = 0; second_tint[2] = 0; second_tint[3] = 1;
+    *(uint32_t *)(storage + 0x60030) = 16;
 
     static uint8_t ctl_vs[0x880], ctl_ps[0x880];
     ctl_ps[0] = 1;
@@ -168,6 +171,10 @@ int main(void) {
     NVNF(nvnVertexStreamStateSetDivisor)(&vs, 0);
     NVNF(nvnCommandBufferBindVertexStreamState)(&cb, 1, &vs);
     NVNF(nvnCommandBufferBindVertexBuffer)(&cb, 0, (NVNbufferAddress)(uintptr_t)(storage + 0x8000), 24);
+    NVNF(nvnCommandBufferSetScissor)(&cb, 0, 0, 32, 64);
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNF(nvnCommandBufferSetScissor)(&cb, 32, 0, 32, 64);
+    NVNF(nvnCommandBufferBindUniformBuffer)(&cb, NVN_SHADER_STAGE_FRAGMENT, 1, (NVNbufferAddress)(uintptr_t)second_tint, 32);
     NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
     NVNcommandHandle h = NVNF(nvnCommandBufferEndRecording)(&cb);
     NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
@@ -177,10 +184,13 @@ int main(void) {
     NVNcopyRegion all = {0, 0, 0, 64, 64, 1};
     mtl_read_texels(&tex, 0, 0, &all, px, 64 * 4, 64 * 4);
     const uint8_t *corner = px;
-    const uint8_t *mid = px + (32 * 64 + 32) * 4;
+    const uint8_t *left = px + (32 * 64 + 28) * 4;
+    const uint8_t *right = px + (32 * 64 + 36) * 4;
     CHECK(corner[2] > 200 && corner[0] < 40, "clear reached the target corner: %u %u %u", corner[0], corner[1], corner[2]);
-    CHECK(mid[0] > 40 && mid[0] < 100 && mid[1] > 40 && mid[1] < 100 && mid[2] > 100 && mid[2] < 180,
-          "both array textures + blue tint reached the centre: %u %u %u", mid[0], mid[1], mid[2]);
+    CHECK(left[0] > 40 && left[0] < 100 && left[1] > 40 && left[1] < 100 && left[2] > 100 && left[2] < 180,
+          "the first draw samples both array textures with blue tint: %u %u %u", left[0], left[1], left[2]);
+    CHECK(right[0] > 170 && right[0] < 210 && right[1] > 40 && right[1] < 100 && right[2] < 20,
+          "the second draw uses its own uniform offset and red tint: %u %u %u", right[0], right[1], right[2]);
     printf("\n%s (%d failure%s)\n", g_fail ? "NVN TEXTURE TEST FAILED" : "NVN TEXTURE TEST PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

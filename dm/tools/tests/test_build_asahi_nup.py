@@ -31,11 +31,18 @@ class NupBuild(unittest.TestCase):
             fixture.write_nup(nup, [(0, fixture.TID, 0, fixture.version(marker='old'), fixture.META),
                                     (1, fixture.TID, fixture.VER, fixture.version(main=b'new code', marker='new'), b'')])
             work = root / 'work'
+            library = work / 'shader/cache' / f'b-{nsp.chain_of(REPO)}.img'
+            library.parent.mkdir(parents=True)
+            nsp.shader_lib.write({'0123456789abcdef_b.spv': b'synthetic SPIR-V'}, str(library))
 
-            def rewrite(py, repo, exe, patched, env, logs, g, provisional):
+            def rewrite(py, repo, exe, patched, env, logs, g, provisional, boot_nro):
                 patched.mkdir(parents=True, exist_ok=True)
                 (patched / 'main.patched.bin').write_bytes(b'patched')
                 (patched / 'main.fixups.tsv').write_text('# synthetic\n')
+                (patched / 'main.gates.tsv').write_text('# synthetic gates\n')
+                (patched / 'main.changed.tsv').write_text('# synthetic changes\n')
+                (patched / 'nro.tsv').write_text('# synthetic manifest\n')
+                (patched / 'nro0.patched.bin').write_bytes(b'patched NRO')
                 return g
 
             def sources(exefs, rom, modules):
@@ -55,10 +62,14 @@ class NupBuild(unittest.TestCase):
             self.assertTrue((game / 'game.tsv').is_file())
             self.assertTrue((game / 'main.patched.bin').is_file())
             self.assertTrue((game / 'main.fixups.tsv').is_file())
+            for name in ('main.gates.tsv', 'main.changed.tsv', 'nro.tsv', 'nro0.patched.bin'):
+                self.assertTrue((game / name).is_file(), name)
             self.assertTrue((game / 'romfs').exists())
             self.assertTrue((game / 'save').is_dir())
             self.assertTrue((work / 'run.sh').is_file())
-            self.assertIn('NX_NVN_SHADER_CACHE=', (work / 'run.sh').read_text())
+            self.assertEqual((game / 'shaders' / library.name).resolve(strict=True), library)
+            self.assertIn(f'NX_NVN_SHADER_CACHE={library}', (work / 'run.sh').read_text())
+            self.assertFalse((work / 'shaders').exists())
 
 
 if __name__ == '__main__': unittest.main()

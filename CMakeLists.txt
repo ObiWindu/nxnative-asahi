@@ -146,6 +146,7 @@ target_include_directories(nxnative_shader PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/dm/third_party/vulkan-headers/include
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/dm/host
 )
 target_link_libraries(nxnative_shader PUBLIC nxnative_platform m)
 
@@ -188,6 +189,7 @@ endif()
 # Graphical launcher
 # ---------------------------------------------------------------------------
 add_executable(nxnative-launcher src/launcher/main.c)
+target_include_directories(nxnative-launcher PRIVATE dm/gfx/nvn)
 target_compile_definitions(nxnative-launcher PRIVATE
   NXNATIVE_DEFAULT_GAMES_DIR=""
   NXNATIVE_VERSION="0.1.0")
@@ -239,7 +241,7 @@ if(NXNATIVE_BUILD_TESTS)
 
   add_executable(t_shader_cache tests/t_shader_cache.c)
   target_link_libraries(t_shader_cache PRIVATE nxnative_shader ${CMAKE_DL_LIBS})
-  add_test(NAME shader_cache COMMAND t_shader_cache)
+  add_test(NAME shader_cache COMMAND t_shader_cache ${CMAKE_CURRENT_SOURCE_DIR}/dm/tools/romfs_image.py)
 
   add_executable(t_audio_pcm tests/t_audio_pcm.c)
   target_link_libraries(t_audio_pcm PRIVATE nxnative_platform)

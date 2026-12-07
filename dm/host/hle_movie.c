@@ -13,9 +13,6 @@
 #include "hle_movie_avc.h"   // H.264: VideoToolbox on Apple, libavcodec on Linux (hle_movie_ffmpeg.c)
 #include "hle_movie_yuv.h"   // md_nv12 / md_rgba, shared with hle_codec_video.c
 #include "hle_movie_aac.h"   // AAC: AudioToolbox here on Apple, libavcodec on Linux
-#ifdef __APPLE__
-#include <AudioToolbox/AudioToolbox.h>   // AAC
-#endif
 // Vorbis (movie audio tracks, Link's Awakening): stb_vorbis, built into this file (dm/third_party/stb_vorbis); only its push-data API, floats out
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PULLDATA_API
@@ -428,43 +425,6 @@ static int md_vorbis(mdec_t *d, const uint8_t *p, int n, int slot) {
 // ---------- AAC ----------
 // The demuxer hands over raw AAC frames (1024 samples each) and the AudioSpecificConfig in csd-0. On Apple, AudioToolbox takes the configuration as an MPEG-4 ES descriptor (the magic
 // cookie built here as FFmpeg's AudioToolbox decoder builds it). On Linux the same interface is implemented over libavcodec's AAC decoder in hle_movie_ffmpeg.c.
-#ifdef __APPLE__
-struct maac { AudioConverterRef c; int ch, rate; const uint8_t *pkt; UInt32 pkt_n; AudioStreamPacketDescription desc; };
-static uint8_t *esds_descr(uint8_t *p, int tag, unsigned n) { *p++ = (uint8_t)tag; for (int i = 3; i > 0; i--) *p++ = (uint8_t)(n >> (7 * i) | 0x80); *p++ = (uint8_t)(n & 0x7f); return p; }
-static OSStatus aac_feed(AudioConverterRef c, UInt32 *np, AudioBufferList *bl, AudioStreamPacketDescription **pd, void *ud) {
-    (void)c; maac *a = ud;
-    if (!a->pkt) { *np = 0; return 1; }   // this packet is used up: a non-zero status ends the fill with what was decoded
-    bl->mNumberBuffers = 1; bl->mBuffers[0].mData = (void *)a->pkt; bl->mBuffers[0].mDataByteSize = a->pkt_n; bl->mBuffers[0].mNumberChannels = (UInt32)a->ch;
-    a->desc = (AudioStreamPacketDescription){0, 0, a->pkt_n}; if (pd) *pd = &a->desc;
-    *np = 1; a->pkt = NULL; return 0;
-}
-maac *maac_new(int rate, int ch, const uint8_t *asc, int asc_n) {
-    maac *a = calloc(1, sizeof *a);
-    if (!a) return NULL;
-    a->ch = ch > 0 ? ch : 2; a->rate = rate > 0 ? rate : 48000;
-    AudioStreamBasicDescription in = {.mSampleRate = a->rate, .mFormatID = kAudioFormatMPEG4AAC, .mFramesPerPacket = 1024, .mChannelsPerFrame = (UInt32)a->ch};
-    AudioStreamBasicDescription out = {.mSampleRate = a->rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
-                                       .mBytesPerPacket = 2u * a->ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2u * a->ch, .mChannelsPerFrame = (UInt32)a->ch, .mBitsPerChannel = 16};
-    if (AudioConverterNew(&in, &out, &a->c)) { free(a); return NULL; }
-    uint8_t ck[128], *p = ck;
-    p = esds_descr(p, 3, 3 + 5 + 13 + 5 + (unsigned)asc_n); *p++ = 0; *p++ = 0; *p++ = 0;   // ES descriptor: ES ID 0, no flags
-    p = esds_descr(p, 4, 13 + 5 + (unsigned)asc_n); *p++ = 0x40; *p++ = 0x15; memset(p, 0, 11); p += 11;   // decoder configuration: MPEG-4 audio, audio stream; buffer size and bit rates 0
-    p = esds_descr(p, 5, (unsigned)asc_n); if (asc_n > 0) memcpy(p, asc, (size_t)asc_n); p += asc_n;
-    if (AudioConverterSetProperty(a->c, kAudioConverterDecompressionMagicCookie, (UInt32)(p - ck), ck)) { AudioConverterDispose(a->c); free(a); return NULL; }
-    return a;
-}
-void maac_free(maac *a) { if (!a) return; if (a->c) AudioConverterDispose(a->c); free(a); }
-int maac_decode(maac *a, const uint8_t *p, int n, int16_t *out, int max_frames) {
-    if (!a || n <= 0) return 0;
-    a->pkt = p; a->pkt_n = (UInt32)n;
-    UInt32 frames = (UInt32)max_frames;
-    AudioBufferList ob = {1, {{(UInt32)a->ch, frames * 2u * a->ch, out}}};
-    OSStatus st = AudioConverterFillComplexBuffer(a->c, aac_feed, a, &frames, &ob, NULL);
-    a->pkt = NULL;
-    if (st && st != 1) { static int red; if (!red++) LOG("[RED] movie: AAC decode error (AudioToolbox %d, first case)", (int)st); }
-    return (int)frames;
-}
-#endif
 
 // The AAC decoder, opened at the first packet: rate and channels from the AudioSpecificConfig when it carries them, else the values Configure gave
 static int md_aac_open(mdec_t *d) {

@@ -1,9 +1,8 @@
 # Asahi port status and engineering report
 
-This is the current, tested state of the native Asahi Linux/AArch64 port. Every
-claim below names the test or the code path that proves it. Nothing here is
-"complete emulator" language: one retail game has been brought up to its
-rendered title screen, and the rest of the game surface is still under test.
+Picross S has been verified through a playable puzzle. Super Mario Odyssey
+reaches the early Cap Kingdom tutorial. See the game notes and test evidence
+below for the validation scope.
 
 ## First real game
 
@@ -41,28 +40,11 @@ flushed since): the encode time that dominated before is 0.3 ms.
 
 ## Second game and the movie library
 
-**Super Mario Odyssey** 1.0.0 (`0100000000010000`) boots headless on the same
-host: its modules relocate and enter `nnMain`, it creates its 1600x900 swap
-chain and Vulkan device, renders the intro's cloudscape and airship, and then
-stops on its loading screen, where it plays its 480x272 H.264 hint films (the
-frames are decoded by the host and visible in `NX_VK_PRESENT_DUMP` readback).
-The same batching work took its first 3D scene from 140 ms a frame to about
-18-21 ms (p50, 300-frame windows) with no crash over repeated multi-minute
-runs. The host's `movie::Decoder` take-over is built on Linux for this: H.264
-and AAC through libavcodec (`hle_movie_ffmpeg.c`), with the AAC decoder behind
-`hle_movie_aac.h` so the Apple build keeps AudioToolbox.
-
-Open on this game: after about 43 s it stops reading files and its main thread
-waits on a guest process-wide key while every job worker is idle, so it does
-not reach the title; the present on that loading screen is a flat picture while
-the 1600x900 scene target still holds rendered content; and 60 fps needs about
-1.5-2 ms more in that scene.
-
-Not yet verified: a real Wayland/X11 window and its swapchain, a physical
-controller, audible audio on a live device, save writes, long-session
-stability, and a game past its loading screen.
-
-### Until then, the synthetic suite proves
+[Super Mario Odyssey 1.0.0](../dm/games/0100000000010000/README.md#asahi-linux-status)
+boots and runs its scripted route through the intro and early Cap Kingdom
+sequences on Honeykrisp. The game note records frame times and the unresolved
+HDR composite issue. The [Linux movie back end](reference/movies.md#the-movie-library-on-linux-libavcodec)
+plays the game's H.264 hint video.
 
 The same claim discipline applies to everything the tests cover; see
 [COMPATIBILITY.md](COMPATIBILITY.md) for the per-subsystem matrix.
@@ -156,8 +138,8 @@ Those are the next blocks, listed below.
 ## Test evidence
 
 `ctest --test-dir build-asahi --output-on-failure` on the reference machine
-(Apple M2 Pro, Fedora Asahi Remix 44, kernel 7.2.12, Mesa 26.2.6 Honeykrisp,
-Vulkan 1.4.354): **38 tests, 38 passed (two skip when the driver has no presenting surface)**.
+(Apple M2 Pro, Fedora Asahi Remix 44, kernel 7.2.12, Mesa 26.2.8 Honeykrisp,
+Vulkan 1.4.354): **43 tests passed**. The SDL offscreen and headless surface tests skip their present checks when the driver cannot present to those surfaces.
 
 | Test | What it proves |
 |---|---|
@@ -201,21 +183,19 @@ Vulkan 1.4.354): **38 tests, 38 passed (two skip when the driver has no presenti
 | `launcher_saves` | Save backup and delete confined to the game folder |
 | `launcher_settings` | Per-game settings become the runtime environment (fps, render scale, mute) |
 
-The launcher UI is exercised headlessly through SDL's dummy video driver. A real
-desktop window and Vulkan presentation were not exercised from the development
-shell: the graphical session belongs to another user. The headless tests use the
-same Vulkan device, render passes, pipelines and command buffers; the
-window-specific part is swapchain creation, image acquisition and presentation.
+The launcher UI is exercised through SDL's dummy driver. The Vulkan blit and
+swapchain recreation were also exercised directly on Honeykrisp in a private
+KWin Wayland session. X11, physical controllers and audible game audio still
+need end-to-end testing.
 
 ## Not done / open
 
-1. **Real game bring-up.** No legal game or homebrew NRO/NSP was available. The
-   loader, SVC surface, filesystem, HID, audio and NVN paths have only synthetic
-   tests so far. This is the single largest unknown.
-   Direct-Vulkan import, runtime capture, and captured-inventory packaging are
-   still not exercised with a real title.
-2. **Presentation validation.** Swapchain creation/present is implemented but
-   not exercised in a real desktop session.
+1. **Real game coverage.** The two games above cover part of the NVN path.
+   Direct-Vulkan import, runtime capture and captured-inventory packaging need
+   a real title run. Odyssey's composite, long sessions and broader profile
+   coverage remain open.
+2. **Presentation validation.** Wayland presentation is exercised. X11 and
+   physical displays at different refresh rates still need validation.
 3. **NVN2 mesh/task stages**, bindless pools, runtime and UBO/c2 descriptor
    arrays, transform feedback, sparse pools and DLSS equivalents remain
    unsupported and are refused with a red line. Fixed direct texture/sampler
@@ -234,11 +214,10 @@ window-specific part is swapchain creation, image acquisition and presentation.
    run time is a larger refactor of the generated profile constants.
 5. **NVN performance.** Runtime graphics and compute pipelines use a persisted
    Vulkan pipeline cache with device/driver UUID validation. Full captured-state
-   precompilation is not implemented. Descriptor reuse, per-draw host buffer
-   allocation, per-frame CPU deswizzle for CPU-written display textures, and a
-   verbose logging default remain performance work.
-6. **Movie decode, web applet, controller applet, software keyboard, camera**
-   remain stubs or partial.
+   precompilation, descriptor reuse and GPU deswizzling of CPU-written display
+   textures remain performance work.
+6. **Movie codecs beyond the tested Linux path, web applet, controller applet,
+   software keyboard and camera** remain partial or stubbed.
 7. **Packaging.** `packaging/build_rpm.sh` builds a local Fedora RPM
    (platform+launcher, or one profile's host); no signed repository or public
    release artifact was produced.
@@ -264,7 +243,7 @@ cmake --build build -j"$(nproc)"
 Run a prepared folder:
 
 ```sh
-build/nxnative-asahi run <prepared-game-folder> main
+<source>/<id>_build/run.sh
 ```
 
 Or use the launcher, which discovers profiles under `dm/games` (or
@@ -282,7 +261,8 @@ For NVN shaders, point the runtime at a shader cache directory built by
 `<key>_b.json`):
 
 ```sh
-NX_NVN_SHADER_CACHE=/path/to/cache/b-<chain> build/nxnative-asahi run <folder> main
+DM_ROMFS=<folder>/romfs DM_SAVE=<folder>/save DM_TEMP=<folder>/temp \
+  NX_NVN_SHADER_CACHE=/path/to/cache/b-<chain> build/nxnative-asahi run <folder>
 ```
 
 The launcher uses `<game-folder>/shaders` automatically if it exists. The chain
@@ -299,17 +279,8 @@ version is in `dm/gfx/nvn/dmsh_chain.h`; the directory must be
 | pthread, libdl, libm | host platform | yes |
 | CMake, Ninja, C compiler | build | build-only |
 | Python 3 | generated profile/header and tests | build-only |
-| dav1d, libvpx | movie decode | staged, vendored |
+| libavcodec, libavutil, libvpx | Linux movie support | optional |
+| Fontconfig | shared font discovery | optional |
 | Shader cache from dmsh_build | NVN graphics | per game |
 
 No Nintendo firmware, keys or game files are included.
-
-## Honest conclusion
-
-The port now has a real native execution core, a correct 16 KiB-page memory
-model, real Vulkan rendering, a working NVN→Vulkan replay (verified down to
-guest texture readback with textured and bindless-UBO draws), a Linux-native
-SPIR-V toolchain, a game-preparation script, working Linux audio and a usable
-launcher. It is not yet proven on a real game; that bring-up, NVN2 mesh/task and
-advanced resource support, and desktop presentation validation are the main
-engineering gaps.

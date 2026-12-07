@@ -44,7 +44,7 @@ static int put(const char *path, const void *p, size_t n) {
 int main(void) {
     void *lib = dlopen("libshaderc_shared.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { printf("SKIP: libshaderc is not installed\n"); return 0; }
-    char dir[] = "/tmp/opencode/nvn-advblend-XXXXXX";
+    char dir[] = "/tmp/nvn-advblend-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     setenv("NX_NVN_SHADER_CACHE", dir, 1);
     const char *vs_src =

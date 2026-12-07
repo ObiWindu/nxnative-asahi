@@ -130,8 +130,8 @@
   `scripts/build_asahi.sh` runs the CMake/Ninja build and CTest;
   `python3 -m pytest dm/tools/tests -q` runs the Linux tool tests. A change to
   memory, Vulkan, GPU synchronization, audio, input or threading also needs a
-  real game/Asahi run. `scripts/regress.py` is the legacy macOS regression
-  runner and is not usable on Linux; do not cite it for Asahi.
+  real game/Asahi run. `scripts/bench.py` measures frame timings for a prepared
+  game on Asahi.
 - Commit only when asked, with
   `git -c user.name=seedds -c user.email=seedds@gmail.com commit`; the message
   opens with `area/component: summary`

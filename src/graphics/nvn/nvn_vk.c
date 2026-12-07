@@ -31,7 +31,7 @@
 extern int nvn_host_readable(uint64_t address, uint64_t size);
 void nvkd_rp_close(void);   // the open render pass, in nvn_vk_draw.inc
 uint64_t g_last_window_draw;
-extern uint64_t g_hbuf_bytes, g_hbuf_calls, g_hbuf_big;
+static uint64_t g_hbuf_bytes, g_hbuf_calls, g_hbuf_big;
 
 typedef struct {
     uint64_t lo, hi;
@@ -40,7 +40,9 @@ typedef struct {
 typedef struct {
     uint64_t serial;
     tex_t t;
-    int live;
+    int live, index;
+    unsigned pins;
+    int finalized;
     int hnext;                        // next entry in the serial hash bucket (index + 1)
     VkImage img;
     VkDeviceMemory mem;
@@ -86,13 +88,13 @@ typedef struct {
 } samp_ent;
 
 typedef struct {
-    void (*write)(volatile uint32_t *, uint32_t, uint32_t);
     volatile uint32_t *val;
     uint32_t mode, value;
 } post_event;
 
 static NxVk g_vk;
-static int g_vk_ready;
+static _Atomic int g_vk_ready;
+static int g_pipeline_dirty;
 // NVN binds programs per stage (BindProgram's mask): a game may bind its
 // vertex program and its fragment program separately, as Unity does (The
 // Somnium Files, Picross S). Stage 5 is compute, which NVN binds apart from
@@ -142,7 +144,14 @@ static img_id_ent *imgid_find(int id) {
 }
 
 static pool_ent *g_pools; static int g_npools, g_cpools;
-static tex_ent *g_texs; static int g_ntex, g_ctex;
+// Replaying a draw can retain an entry while other textures are initialized.
+// The index array can grow without moving any entries in these blocks.
+enum { TEX_BLOCK_ENTRIES = 256 };
+static tex_ent **g_tex_blocks;
+static int g_ntex;
+static tex_ent *tex_at(int index) {
+    return &g_tex_blocks[index / TEX_BLOCK_ENTRIES][index % TEX_BLOCK_ENTRIES];
+}
 // Textures are looked up by serial on every sampled binding, and a game
 // initializes (and finalizes) thousands of them: a linear scan over every one
 // ever seen cost Super Mario Odyssey 15 ms a frame once it held 20,000
@@ -160,7 +169,8 @@ static pthread_mutex_t g_tex_gc_mu = PTHREAD_MUTEX_INITIALIZER;
 static prog_ent *g_progs; static int g_nprog;
 static samp_ent *g_samps; static int g_nsamp, g_csamp;
 static _Atomic uint64_t g_completed;
-static post_event g_post[64]; static int g_npost;   // event posts of the batch being recorded
+static post_event *g_post;
+static size_t g_npost, g_post_capacity;
 static _Atomic uint64_t g_vk_barriers;
 static uint64_t g_last_fence;
 static VkCommandBuffer g_cb;
@@ -175,11 +185,20 @@ static VkCommandBuffer g_cb;
 // alive until that wait, since they are still in use.
 typedef struct sub_obj {
     struct sub_obj *next;
-    int kind;                 // 0 descriptor pool, 1 framebuffer, 2 image view, 3 buffer view, 4 buffer + memory, 5 upload block, 6 image + memory
+    int kind;                 // 0 descriptor pool, 1 framebuffer, 2 image view, 3 buffer view, 4 buffer + memory, 5 image + memory, 6 pipeline
     VkDescriptorPool pool; VkFramebuffer fb; VkImageView iv; VkBufferView bv;
-    VkBuffer buf; VkDeviceMemory mem; VkImage img;
-    void *map; size_t cap;
+    VkBuffer buf; VkDeviceMemory mem; VkImage img; VkPipeline pipeline;
 } sub_obj;
+typedef struct upload_block {
+    struct upload_block *next;
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void *map;
+    size_t cap, used;
+    int uniform_page;
+} upload_block;
+static upload_block *g_recorded_uploads, *g_available_uploads;
+static upload_block *g_uniform_page, *g_available_uniform_pages;
 // A submitted batch: its command buffer, its fence, the objects it uses and
 // the NVN fence number and event posts it completes with. Batches are waited
 // and freed in submission order.
@@ -189,11 +208,11 @@ typedef struct sub_batch {
     VkFence fence;
     uint64_t fence_no;
     sub_obj *objs;
+    upload_block *uploads;
     post_event *posts;
-    int nposts;
+    size_t nposts;
 } sub_batch;
 static sub_batch *g_batches_head, *g_batches_tail;
-static uint64_t g_submitted;          // NVN fence number of the last submitted batch
 // Commits are logical fence points. Recording continues across them (an NVN
 // command list's GPU work is one stream) and a submission covers every commit
 // made before it, so a frame's two command lists go to the GPU as one batch:
@@ -207,6 +226,17 @@ enum { PROF_STAGES, PROF_PIPELINE, PROF_FB, PROF_DESC, PROF_HBUF, PROF_BARRIER, 
 static int g_sub_batches;
 static int g_sub_uploads;
 static uint64_t g_prof[PROF_N];
+static _Atomic int g_profile;
+static int g_debug;
+static int g_draw_at_enabled;
+static uint64_t g_draw_at;
+static const char *g_texture_dump;
+static int g_texture_bind_enabled;
+static uint64_t g_texture_bind;
+static uint64_t prof_start(void) { return g_profile ? nx_monotonic_ns() : 0; }
+static void prof_add(int counter, uint64_t start) {
+    if (g_profile) g_prof[counter] += nx_monotonic_ns() - start;
+}
 static uint64_t g_op_ns[256]; static int g_op_n[256];   // NX_VK_PROF: per replay op
 static int g_sub_draws, g_sub_dispatches;
 static sub_obj *g_sub_objs;           // objects of the batch being recorded
@@ -238,7 +268,13 @@ static void sub_free_fb(VkFramebuffer f) { sub_obj *o = sub_obj_new(1); if (o) o
 static void sub_free_iv(VkImageView v) { sub_obj *o = sub_obj_new(2); if (o) o->iv = v; else vkDestroyImageView(g_vk.device, v, NULL); }
 static void sub_free_bv(VkBufferView v) { sub_obj *o = sub_obj_new(3); if (o) o->bv = v; else vkDestroyBufferView(g_vk.device, v, NULL); }
 static void sub_free_buffer(VkBuffer b, VkDeviceMemory m) { sub_obj *o = sub_obj_new(4); if (o) { o->buf = b; o->mem = m; } else nx_vk_destroy_buffer(&g_vk, b, m); }
-static void sub_free_image(VkImage i, VkDeviceMemory m) { sub_obj *o = sub_obj_new(6); if (o) { o->img = i; o->mem = m; } else nx_vk_destroy_image(&g_vk, i, m); }
+static void sub_free_image(VkImage i, VkDeviceMemory m) { sub_obj *o = sub_obj_new(5); if (o) { o->img = i; o->mem = m; } else nx_vk_destroy_image(&g_vk, i, m); }
+static void sub_free_pipeline(VkPipeline pipeline) {
+    sub_obj *object = sub_obj_new(6);
+    if (!object) die("NVN Vulkan backend: cannot track an evicted pipeline");
+    object->pipeline = pipeline;
+}
+
 // One descriptor pool per batch: a pool for every draw cost more than the
 // draw's commands (Picross S spent milliseconds a frame in pool creation).
 static VkDescriptorPool g_batch_dpool;
@@ -261,13 +297,19 @@ static VkDescriptorPool batch_desc_pool(void) {
     return pool;
 }
 
-// A pooled upload block goes back to the free list when its batch completes.
-void hb_free_push(VkBuffer b, VkDeviceMemory m, void *map, size_t cap);
-static void sub_release_upload(VkBuffer b, VkDeviceMemory m, void *map, size_t cap) {
-    sub_obj *o = sub_obj_new(5);
-    if (o) { o->buf = b; o->mem = m; o->map = map; o->cap = cap; }
-    else nx_vk_destroy_buffer(&g_vk, b, m);
+// Keep each upload's bookkeeping with its allocation. The block moves from
+// the recorded list to the submission and back to the available list.
+static void sub_recycle_uploads(upload_block *blocks) {
+    while (blocks) {
+        upload_block *block = blocks;
+        blocks = block->next;
+        upload_block **available = block->uniform_page ? &g_available_uniform_pages : &g_available_uploads;
+        block->used = 0;
+        block->next = *available;
+        *available = block;
+    }
 }
+
 static void sub_frees_run(sub_obj *objs) {
     while (objs) {
         sub_obj *o = objs; objs = o->next;
@@ -277,8 +319,8 @@ static void sub_frees_run(sub_obj *objs) {
         case 2: vkDestroyImageView(g_vk.device, o->iv, NULL); break;
         case 3: vkDestroyBufferView(g_vk.device, o->bv, NULL); break;
         case 4: nx_vk_destroy_buffer(&g_vk, o->buf, o->mem); break;
-        case 5: hb_free_push(o->buf, o->mem, o->map, o->cap); break;
-        case 6: nx_vk_destroy_image(&g_vk, o->img, o->mem); break;
+        case 5: nx_vk_destroy_image(&g_vk, o->img, o->mem); break;
+        case 6: vkDestroyPipeline(g_vk.device, o->pipeline, NULL); break;
         }
         free(o);
     }
@@ -319,101 +361,137 @@ static int rp_done(VkCommandBuffer cb) { (void)cb; return 0; }
 // sees its results; only a CPU read, a present or a wait needs completion.
 static int sub_submit(void) {
     tex_gc_drain();
-    if (!g_cb) return 0;
-    uint64_t _ts = nx_monotonic_ns();
-    VkCommandBuffer cb = g_cb; g_cb = VK_NULL_HANDLE;
-    nvkd_rp_close();   // the batch's last render pass ends before the buffer
-    uint64_t _te = nx_monotonic_ns();
-    VkResult _er = vkEndCommandBuffer(cb);
-    g_prof[PROF_CMD] += nx_monotonic_ns() - _te;
-    if (_er != VK_SUCCESS) { vkFreeCommandBuffers(g_vk.device, g_vk.cmd_pool, 1, &cb); sub_frees_run(g_sub_objs); g_sub_objs = NULL; return -1; }
-    VkFenceCreateInfo fi = {0};
-    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
+    if (!g_cb && !g_npost && !g_sub_objs && !g_recorded_uploads) return 0;
+    uint64_t start = prof_start();
+    VkCommandBuffer cb = g_cb;
+    nvkd_rp_close();
+    g_cb = VK_NULL_HANDLE;
+    g_uniform_page = NULL;
+
     sub_batch *b = calloc(1, sizeof *b);
-    if (!b || vkCreateFence(g_vk.device, &fi, NULL, &fence) != VK_SUCCESS) {
-        vkFreeCommandBuffers(g_vk.device, g_vk.cmd_pool, 1, &cb);
-        sub_frees_run(g_sub_objs); g_sub_objs = NULL;
-        free(b);
-        return -1;
+    VkResult r = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!b) goto fail;
+    if (cb) {
+        uint64_t end_start = prof_start();
+        r = vkEndCommandBuffer(cb);
+        prof_add(PROF_CMD, end_start);
+        if (r != VK_SUCCESS) goto fail;
     }
-    VkSubmitInfo si = {0};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    uint64_t _tq = nx_monotonic_ns();
-    struct timespec _c0, _c1; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_c0);
-    VkResult r = vkQueueSubmit(g_vk.queue, 1, &si, fence);
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &_c1);
-    uint64_t _wall = nx_monotonic_ns() - _tq;
-    g_prof[PROF_PRESENT] += _wall;   // vkQueueSubmit's own time (see the prof line)
-    static _Atomic uint64_t q_wall, q_cpu; q_wall += _wall;
-    q_cpu += (uint64_t)(_c1.tv_sec - _c0.tv_sec) * 1000000000ull + (uint64_t)(_c1.tv_nsec - _c0.tv_nsec);
-    if (nx_env_bool("NX_VK_PROF", 0)) LOG("[nvn/vk] queue submit: wall %.2f cpu %.2f ms", (double)_wall / 1e6, (double)((uint64_t)(_c1.tv_sec - _c0.tv_sec) * 1000000000ull + (uint64_t)(_c1.tv_nsec - _c0.tv_nsec)) / 1e6);
-    if (r != VK_SUCCESS) {
-        LOG("[RED] [nvn/vk] vkQueueSubmit failed: %d", (int)r);
-        vkDestroyFence(g_vk.device, fence, NULL);
-        vkFreeCommandBuffers(g_vk.device, g_vk.cmd_pool, 1, &cb);
-        sub_frees_run(g_sub_objs); g_sub_objs = NULL;
-        free(b);
-        return -1;
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    r = vkCreateFence(g_vk.device, &fi, NULL, &b->fence);
+    if (r != VK_SUCCESS) goto fail;
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = cb ? 1 : 0,
+        .pCommandBuffers = cb ? &cb : NULL,
+    };
+    uint64_t queue_start = prof_start();
+    struct timespec cpu_start, cpu_end;
+    if (g_profile) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start);
+    r = vkQueueSubmit(g_vk.queue, 1, &si, b->fence);
+    if (g_profile) {
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end);
+        uint64_t wall = nx_monotonic_ns() - queue_start;
+        double cpu_ms = (cpu_end.tv_sec - cpu_start.tv_sec) * 1000.0 +
+                        (cpu_end.tv_nsec - cpu_start.tv_nsec) / 1e6;
+        g_prof[PROF_PRESENT] += wall;
+        LOG("[nvn/vk] queue submit: wall %.2f cpu %.2f ms", wall / 1e6, cpu_ms);
     }
-    b->cb = cb; b->fence = fence; b->objs = g_sub_objs; g_sub_objs = NULL;
-    g_batch_dpool = VK_NULL_HANDLE; g_batch_dpool_sets = 0;
-    b->fence_no = g_logical_fence;   // every commit recorded so far completes with it
-    g_submitted++;
-    g_sub_batches++;
+    if (r != VK_SUCCESS) goto fail;
+
+    b->cb = cb;
+    b->objs = g_sub_objs;
+    b->uploads = g_recorded_uploads;
+    g_recorded_uploads = NULL;
+    b->fence_no = g_logical_fence;
+    b->posts = g_post;
     b->nposts = g_npost;
-    if (g_npost) { b->posts = malloc((size_t)g_npost * sizeof *b->posts); if (b->posts) memcpy(b->posts, g_post, (size_t)g_npost * sizeof *b->posts); else b->nposts = 0; }
-    g_npost = 0;
+    g_sub_objs = NULL;
+    g_batch_dpool = VK_NULL_HANDLE;
+    g_batch_dpool_sets = 0;
+    g_post = NULL;
+    g_npost = g_post_capacity = 0;
+    if (g_profile) g_sub_batches++;
     if (g_batches_tail) g_batches_tail->next = b; else g_batches_head = b;
     g_batches_tail = b;
-    if (nx_env_bool("NX_VK_DEBUG", 0)) LOG("[nvn/vk] submit: %d ops (fence %llu)", g_sub_ops, (unsigned long long)b->fence_no);
-    g_prof[PROF_SUBMIT] += nx_monotonic_ns() - _ts;
+    if (g_debug) LOG("[nvn/vk] submit: %d ops (fence %llu)", g_sub_ops, (unsigned long long)b->fence_no);
+    prof_add(PROF_SUBMIT, start);
     g_sub_ops = 0;
     return 0;
+
+fail:
+    LOG("[RED] [nvn/vk] Vulkan batch submission failed: %d", (int)r);
+    if (b && b->fence) vkDestroyFence(g_vk.device, b->fence, NULL);
+    free(b);
+    if (cb) vkFreeCommandBuffers(g_vk.device, g_vk.cmd_pool, 1, &cb);
+    // Retired objects may still be referenced by an earlier submission.
+    if (g_batches_tail && g_sub_objs) {
+        sub_obj *last = g_sub_objs;
+        while (last->next) last = last->next;
+        last->next = g_batches_tail->objs;
+        g_batches_tail->objs = g_sub_objs;
+    } else {
+        sub_frees_run(g_sub_objs);
+    }
+    g_sub_objs = NULL;
+    sub_recycle_uploads(g_recorded_uploads);
+    g_recorded_uploads = NULL;
+    g_batch_dpool = VK_NULL_HANDLE;
+    g_batch_dpool_sets = 0;
+    g_npost = 0;
+    g_sub_ops = 0;
+    return -1;
 }
 // Free a completed batch: its command buffer, fence, objects, and post its
 // events (they complete with its fence, as NVN signals them).
-static void sub_batch_free(sub_batch *b) {
-    uint64_t _tf = nx_monotonic_ns();
-    for (int i = 0; i < b->nposts; i++) {
-        if (!b->posts[i].val) continue;
-        if (b->posts[i].mode == 0) *b->posts[i].val = b->posts[i].value;
-        else *b->posts[i].val += b->posts[i].value;
-    }
-    free(b->posts);
-    sub_frees_run(b->objs);
-    vkDestroyFence(g_vk.device, b->fence, NULL);
-    vkFreeCommandBuffers(g_vk.device, g_vk.cmd_pool, 1, &b->cb);
-    free(b);
-    g_prof[PROF_FREE] += nx_monotonic_ns() - _tf;
-}
-// Complete the oldest batch (waiting for its fence).
-static void sub_complete_oldest(void) {
-    if (!g_batches_head) return;
+static void sub_retire_oldest(void) {
     sub_batch *b = g_batches_head;
-    uint64_t _tg = nx_monotonic_ns();
-    vkWaitForFences(g_vk.device, 1, &b->fence, VK_TRUE, UINT64_MAX);
-    g_prof[PROF_GPU] += nx_monotonic_ns() - _tg;
     g_batches_head = b->next;
     if (!g_batches_head) g_batches_tail = NULL;
+    uint64_t start = prof_start();
+    for (size_t i = 0; i < b->nposts; i++) {
+        const post_event *post = &b->posts[i];
+        if (!post->val) continue;
+        _Atomic uint32_t *value = (_Atomic uint32_t *)post->val;
+        if (post->mode == 0) atomic_store_explicit(value, post->value, memory_order_release);
+        else atomic_fetch_add_explicit(value, post->value, memory_order_release);
+    }
     if (b->fence_no > g_completed) g_completed = b->fence_no;
-    sub_batch_free(b);
+    free(b->posts);
+    sub_frees_run(b->objs);
+    sub_recycle_uploads(b->uploads);
+    vkDestroyFence(g_vk.device, b->fence, NULL);
+    if (b->cb) vkFreeCommandBuffers(g_vk.device, g_vk.cmd_pool, 1, &b->cb);
+    free(b);
+    prof_add(PROF_FREE, start);
 }
-// Complete every batch whose fence has signalled, without waiting.
+
+static VkResult sub_wait_oldest(uint64_t timeout) {
+    uint64_t start = prof_start();
+    VkResult result = vkWaitForFences(g_vk.device, 1, &g_batches_head->fence, VK_TRUE, timeout);
+    prof_add(PROF_GPU, start);
+    if (result == VK_SUCCESS) sub_retire_oldest();
+    else if (result != VK_TIMEOUT) LOG("[RED] [nvn/vk] Vulkan batch fence wait failed: %d", (int)result);
+    return result;
+}
+
 static void sub_poll(void) {
-    while (g_batches_head && vkGetFenceStatus(g_vk.device, g_batches_head->fence) == VK_SUCCESS) sub_complete_oldest();
+    while (g_batches_head && vkGetFenceStatus(g_vk.device, g_batches_head->fence) == VK_SUCCESS)
+        sub_retire_oldest();
 }
-static void sub_wait_all(void) {
-    while (g_batches_head) sub_complete_oldest();
+
+static int sub_wait_all(void) {
+    while (g_batches_head)
+        if (sub_wait_oldest(UINT64_MAX) != VK_SUCCESS) return -1;
+    return 0;
 }
 // Submit what is recorded and wait for the GPU to finish all of it (the CPU is
 // about to read its results).
 static int sub_flush(void) {
-    uint64_t t0 = nx_monotonic_ns();
+    uint64_t t0 = prof_start();
     int r = sub_submit();
-    sub_wait_all();
-    if (nx_env_bool("NX_VK_PROF", 0)) {
+    if (sub_wait_all() != 0) r = -1;
+    if (g_profile) {
         LOG("[nvn/vk] mid-frame flush: %d ops, wait done in %.2f ms", g_sub_ops, (double)(nx_monotonic_ns() - t0) / 1e6);
         static int bt; if (bt < 3) { bt++; void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
     }
@@ -496,7 +574,7 @@ static void nvn_render_condition(const p_render_cond *condition) {
         // output; it only gives up the culling optimization.
         g_rc_skip = 0;
     }
-    if (nx_env_bool("NX_VK_DEBUG", 0))
+    if (g_debug)
         LOG("[nvn/vk] render condition mode %d at %#llx: %llu / %llu%s%s",
             condition->mode, (unsigned long long)condition->addr,
             (unsigned long long)x, (unsigned long long)y,
@@ -511,7 +589,8 @@ static const char *pipeline_cache_path(void) {
     static char p[1200];
     const char *e = nx_env("NX_VK_PIPELINE_CACHE");
     if (e && *e) return e;
-    snprintf(p, sizeof p, "%s/nxnative/pipeline-cache.bin", nx_cache_dir());
+    const char *dir = nx_env("DM_TEMP");
+    snprintf(p, sizeof p, "%s/nvn-pipeline-cache.bin", dir && *dir ? dir : nx_cache_dir());
     return p;
 }
 static void vk_ready(void) {
@@ -519,12 +598,22 @@ static void vk_ready(void) {
     NxVkConfig cfg = {0};
     cfg.app_name = "nxnative-asahi NVN";
     cfg.app_version = 1;
+    cfg.enable_validation = nx_env_bool("NX_VK_VALIDATION", 0);
     cfg.allow_cpu = nx_env_bool("NX_VK_ALLOW_CPU", 0);
     cfg.device_filter = nx_env("NX_VK_DEVICE");
     cfg.window = nx_front_window();
     cfg.enable_swapchain = cfg.window != NULL;
     if (nx_vk_init(&g_vk, &cfg) != 0) die("NVN Vulkan backend: cannot create a Vulkan device");
     nx_vk_pipeline_cache_load(&g_vk, pipeline_cache_path());
+    g_profile = nx_env_bool("NX_VK_PROF", 0);
+    g_debug = nx_env_bool("NX_VK_DEBUG", 0);
+    const char *draw_at = nx_env("NX_VK_DRAWAT");
+    g_draw_at_enabled = draw_at != NULL;
+    if (draw_at) g_draw_at = (uint64_t)atoll(draw_at);
+    g_texture_dump = nx_env("NX_VK_TEXDUMP");
+    const char *bind = nx_env("NX_VK_TEXBIND");
+    g_texture_bind_enabled = bind && *bind;
+    if (g_texture_bind_enabled) g_texture_bind = strtoull(bind, NULL, 0);
     g_vk_ready = 1;
     // g_st is static zero-initialized. Do not clear it here: the guest may have
     // selected its depth mode before the first program forced Vulkan creation.
@@ -714,9 +803,9 @@ static int nvn_fmt_no_alpha(int f) {
 
 static tex_ent *tex_ensure_impl(const tex_t *t);
 static tex_ent *tex_ensure(const tex_t *t) {
-    uint64_t t0 = nx_monotonic_ns();
+    uint64_t t0 = prof_start();
     tex_ent *r = tex_ensure_impl(t);
-    g_prof[PROF_TEX] += nx_monotonic_ns() - t0;
+    prof_add(PROF_TEX, t0);
     return r;
 }
 static tex_ent *tex_ensure_impl(const tex_t *t) {
@@ -837,15 +926,21 @@ static void tex_hash_rebuild(int nbuckets) {
     if (!b) return;
     free(g_tex_buckets);
     g_tex_buckets = b; g_tex_nbuckets = nbuckets;
-    for (int i = 0; i < g_ntex; i++) if (g_texs[i].live) {
-        int h = tex_bucket(g_texs[i].serial, nbuckets);
-        g_texs[i].hnext = b[h]; b[h] = i + 1;
+    for (int i = 0; i < g_ntex; i++) {
+        tex_ent *entry = tex_at(i);
+        if (!entry->live) continue;
+        int h = tex_bucket(entry->serial, nbuckets);
+        entry->hnext = b[h];
+        b[h] = i + 1;
     }
 }
 static tex_ent *tex_find_locked(uint64_t serial) {
     if (!g_tex_buckets || !serial) return NULL;
-    for (int i = g_tex_buckets[tex_bucket(serial, g_tex_nbuckets)]; i; i = g_texs[i - 1].hnext)
-        if (g_texs[i - 1].serial == serial && g_texs[i - 1].live) return &g_texs[i - 1];
+    for (int i = g_tex_buckets[tex_bucket(serial, g_tex_nbuckets)]; i;) {
+        tex_ent *entry = tex_at(i - 1);
+        if (entry->serial == serial && entry->live) return entry;
+        i = entry->hnext;
+    }
     return NULL;
 }
 static tex_ent *tex_find(uint64_t serial) {
@@ -865,12 +960,12 @@ static void tex_hash_insert(tex_ent *e) {
     if (!g_tex_buckets) return;
     int h = tex_bucket(e->serial, g_tex_nbuckets);
     e->hnext = g_tex_buckets[h];
-    g_tex_buckets[h] = (int)(e - g_texs) + 1;
+    g_tex_buckets[h] = e->index + 1;
 }
 static void tex_hash_remove(tex_ent *e) {
     if (!g_tex_buckets) return;
     int *pp = &g_tex_buckets[tex_bucket(e->serial, g_tex_nbuckets)];
-    while (*pp && &g_texs[*pp - 1] != e) pp = &g_texs[*pp - 1].hnext;
+    while (*pp && tex_at(*pp - 1) != e) pp = &tex_at(*pp - 1)->hnext;
     if (*pp) *pp = e->hnext;
 }
 void nvn_views_drop_serial(uint64_t serial);   // the view cache, in nvn_vk_draw.inc
@@ -927,50 +1022,92 @@ int mtl_gpu_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off, uint64_
 void mtl_tex_init(const tex_t *t) {
     if (!t || !t->serial) return;
     mu_lock();
-    tex_ent *e = tex_find(t->serial);
+    tex_ent *e = tex_find_locked(t->serial);
     if (!e) {
+        int index;
         if (g_tex_free) {
-            int i = g_tex_free - 1; e = &g_texs[i]; g_tex_free = e->hnext;
-            memset(e, 0, sizeof *e);
+            index = g_tex_free - 1;
+            e = tex_at(index);
+            g_tex_free = e->hnext;
         } else {
-            if (g_ntex == g_ctex) { g_ctex = g_ctex ? g_ctex * 2 : 64; g_texs = realloc(g_texs, (size_t)g_ctex * sizeof *g_texs); }
-            e = &g_texs[g_ntex++]; memset(e, 0, sizeof *e);
+            index = g_ntex;
+            if (index % TEX_BLOCK_ENTRIES == 0) {
+                size_t block = (size_t)index / TEX_BLOCK_ENTRIES;
+                tex_ent **blocks = realloc(g_tex_blocks, (block + 1) * sizeof *blocks);
+                if (!blocks) die("NVN Vulkan texture table allocation failed");
+                g_tex_blocks = blocks;
+                blocks[block] = calloc(TEX_BLOCK_ENTRIES, sizeof **blocks);
+                if (!blocks[block]) die("NVN Vulkan texture entry allocation failed");
+            }
+            e = tex_at(index);
+            g_ntex++;
         }
+        memset(e, 0, sizeof *e);
+        e->index = index;
         e->serial = t->serial;
         tex_hash_ensure();
         e->live = 1;
         tex_hash_insert(e);
-    } else {
-        e->t = *t; e->live = 1;
     }
-    e->t = *t; e->live = 1;
+    e->t = *t;
     mu_unlock();
 }
+
+// Called with both replay and table locks held after the last queue reference.
+static void tex_retire(tex_ent *e) {
+    tex_gc *g = calloc(1, sizeof *g);
+    if (!g) die("NVN Vulkan texture retirement allocation failed");
+    g->serial = e->serial;
+    g->img = e->img;
+    g->mem = e->mem;
+    g->view = e->view;
+    g->fb = e->fb;
+    pthread_mutex_lock(&g_tex_gc_mu);
+    g->next = g_tex_gc;
+    g_tex_gc = g;
+    pthread_mutex_unlock(&g_tex_gc_mu);
+
+    tex_hash_remove(e);
+    e->live = 0;
+    e->hnext = g_tex_free;
+    g_tex_free = e->index + 1;
+}
+
 void mtl_tex_release(tex_t *t) {
     if (!t) return;
-    replay_lock();   // the replay may be reading this entry right now
+    replay_lock();
     mu_lock();
-    tex_ent *e = tex_find(t->serial);
+    tex_ent *e = tex_find_locked(t->serial);
     if (e) {
-        tex_gc *g = calloc(1, sizeof *g);
-        e->live = 0;
-        tex_hash_remove(e);
-        if (g) {
-            g->serial = e->serial; g->img = e->img; g->mem = e->mem; g->view = e->view; g->fb = e->fb;
-            pthread_mutex_lock(&g_tex_gc_mu);
-            g->next = g_tex_gc; g_tex_gc = g;
-            pthread_mutex_unlock(&g_tex_gc_mu);
-        } else if (e->img) nx_vk_destroy_image(&g_vk, e->img, e->mem);
-        e->fb = VK_NULL_HANDLE; e->view = VK_NULL_HANDLE; e->img = VK_NULL_HANDLE; e->mem = VK_NULL_HANDLE;
-        e->rp = VK_NULL_HANDLE; e->layout = VK_IMAGE_LAYOUT_UNDEFINED; e->gpu_dirty = 0;
-        e->serial = 0;
-        e->hnext = g_tex_free; g_tex_free = (int)(e - g_texs) + 1;
+        e->finalized = 1;
+        if (!e->pins) tex_retire(e);
     }
     mu_unlock();
     replay_unlock();
 }
-void mtl_tex_pin(uint64_t serial) { (void)serial; }
-void mtl_tex_unpin(uint64_t serial) { (void)serial; }
+
+void mtl_tex_pin(uint64_t serial) {
+    mu_lock();
+    tex_ent *e = tex_find_locked(serial);
+    if (e) e->pins++;
+    mu_unlock();
+}
+
+void mtl_tex_unpin(uint64_t serial) {
+    // Take the replay lock only for an unpin that can retire an entry.
+    mu_lock();
+    tex_ent *e = tex_find_locked(serial);
+    int retire = e && e->pins && !--e->pins && e->finalized;
+    mu_unlock();
+    if (!retire) return;
+
+    replay_lock();
+    mu_lock();
+    e = tex_find_locked(serial);
+    if (e && e->finalized && !e->pins) tex_retire(e);
+    mu_unlock();
+    replay_unlock();
+}
 static void tex_dirty_set(const tex_t *t, int gpu) {
     if (!t) return;
     mu_lock();
@@ -1003,7 +1140,8 @@ void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
         tid_hash_put(g_ntid); g_ntid++;
     }
     e->t = *t; e->gone = 0;
-    if (v) { e->v = *v; e->has_view = 1; }
+    e->has_view = v != NULL;
+    if (v) e->v = *v;
     mu_unlock();
     mtl_tex_init(t);
 }
@@ -1028,7 +1166,8 @@ void mtl_reg_image(int id, const tex_t *t, const view_t *v) {
         img_hash_put(g_nimg); g_nimg++;
     }
     e->t = *t; e->gone = 0;
-    if (v) { e->v = *v; e->has_view = 1; }
+    e->has_view = v != NULL;
+    if (v) e->v = *v;
     mu_unlock();
     mtl_tex_init(t);
 }
@@ -1047,7 +1186,7 @@ void mtl_set_samp_pool_n(int n) { (void)n; }
 // and sizes are in texels; the destination holds one block row per `row` bytes.
 void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     static int logged;
-    if (nx_env_bool("NX_VK_PROF", 0) && logged < 6) { logged++; LOG("[nvn/vk] readback serial %llx %ux%u", (unsigned long long)(t ? t->serial : 0), t ? t->d.width : 0, t ? t->d.height : 0); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
+    if (g_profile && logged < 6) { logged++; LOG("[nvn/vk] readback serial %llx %ux%u", (unsigned long long)(t ? t->serial : 0), t ? t->d.width : 0, t ? t->d.height : 0); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
     replay_lock();
     sub_flush();   // the CPU reads what the GPU has written
     if (!t || !dst) { replay_unlock(); return; }
@@ -1242,8 +1381,7 @@ void mtl_sub_begin(void) {
     // are one GPU stream until something needs the GPU's results (present,
     // readback, a wait) or the batch grows too large.
     if (g_sub_ops > 4000) sub_submit();
-    g_sub_t0 = nx_monotonic_ns();
-    g_npost = 0;
+    g_sub_t0 = prof_start();
     // Render-target and pipeline state are NVN command-buffer state and persist
     // across submissions; only a recorded SetRenderTargets changes g_rt.
 }
@@ -1252,31 +1390,37 @@ void mtl_queue_activate(uint64_t serial) { (void)serial; }
 void mtl_queue_forget(uint64_t serial) { (void)serial; }
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     static int logged;
-    if (nx_env_bool("NX_VK_PROF", 0) && logged < 40) { logged++; LOG("[nvn/vk] sub copy %#llx -> %#llx (%llu bytes)", (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n); }
+    if (g_profile && logged < 40) { logged++; LOG("[nvn/vk] sub copy %#llx -> %#llx (%llu bytes)", (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n); }
     sub_flush(); if (src && dst && n) memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
 }
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     static int logged;
-    if (nx_env_bool("NX_VK_PROF", 0) && logged < 40) { logged++; LOG("[nvn/vk] sub fill %#llx (%llu bytes) = %#x", (unsigned long long)dst, (unsigned long long)n, value); }
+    if (g_profile && logged < 40) { logged++; LOG("[nvn/vk] sub fill %#llx (%llu bytes) = %#x", (unsigned long long)dst, (unsigned long long)n, value); }
     sub_flush(); if (dst && n) memset((void *)(uintptr_t)dst, value, n);
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
-    if (g_npost < (int)(sizeof g_post / sizeof *g_post)) { g_post[g_npost].val = val; g_post[g_npost].mode = mode; g_post[g_npost].value = v; g_npost++; }
+    if (g_npost == g_post_capacity) {
+        size_t capacity = g_post_capacity ? 2 * g_post_capacity : 8;
+        post_event *posts = realloc(g_post, capacity * sizeof *posts);
+        if (!posts) die("NVN Vulkan backend: event post allocation failed");
+        g_post = posts;
+        g_post_capacity = capacity;
+    }
+    g_post[g_npost++] = (post_event){val, mode, v};
 }
 void mtl_sub_counter(uint64_t addr, uint32_t type) { (void)addr; (void)type; }
 uint64_t mtl_sub_commit(void) {
     int ops = g_sub_ops;
-    // An event the command list signals must reach the GPU before the guest
-    // waits for it: a guest thread can wait on one without a present or a
-    // fence wait in between (Super Mario Odyssey's loader did, and the waited
-    // event never fired because the batch was still open).
-    if (g_npost > 0) sub_submit();
-    // The logical commit point; the work joins the next submission, which
-    // covers every commit made before it.
     uint64_t f = ++g_logical_fence;
-    if (nx_env_bool("NX_VK_PROF", 0) && g_sub_t0)
+    // Signal-only submissions still need a completion point on the GPU queue.
+    if (g_npost) sub_submit();
+    else if (!g_cb) {
+        // State-only lists are ordered behind the latest in-flight work.
+        if (g_batches_tail) g_batches_tail->fence_no = f;
+        else g_completed = f;
+    }
+    if (g_profile && g_sub_t0) {
         LOG("[nvn/vk] submission: %d ops, recorded in %.2f ms", ops, (double)(nx_monotonic_ns() - g_sub_t0) / 1e6);
-    if (nx_env_bool("NX_VK_PROF", 0) && g_sub_t0) {
         LOG("[nvn/vk] prof: draws %d dispatch %d batches %d | gpu wait %.2f | stages %.2f pipeline %.2f fb %.2f desc %.2f hbuf %.2f tex %.2f view %.2f barriers %.2f cmd %.2f ms",
             g_sub_draws, g_sub_dispatches, g_sub_batches, g_prof[PROF_GPU] / 1e6,
             g_prof[PROF_STAGES] / 1e6, g_prof[PROF_PIPELINE] / 1e6, g_prof[PROF_FB] / 1e6, g_prof[PROF_DESC] / 1e6,
@@ -1321,17 +1465,33 @@ uint64_t mtl_completed_fence(void) {
 uint64_t mtl_last_fence(void) { return g_last_fence; }
 
 int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
-    uint64_t _tw = nx_monotonic_ns();
+    uint64_t start = (g_profile || (timeout_ns && timeout_ns != UINT64_MAX)) ? nx_monotonic_ns() : 0;
     replay_lock();
-    sub_submit(); (void)timeout_ns;
-    while (g_batches_head && g_completed < fence) sub_complete_oldest();
-    if (fence > g_completed) { nx_vk_wait_idle(&g_vk); sub_wait_all(); }
+    sub_poll();
+    if (fence > g_completed && fence <= g_logical_fence &&
+        (!g_batches_tail || fence > g_batches_tail->fence_no))
+        sub_submit();
+    while (g_batches_head && fence > g_completed && fence <= g_batches_tail->fence_no) {
+        uint64_t remaining = timeout_ns;
+        if (timeout_ns && timeout_ns != UINT64_MAX) {
+            uint64_t elapsed = nx_monotonic_ns() - start;
+            remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
+        }
+        if (sub_wait_oldest(remaining) != VK_SUCCESS) break;
+    }
     int done = fence <= g_completed;
     replay_unlock();
-    if (nx_env_bool("NX_VK_PROF", 0)) LOG("[nvn/vk] wait fence %llu: %.2f ms%s", (unsigned long long)fence, (double)(nx_monotonic_ns() - _tw) / 1e6, done ? "" : " (not done)");
+    if (g_profile)
+        LOG("[nvn/vk] wait fence %llu: %.2f ms%s", (unsigned long long)fence,
+            (nx_monotonic_ns() - start) / 1e6, done ? "" : " (not done)");
     return done;
 }
 int mtl_wait_acq(uint64_t fence, uint64_t timeout_ns) { return mtl_wait(fence, timeout_ns); }
+static void pipeline_cache_save_locked(void) {
+    if (g_vk_ready && g_pipeline_dirty && nx_vk_pipeline_cache_save(&g_vk, pipeline_cache_path()) == 0)
+        g_pipeline_dirty = 0;
+}
+
 void mtl_finish(void) {
     if (!g_vk_ready) return;
     replay_lock();
@@ -1339,15 +1499,30 @@ void mtl_finish(void) {
     nx_vk_wait_idle(&g_vk);
     static uint64_t last_save;
     uint64_t now = nx_monotonic_ns();
-    if (!last_save || now - last_save > 10000000000ull) {   // at most once per 10 s
-        nx_vk_pipeline_cache_save(&g_vk, pipeline_cache_path());
+    if (!last_save || now - last_save > 10000000000ull) {
+        pipeline_cache_save_locked();
         last_save = now;
     }
-    g_completed = g_last_fence;
     replay_unlock();
 }
 void mtl_drain(void) { mtl_finish(); }
-void mtl_arch_save(int wait_ms, int ending) { (void)wait_ms; (void)ending; }
+void mtl_arch_save(int wait_ms, int ending) {
+    if (!ending || !g_vk_ready) return;
+    pthread_once(&g_replay_mu_once, replay_mu_init);
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    if (wait_ms < 0) wait_ms = 0;
+    deadline.tv_sec += wait_ms / 1000;
+    deadline.tv_nsec += (long)(wait_ms % 1000) * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    if (pthread_mutex_timedlock(&g_replay_mu, &deadline) == 0) {
+        pipeline_cache_save_locked();
+        replay_unlock();
+    }
+}
 void mtl_warm_stop(void) {}
 
 // Copy the guest's texture storage into its VkImage. Linear textures are taken
@@ -1355,10 +1530,10 @@ void mtl_warm_stop(void) {}
 // deswizzler is a later optimisation; correctness comes first).
 static int upload_guest_texture_impl(const tex_t *t, tex_ent *e);
 static int upload_guest_texture(const tex_t *t, tex_ent *e) {
-    uint64_t _tu = nx_monotonic_ns();
-    g_sub_uploads++;
+    uint64_t _tu = prof_start();
+    if (g_profile) g_sub_uploads++;
     int _r = upload_guest_texture_impl(t, e);
-    g_prof[PROF_UPLOAD] += nx_monotonic_ns() - _tu;
+    prof_add(PROF_UPLOAD, _tu);
     return _r;
 }
 uint64_t nvn_flush_stamp(const void *p, uint64_t n);   // hle_nvn.c: the newest flush over a range
@@ -1371,7 +1546,7 @@ int nvn_range_gpu_written(uint64_t addr, uint64_t len) {
     int hit = 0;
     mu_lock();
     for (int i = 0; i < g_ntex && !hit; i++) {
-        tex_ent *e = &g_texs[i];
+        tex_ent *e = tex_at(i);
         if (!e->live || !e->gpu_dirty || !e->t.mem) continue;
         uint64_t lo = (uint64_t)(uintptr_t)e->t.mem, hi = lo + e->t.L.size;
         hit = addr < hi && lo < addr + len;
@@ -1507,7 +1682,9 @@ static int g_present_warned;
 // 8-bit RGBA/BGRA targets are written, and a lower-left window origin flips
 // the rows so the file reads like the screen.
 static void tex_write_ppm(const tex_t *t, uint32_t index, const char *dir, const char *prefix) {
-    if (t->d.target != NVN_TEXTURE_TARGET_2D || t->d.levels > 1) return;
+    if (t->d.levels > 1 ||
+        (t->d.target != NVN_TEXTURE_TARGET_2D &&
+         !(t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY && t->d.depth == 1))) return;
     int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     uint32_t w = t->d.width, h = t->d.height;
     int packed10 = t->d.format == NVN_FORMAT_RGB10A2 || t->d.format == NVN_FORMAT_RGB10A2SN;
@@ -1588,7 +1765,7 @@ static void present_dump(const tex_t *t, uint32_t index) {
 // presented frame's intermediate targets are transient and finalized before
 // present, so they are read while the pass that drew them is still recorded.
 static void tex_dump_now(const tex_t *t, uint32_t index) {
-    const char *e = nx_env("NX_VK_TEXDUMP");
+    const char *e = g_texture_dump;
     if (!e || !*e) return;
     const char *dir = strchr(e, ':');   // <size>:<dir>
     if (!dir || !dir[1]) return;
@@ -1602,13 +1779,11 @@ static uint64_t mtl_present_locked(const tex_t *t, double period_s, const int cr
     if (!t) return g_present_count;
     tex_ent *e = tex_ensure(t);
     if (!e) return g_present_count;
-    uint64_t p0 = nx_monotonic_ns();
-    if (nx_env("NX_VK_DRAWAT")) LOG("[nvn/vk] present %llu of serial %llx %ux%u (last window draw %llx)", (unsigned long long)g_present_count,
+    uint64_t p0 = prof_start();
+    if (g_draw_at_enabled) LOG("[nvn/vk] present %llu of serial %llx %ux%u (last window draw %llx)", (unsigned long long)g_present_count,
                                     (unsigned long long)t->serial, t->d.width, t->d.height, (unsigned long long)g_last_window_draw);
-    // Submit what is recorded and go on: the present and the next frame's
-    // recording follow it on the same queue, so the CPU does not wait for the
-    // GPU here (NVN presents asynchronously; waiting serialized every frame on
-    // the GPU and cost a frame's worth of overlap).
+    // The GPU renders, blits to the swapchain and presents on the same queue.
+    // The next CPU recording can start as soon as these are submitted.
     sub_submit();
     if (nx_env_bool("NX_VK_GPU_TIME", 0)) {
         uint64_t g0 = nx_monotonic_ns();
@@ -1616,14 +1791,14 @@ static uint64_t mtl_present_locked(const tex_t *t, double period_s, const int cr
         LOG("[nvn/vk] frame GPU time %.2f ms", (double)(nx_monotonic_ns() - g0) / 1e6);
     }
 
-    uint64_t p1 = nx_monotonic_ns();
+    uint64_t p1 = prof_start();
     if (tex_stale(e, t) && upload_guest_texture(t, e) != 0) return g_present_count;
-    if (nx_env_bool("NX_VK_DEBUG", 0))
+    if (g_debug)
         LOG("[nvn/vk] present: serial %llu %ux%u fmt %d level %u layer %u", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.levels, t->d.target);
     present_dump(t, g_present_count);
-    uint64_t p2 = nx_monotonic_ns();
-    int r = nx_vk_present_image(&g_vk, e->img, e->layout, t->d.width ? t->d.width : 1, t->d.height ? t->d.height : 1, crop, g_origin_ll);
-    if (nx_env_bool("NX_VK_PROF", 0))
+    uint64_t p2 = prof_start();
+    int r = nx_vk_present_image(&g_vk, e->img, e->layout, t->d.width ? t->d.width : 1, t->d.height ? t->d.height : 1, crop, g_origin_ll, copy);
+    if (g_profile)
         LOG("[nvn/vk] present: gpu wait %.2f ms, present %.2f ms", (double)(p1 - p0) / 1e6, (double)(nx_monotonic_ns() - p2) / 1e6);
     if (r == 1) {
         if (!g_present_warned) { g_present_warned = 1; LOG("[nvn/vk] present: no window surface; frames are rendered headless"); }
@@ -1639,7 +1814,13 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], uint64_
     return r;
 }
 void mtl_present_wait(uint64_t ticket) { (void)ticket; }
-void mtl_present_wait_texture(uint64_t ticket, uint64_t copy) { (void)ticket; (void)copy; }
+void mtl_present_wait_texture(uint64_t ticket, uint64_t copy) {
+    (void)ticket;
+    if (!copy) return;
+    replay_lock();
+    if (nx_vk_present_wait(&g_vk, copy) != 0) LOG("[RED] [nvn/vk] swapchain copy wait failed");
+    replay_unlock();
+}
 void mtl_present_flush(void) {}
 void mtl_present_test_stall(uint64_t ns) { (void)ns; }
 int mtl_display_hz(void) {
@@ -1651,7 +1832,7 @@ int mtl_has_window(void) { return g_vk.surface != VK_NULL_HANDLE; }
 void mtl_exec_rest(const uint64_t *h, int n) { (void)h; (void)n; }
 void mtl_exec(const uint8_t *p) {
     if (!p) return;
-    int prof = nx_env_bool("NX_VK_PROF", 0);
+    int prof = g_profile;
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
         const uint8_t *a = p + 8;
@@ -1659,7 +1840,7 @@ void mtl_exec(const uint8_t *p) {
         switch (h.op) {
         case OP_END: return;
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }
-        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (g_npost >= 0) { mtl_exec((const uint8_t *)(uintptr_t)t); } break; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); mtl_exec((const uint8_t *)(uintptr_t)t); break; }
         case OP_SIGNAL_EVENT: { volatile uint32_t *v; uint32_t m, x; memcpy(&v, a, 8); memcpy(&m, a + 8, 4); memcpy(&x, a + 12, 4); mtl_sub_event(v, m, x); break; }
         case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, a + 8, 8); memcpy(&n, a + 16, 8); mtl_sub_copy(s_, d, n); break; }
         case OP_CLEAR_BUF: { uint64_t d; uint32_t v; memcpy(&d, a, 8); memcpy(&v, a + 8, 4); mtl_sub_fill(d, *(uint64_t *)(a + 16), v); break; }
@@ -1737,7 +1918,7 @@ void mtl_exec(const uint8_t *p) {
             }
             break;
         }
-        case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_submitted + 1; s->fenced = 1; break; }
+        case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_logical_fence + 1; s->fenced = 1; break; }
         case OP_CLEAR_COLOR: {
             const p_clear_color *c = (const p_clear_color *)a;
             if (!g_rc_skip && c->index >= 0 && c->index < g_rt.n && g_rt.color[c->index]) {
@@ -1933,7 +2114,7 @@ void mtl_exec(const uint8_t *p) {
                 break;
             }
 #endif
-            if (nx_env_bool("NX_VK_DEBUG", 0)) LOG("[nvn/vk] OP_DRAW prim %d first %d count %d instances %d vertex program %p rt %d", d->prim, d->first, d->count, d->instances, (void *)g_bound_stage[0], g_rt.n);
+            if (g_debug) LOG("[nvn/vk] OP_DRAW prim %d first %d count %d instances %d vertex program %p rt %d", d->prim, d->first, d->count, d->instances, (void *)g_bound_stage[0], g_rt.n);
             if (g_bound_stage[0]) nvkd_draw_common(g_bound_stage, 0, d, NULL);
             else warn_once(&g_draw_warned, "NVN draw without a bound vertex program");
             break;

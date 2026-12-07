@@ -1271,6 +1271,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** engine sizes are measured on one game. A game that loads several types into a small engine needs their sum there, and one whose engines are smaller than a font needs fails with 201 as above. Type 0 now holds no Chinese or Korean, as on the console, so a game that draws those from type 0 alone shows `?`. The fonts are drawn unhinted.
 - **Found on:** [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md) (SDK 20.5.17). [Kirby's Dream Buffet, issue #1569](https://github.com/seedds/nxnative/issues/1569), logged the old take-over's `[RED] more than 16 font engines with a small work buffer`; its later crash is not shown to follow from it.
 
+### Shared font discovery on Linux
+
+- **Symptom:** an Asahi game logs `[RED] cannot open the standard shared font` during startup on a desktop with system fonts installed.
+- **Cause:** the shared-font service accepted explicit stand-ins and used a macOS system path for its fallback. Neither source was present in the default Linux launch.
+- **Fix:** when built with Fontconfig, the Linux host looks up an installed TrueType sans-serif face once and passes it through the existing BFTTF wrapper. `DM_FONT_DIR` and `DM_SHARED_FONT` still select explicit fonts. The Nintendo extension font still needs its own file for button glyphs.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
 ## C library, time and random numbers
 
 ### Time zone rules, calendar conversion and the network clock

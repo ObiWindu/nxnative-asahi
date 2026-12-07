@@ -2,13 +2,7 @@
 #include "dm.h"
 #include "front.h"
 #include "../gfx/nvn/dmsh_chain.h"
-#ifndef __APPLE__
 #include "graphics/vkapi/vk_api.h"
-#endif
-#ifdef __APPLE__
-#include <CoreFoundation/CoreFoundation.h>
-#include <sys/sysctl.h>
-#endif
 #include <stdatomic.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -56,17 +50,9 @@ static void flags_init(void) {
 
 // Zero point of the boot timeline = process creation time (p_starttime from sysctl KERN_PROC_PID, wall clock) converted to the now_ns monotonic time base; same definition on Mac / iOS
 static uint64_t proc_start_mono_ns(void) {
-#ifdef __APPLE__
-    struct kinfo_proc kp; size_t n = sizeof kp; int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
-    uint64_t mono = now_ns(); struct timeval tv; gettimeofday(&tv, NULL);
-    if (sysctl(mib, 4, &kp, &n, NULL, 0) || !n) return mono;
-    int64_t age = (int64_t)(tv.tv_sec - kp.kp_proc.p_starttime.tv_sec) * 1000000000ll + (tv.tv_usec - kp.kp_proc.p_starttime.tv_usec) * 1000ll;
-    return age > 0 ? mono - (uint64_t)age : mono;
-#else
     /* The boot timeline is diagnostic only; start it at process start as
        observed by the first call. */
     return now_ns();
-#endif
 }
 
 #ifdef DM_GAME_MULTI
@@ -126,12 +112,7 @@ static void host_preload(int argc, char **argv) {
     }
     crash_install();
     {   // Which build this is: the commit the packer stamped into the app (DMCommit; a run outside an app has none), the shader chain the host loads, the profile
-#ifdef __APPLE__
-        CFBundleRef b = CFBundleGetMainBundle(); CFTypeRef c = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMCommit")) : NULL; char cs[64] = "not recorded";
-        if (c && CFGetTypeID(c) == CFStringGetTypeID()) CFStringGetCString((CFStringRef)c, cs, sizeof cs, kCFStringEncodingUTF8);
-#else
         const char *cs = "not recorded";
-#endif
         LOG("build: commit %s, shader chain %s, profile %s", cs, DMSH_CHAIN, DM_GAME_ID);
     }
     const char *race = getenv("DM_TEST_KEYRACE");
@@ -155,9 +136,7 @@ static void host_preload(int argc, char **argv) {
     }
     if (!n) n = profile_modules(argv[1], names);
     load_modules(argv[1], names, n);
-#ifndef __APPLE__
     nx_vkapi_set_game_identity(DM_GAME_ID, dm_main_build());
-#endif
     dm_cheats_init();   // the Atmosphère cheat files for this build (hle_cheats.c): picked by first 16 hex digits of main's build ID, which the loader knows now
     { void dm_nvn_install(void); dm_nvn_install(); }   // link and initialize the NVN interface table (no-op for Vulkan/GL titles)
     dm_sdk_major();   // logs the SDK version, which SDK-dependent behaviour follows (loader.c)

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 typedef void *shaderc_compiler_t;
@@ -15,7 +16,8 @@ typedef void *shaderc_compile_options_t;
 typedef void *shaderc_compilation_result_t;
 typedef struct { void *p; } shaderc_shim;
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 2) return 1;
     void *lib = dlopen("libshaderc_shared.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { printf("SKIP: libshaderc is not installed\n"); return 0; }
     shaderc_compiler_t (*compiler_init)(void) = (void *)dlsym(lib, "shaderc_compiler_initialize");
@@ -47,7 +49,7 @@ int main(void) {
         printf("FAIL: shaderc: %s\n", (rf && status(rf)) ? errmsg(rf) : (rv ? errmsg(rv) : "no result"));
         return 1;
     }
-    char dir[] = "/tmp/opencode/nvn-shader-XXXXXX";
+    char dir[] = "/tmp/nvn-shader-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     const char *key = "0123456789abcdef";
     char path[512];
@@ -79,6 +81,28 @@ int main(void) {
     if (vs.color_mask != 1) { printf("FAIL: color mask %d\n", vs.color_mask); return 1; }
     nvn_shader_free(&vs);
 
+    char archive[sizeof dir + sizeof ".img"];
+    snprintf(archive, sizeof archive, "%s.img", dir);
+    pid_t packer = fork();
+    if (packer == 0) {
+        execlp("python3", "python3", argv[1], dir, archive, (char *)NULL);
+        _exit(127);
+    }
+    int pack_status;
+    if (packer < 0 || waitpid(packer, &pack_status, 0) != packer ||
+        !WIFEXITED(pack_status) || WEXITSTATUS(pack_status)) {
+        printf("FAIL: pack shader image\n");
+        return 1;
+    }
+    if (nvn_shader_load(archive, key, &vs) != 0 || strcmp(vs.stage, "vertex") ||
+        vs.ndesc != 1 || vs.c1_len != 3 || vs.c1[2] != 0xff) {
+        printf("FAIL: load SPIR-V and metadata from shader image: %s\n", vs.load_error);
+        unlink(archive);
+        return 1;
+    }
+    nvn_shader_free(&vs);
+    unlink(archive);
+
     snprintf(path, sizeof path, "%s/%s_b.spv", dir, key);
     f = fopen(path, "wb");
     if (!f || fwrite(bytes(rf), 1, length(rf), f) != length(rf)) { printf("FAIL: write fragment SPIR-V\n"); return 1; }
@@ -94,22 +118,21 @@ int main(void) {
     if (strcmp(fs.stage, "pixel") || fs.ndesc != 2) { printf("FAIL: fragment reflection: stage '%s', %d descriptors\n", fs.stage, fs.ndesc); return 1; }
     int saw_tex = 0, saw_cb = 0;
     for (int i = 0; i < fs.ndesc; i++) {
-        if (fs.desc[i].binding == 2 && fs.desc[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) saw_tex = 1;
+        if (fs.desc[i].binding == 2 && fs.desc[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+            fs.desc[i].view_type == VK_IMAGE_VIEW_TYPE_2D) saw_tex = 1;
         if (fs.desc[i].binding == 3 && fs.desc[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) saw_cb = 1;
     }
     if (!saw_tex || !saw_cb) { printf("FAIL: fragment descriptor types (tex %d, cb %d)\n", saw_tex, saw_cb); return 1; }
     nvn_shader_free(&fs);
 
     // Keep the distinction between a fixed descriptor array and an unsized
-    // runtime array. The NVN replay can lay out the former in Vulkan, but does
-    // not yet populate array elements; runtime arrays additionally require
-    // descriptor-indexing features and layout flags. In particular, zero
-    // must not be rewritten to one by the layout path.
+    // runtime array. The fixed binding has two descriptors, each holding an
+    // array image. Runtime descriptor arrays retain their zero count.
     const char *array_src =
         "#version 450\n"
-        "layout(set=0,binding=4) uniform sampler2D tex[2];\n"
+        "layout(set=0,binding=4) uniform sampler2DArray tex[2];\n"
         "layout(location=0) out vec4 outColor;\n"
-        "void main(){ outColor=texture(tex[1],vec2(0.5)); }\n";
+        "void main(){ outColor=texture(tex[1],vec3(0.5)); }\n";
     const char *runtime_src =
         "#version 450\n"
         "#extension GL_EXT_nonuniform_qualifier : require\n"
@@ -137,7 +160,8 @@ int main(void) {
         fclose(f);
     }
     nvn_shader arr;
-    if (nvn_shader_load(dir, array_key, &arr) != 0 || arr.ndesc != 1 || arr.desc[0].count != 2) {
+    if (nvn_shader_load(dir, array_key, &arr) != 0 || arr.ndesc != 1 || arr.desc[0].count != 2 ||
+        arr.desc[0].view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
         printf("FAIL: fixed descriptor array reflection (count %u)\n", arr.ndesc ? arr.desc[0].count : 0);
         return 1;
     }

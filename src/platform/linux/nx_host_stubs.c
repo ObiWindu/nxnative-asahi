@@ -6,6 +6,8 @@
 #include "front.h"
 #include "platform/linux/nx_platform.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -40,21 +42,47 @@ __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { 
 __attribute__((weak)) void probe_atrace(uint64_t lo, uint64_t n) { (void)lo; (void)n; }
 
 void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
+    static atomic_flag shutting_down = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&shutting_down))
+        for (;;) pause();
     NX_LOGI("host shutdown: %s", why ? why : "requested");
     dm_gfx_quit_begin();
-    dm_gfx_quit(0);
+    dm_gfx_quit(250);
     if (then) then(arg);
     _exit(0);
 }
 
 void dm_host_shutdown(const char *why) { dm_host_shutdown_then(why, NULL, NULL); }
 
-static void term_handler(int sig) { (void)sig; dm_host_shutdown("SIGTERM"); }
+static int term_pipe[2];
+
+static void term_handler(int sig) {
+    int saved_errno = errno;
+    ssize_t written = write(term_pipe[1], &sig, sizeof sig);
+    (void)written;
+    errno = saved_errno;
+}
+
+static void *term_worker(void *arg) {
+    (void)arg;
+    int sig;
+    ssize_t n;
+    do { n = read(term_pipe[0], &sig, sizeof sig); } while (n < 0 && errno == EINTR);
+    if (n == sizeof sig) dm_host_shutdown(sig == SIGINT ? "SIGINT" : "SIGTERM");
+    return NULL;
+}
 
 void dm_term_install(void) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = term_handler;
+    if (pipe2(term_pipe, O_CLOEXEC) != 0) return;
+    pthread_t thread;
+    if (fcntl(term_pipe[1], F_SETFL, O_NONBLOCK) != 0 ||
+        pthread_create(&thread, NULL, term_worker, NULL) != 0) {
+        close(term_pipe[0]);
+        close(term_pipe[1]);
+        return;
+    }
+    pthread_detach(thread);
+    struct sigaction sa = {.sa_handler = term_handler};
     sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);

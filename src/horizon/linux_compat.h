@@ -11,18 +11,14 @@
 #include <pthread.h>
 #include <sys/prctl.h>
 
-#ifndef __APPLE__
 #define TARGET_OS_IPHONE 0
 #define TARGET_OS_OSX 0
 #define TARGET_OS_MAC 0
-#endif
 
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
-#ifndef __APPLE__
 #define st_mtimespec st_mtim
-#endif
 
 #ifndef CLOCK_UPTIME_RAW
 #define CLOCK_UPTIME_RAW CLOCK_MONOTONIC

@@ -692,7 +692,61 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** the replay ended, submitted and waited every NVN operation, created a render pass and framebuffer per draw, emitted a full pipeline barrier per sampled image per draw, walked every texture and registered id ever seen to resolve bindings (two linear tables of 20,000 and 6,000 entries), and uploaded every CPU-backed texture at every draw. Measured on the Asahi host: 45 ms a frame of texture uploads, 15 ms of texture lookup, 10 ms of staging allocations, and 15.5 ms per `vkQueueSubmit` (Honeykrisp processes the recorded command list at submit).
 - **Fix:** `src/graphics/nvn/nvn_vk.c` and `src/graphics/nvn/nvn_vk_draw.inc` now (1) record every operation of one NVN submission into one command buffer, submit asynchronously and wait only where the CPU needs the GPU's results; (2) defer commit points so consecutive NVN command lists join one submission until a present, a readback or a wait ends the batch; (3) keep one render pass open across consecutive draws with the same attachments (closed on a target change, before a copy/clear/dispatch, and at submit) and create its framebuffer once; (4) emit a sampled-image barrier only when the texture was written since its last read or its layout changes; (5) look textures up in a serial hash with a free list, registered ids in hashes over fixed tables, and texture views in a hash with an LRU bound; (6) upload a CPU-written texture only when its range was flushed since the upload (`nvn_flush_stamp` in `hle_nvn.c`); (7) reuse scratch arrays, skip repeated pipeline/viewport/scissor/stencil/buffer binds, and defer destroyed textures' images/views to the batch that may still use them. The buffer and image copies a wait needs (`sub_flush`) are unchanged.
 - **Check:** `ctest` (43 tests, including `t_nvn_copy`, `t_nvn_texture`, `t_nvn_vk`, `t_nvn_indexed`, `t_nvn_compute*`) and `python3 -m pytest dm/tools/tests -q`.
-- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md): the title scene went from 140 ms to about 21 ms a frame, with the GPU itself at 9.7 ms; Picross S held 60 fps at 0.3 ms of encode. Open: the CPU encode (about 11.5 ms) plus the GPU work the game waits for (about 7 ms) still exceeds one 16.7 ms vsync period at the title, and the composite shows a flat colour instead of the scene.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md): the title scene went from 140 ms to about 21 ms a frame, with the GPU itself at 9.7 ms; Picross S held 60 fps at 0.3 ms of encode. Open: the CPU encode (about 11.5 ms) plus the GPU work the game waits for (about 7 ms) still exceeded one 16.7 ms vsync period at the title. See the game note for subsequent performance and rendering results.
+
+### Windowed Vulkan presentation on Asahi
+
+- **Symptom:** an SDL3 Wayland window opens with no picture, or NVN replay waits for the GPU at every window present.
+- **Cause:** the SDL loader used the SDL2 declaration of `SDL_Vulkan_GetInstanceExtensions`, so the Vulkan instance omitted the desktop surface extension. The Vulkan blit then waited on its completion fence before queuing the present, and allocated fresh synchronization objects on every frame.
+- **Fix:** read SDL3's extension array, then queue the blit and present together. A copy ticket makes NVN wait only when it needs to reuse that source texture. Reuse acquisition resources after the copy fence and keep the present wait semaphore with its swapchain image. On drivers with swapchain maintenance, present fences also cover teardown and recreation.
+- **Check:** `t_vk_window` validates the extension list and submits 21 presents with swapchain recreation in the middle. It passes on Honeykrisp in a virtual KWin Wayland session. [SDL3 extension API](https://wiki.libsdl.org/SDL3/SDL_Vulkan_GetInstanceExtensions), [Khronos semaphore reuse guide](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html).
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
+### Vulkan 2D sampling of array-backed textures
+
+- **Symptom:** an HDR composite is flat even though its 2D source contains rendered geometry.
+- **Cause:** the underlying NVN texture was an array with one layer. The Vulkan replay bound its default array view to a shader declaring a non-array 2D image. Explicit mip views were also always created as 2D even for array shaders.
+- **Fix:** retain the 2D image shape from SPIR-V reflection and include it in the view cache key. Create the view with the shader's 2D or 2D-array type and the applicable mip and layer range.
+- **Check:** `t_shader_cache` verifies both shapes and `t_nvn_texture` samples an array-backed texture with a 2D shader. The Odyssey intro composite at frames 3,000 and 4,200 shows the characters and ship.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
+### ClearColor on a 3D render-target slice
+
+- **Symptom:** `[RED] [nvn/vk] color clear attachment view is out of range` for a 3D texture and an attachment view starting at a nonzero layer.
+- **Cause:** 3D Vulkan images have one array layer, while the NVN attachment's layer index selects a depth slice of the selected mip.
+- **Fix:** validate against mip depth and clear restricted ranges through 2D attachment views. A full-mip clear in the base format can still use the transfer path.
+- **Check:** `t_nvn_copy` clears the second slice of a 3D render-target view and verifies the first slice retains its contents.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
+### Vulkan NVN fence progress and replay allocation overhead
+
+- **Symptom:** an event-only NVN list can leave the CPU waiting on an unchanged event word, while repeated fence polls can force a Vulkan submission or block. In regular play the replay also spends CPU time gathering disabled diagnostics and allocating staging bookkeeping on every draw.
+- **Cause:** only lists with Vulkan commands could be submitted. Fence polling unconditionally submitted the recording and fell back to a device-wide wait. Timing helpers called clocks even with profiling disabled, and an upload block's tracking record was allocated again on each transition between the free list and a submission.
+- **Fix:** publish state-only fence points behind the last work and submit event-only lists. Retire signalled events while the queue is idle. Wait only for the batches needed by the requested fence and apply the requested timeout to the Vulkan fence waits. Gate diagnostics, move each staging block's record with it, write driver constants directly into its mapped memory, and skip unsupported Mach time-constraint requests on Linux.
+- **Check:** `t_nvn_vk` waits for a state-only list's fence and reads 70 queued event increments through mapped memory without calling a GPU wait.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
+### Reuse Vulkan graphics pipeline variants during replay
+
+- **Symptom:** Replay spends CPU time creating graphics pipelines for shaders whose draw state alternates between recurring variants.
+- **Cause:** Replay kept one pipeline per combination of shader stages. Each state change replaced it, calling Vulkan even when the driver already had the compilation cached. Replacement could also destroy a pipeline still referenced by recorded commands.
+- **Fix:** Replay indexes shader-stage combinations by their serials and retains eight graphics pipelines per combination in order of use. The key includes the render pass, vertex input rates, blend constants and the exact floating-point rasterization state. Evictions follow the queue fence before destruction.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
+### Share Vulkan upload pages across draw uniforms
+
+- **Symptom:** Draw replay spends CPU time copying thousands of small inputs per frame and allocates an individual Vulkan buffer for each concurrently needed upload.
+- **Cause:** Each read-only uniform snapshot used a separate mapped buffer even though the descriptors can address aligned ranges within the same buffer.
+- **Fix:** Replay packs draw uniforms into mapped pages at the device's uniform-buffer offset alignment. Each descriptor holds its own range, and the page is recycled after its batch fence. Staging for writeback and texture views continues to use its existing buffers.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
+
+### NVN Vulkan pipeline cache on Linux exit
+
+- **Symptom:** an Asahi run compiles pipelines on first use and then has no application cache to load on the next launch.
+- **Cause:** the Vulkan cache save ran during graphics drains, while the normal Linux exit only called the archive hook. Its default file also included a directory the host had not created.
+- **Fix:** save changed cache data from the exit hook, normally into the game's `DM_TEMP`, and atomically replace the old file. A Linux signal hands off shutdown to a regular thread before the host calls Vulkan or writes files.
+- **Check:** the normal `SIGTERM` shutdown of Super Mario Odyssey wrote a Honeykrisp cache. A second launch loaded that cache.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
 
 ### A depth clear over the whole target with a partial stencil mask
 

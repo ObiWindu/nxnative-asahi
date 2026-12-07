@@ -6,10 +6,23 @@
 #include "graphics/vulkan/nx_vk.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 int main(void) {
     NxWindow *win = nx_window_create("nxnative window test", 320, 240, 1, 0);
     if (!win) { printf("SKIP: no window from the video driver\n"); return 0; }
+    unsigned extension_count = 0;
+    const char *const *extensions = NULL;
+    int has_surface_extension = 0;
+    if (nx_window_vulkan_extensions(win, &extension_count, &extensions) == 0) {
+        for (unsigned i = 0; i < extension_count; i++)
+            if (!strcmp(extensions[i], VK_KHR_SURFACE_EXTENSION_NAME)) has_surface_extension = 1;
+    }
+    if (!has_surface_extension) {
+        printf("FAIL: SDL did not provide the required Vulkan surface extensions\n");
+        nx_window_destroy(win);
+        return 1;
+    }
     NxVk vk;
     NxVkConfig cfg = {0};
     cfg.app_name = "nxnative window test";
@@ -39,12 +52,29 @@ int main(void) {
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, &red, 1, &range);
     nx_vk_oneshot_end(&vk, cb);
-    int r = nx_vk_present_image(&vk, img, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0);
+    int r = nx_vk_present_image(&vk, img, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0, NULL);
     if (r != 0 || !vk.swapchain || !vk.swap_count) {
         printf("FAIL: present returned %d, swapchain %p, %u images\n", r, (void *)vk.swapchain, vk.swap_count);
         return 1;
     }
     printf("window presentation: swapchain %ux%u, %u images\n", vk.swap_extent.width, vk.swap_extent.height, vk.swap_count);
+    uint64_t copy = 0;
+    for (unsigned i = 0; i < 20; i++) {
+        if (i == 10) vk.swap_dirty = 1;
+        if (nx_vk_present_image(&vk, img, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0, &copy) != 0 || !copy) {
+            printf("FAIL: asynchronous present %u\n", i);
+            nx_vk_shutdown(&vk);
+            nx_window_destroy(win);
+            return 1;
+        }
+    }
+    if (nx_vk_present_wait(&vk, copy) != 0) {
+        printf("FAIL: present source copy did not complete\n");
+        nx_vk_shutdown(&vk);
+        nx_window_destroy(win);
+        return 1;
+    }
+    nx_vk_destroy_image(&vk, img, mem);
     printf("VK WINDOW TEST PASSED\n");
     nx_vk_shutdown(&vk);
     nx_window_destroy(win);

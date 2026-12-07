@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-# A repeatable benchmark of a game in the Mac host: the same save, the same scripted route (button presses and stick moves at fixed times from start), the same measuring window,
-# and frame-time percentiles from the host's per-frame timing rows (DM_NVN_TSV): frame time (start to start), the interval each frame stayed on screen, GPU time, frames per second.
-# Variants run the same route with other settings, in turn and repeated, so two hosts or two sets of switches compare under the same load; a screenshot after the measurement
-# window of every run shows whether a variant changes the picture without stalling a measured frame.
-# Usage: python3 scripts/bench.py <id>_build folder [options]   (the folder the NSP script made with --platform mac: tools/dmhost, the rewritten modules, the extracted RomFS,
-#   shader/cache and font; the game's title ID is the folder name's start). -h lists the options. Exit code 0 when every run gave frames, 1 otherwise.
-#   --route <name>: a route of the game's profile (dm/games/<id>/bench.tsv); the first one by default. --save <folder>: the save the route starts from (default <id>_build/run/save);
-#   each run gets a copy, the folder itself is not changed. --variant 'label:KEY=VALUE,KEY=VALUE': a variant (repeatable; KEY host=<path> runs another host binary, msl=<folder>
-#   other Mac shader libraries, shmap=<file> another shader map (with the c1_full.tsv / cb_extent.tsv of those libraries beside it), patched=<folder> other rewritten modules,
-#   pso=<folder> another pipeline archive); without one, a single variant 'base'. --runs N: each variant N times, in turn (default 2).
-#   --fps / --scale: DM_FPS_TARGET (with the display link at that rate) / DM_RENDER_SCALE for every variant; --env KEY=VALUE for every variant. --out <folder>: where the runs go
-#   (default <id>_build/bench/<date-time>): per run log.txt, frames.tsv and the screenshots, and results.json and results.md for all.
-# A route line in bench.tsv: name, DM_KEYS (seconds from host start), the window's start and length in seconds, a description. The window starts once the scene is loaded and the
-# pipelines of the first frames are built, so runs compare the scene rather than its loading. Load on the Mac moves the numbers: compare variants of one invocation, not invocations.
-import argparse, datetime, json, math, os, re, shutil, signal, statistics, subprocess, sys, time
+# Measure an Asahi runtime with an isolated save and a consistent input route.
+# Each variant is run in turn and writes its frame timings and logs under the
+# game's work directory. Use --headless to measure without a compositor.
+import argparse, datetime, json, math, os, re, shutil, signal, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -60,8 +49,8 @@ def frames(tsv, t0, t1):
     sel = [r for f, r in sorted(rows.items()) if '@t_s' in r and t0 <= r['@t_s'] < t1]
     ft = [r['@frame_ms'] for r in sel if r.get('@frame_ms', 0) > 0]
     shown = [r['@presented_ms'] for r in sel if r.get('@presented_ms', 0) > 0]
-    gpu = [r['@gpu_ms'] for r in sel if r.get('@gpu_ms', -1) >= 0]
-    dropped = sum(1 for r in sel if r.get('@presented_ms') == -1)
+    gpu = [r['@gpu_ms'] for r in sel if r.get('@gpu_ms', -1) > 0]
+    dropped = sum(1 for r in sel if r.get('@presented_ms') == -1) if shown else None
     return ft, shown, gpu, dropped, len(sel)
 
 
@@ -70,53 +59,65 @@ def summary(ft, shown, gpu, dropped, n, secs, budget):
     for name, xs in (('frame', ft), ('shown', shown), ('gpu', gpu)):
         for p in (50, 95, 99): d[f'{name}_p{p}'] = round(pct(xs, p), 2) if xs else None
         d[f'{name}_max'] = round(max(xs), 2) if xs else None
-    d['over_budget'] = sum(1 for x in ft if x > budget * 1.5)   # frames taking more than 1.5 times the target's frame time: the spikes the Metal HUD shows
+    d['over_budget'] = sum(1 for x in ft if x > budget * 1.5)
     return d
 
 
 def run_one(a, gid, build, var, route, out, lock):
     build, out = build.resolve(), out.expanduser().resolve()
-    var = {k: str(Path(v).expanduser().resolve()) if k in ('host', 'patched', 'msl', 'shmap') else v for k, v in var.items()}
+    path_keys = ('host', 'patched', 'shaders', 'pipeline_cache')
+    var = {k: str(Path(v).expanduser().resolve()) if k in path_keys else v for k, v in var.items()}
     env = dict(os.environ)
-    host = Path(var.get('host') or build / 'tools/dmhost')
-    patched = Path(var.get('patched') or newest(build.glob('patched_v*')) or fail(f'no rewritten modules (patched_v*) in {build}'))
+    host = Path(var.get('host') or build / 'host-asahi/nxnative-asahi')
+    prepared = build / 'game'
+    patched = Path(var.get('patched') or newest(build.glob('patched_v*'))
+                   or fail(f'no rewritten modules (patched_v*) in {build}'))
     ver = patched.name.removeprefix('patched_')
     romfs = rfs.source(build / 'extract' / ver)
-    if not romfs.is_dir(): romfs = rfs.source(newest(build.glob('extract/v*')))
-    prof = build / 'profile' / gid if (build / 'profile' / gid / 'game.tsv').is_file() else REPO / 'dm/games' / gid
-    out.mkdir(parents=True, exist_ok=True); save, temp = out / 'save', out / 'temp'
-    shutil.rmtree(save, ignore_errors=True); shutil.copytree(a.save, save); temp.mkdir(exist_ok=True)
-    env.update(DM_ROOT=str(build), DM_ROMFS=str(romfs), DM_SAVE=str(save), DM_TEMP=str(temp), DM_MSL_DIR=str(var.get('msl') or build / 'shader/cache'),
-               DM_FONT_DIR=str(build / 'font'), DM_NVN_SHMAP=str(var.get('shmap') or prof / 'shader_map.tsv'), DM_WINDOW='1', DM_AUDIO='0', DM_KEYS=route['keys'],
-               DM_NVN_TSV=str(out / 'frames.tsv'), DM_NVN_TSV_CALLS='0', DM_CTL=str(out / 'ctl'), DM_METAL_HUD='0' if a.no_hud else '1')
-    if (build / 'pso/mac').is_dir(): env.setdefault('DM_PSO_BUNDLE', str(build / 'pso/mac'))   # the offline pipeline archive the Mac app bundles (launcher.c sets it there); without it an NVN game rebuilds every base before its first frame
-    if (build / 'aoc').is_dir(): env['DM_AOC_DIR'] = str(build / 'aoc')
-    archive = var.get('pso') or a.pso_archive
-    if archive: env['DM_PSO_ARCHIVE'] = archive if archive == 'off' else str(Path(archive).expanduser().resolve())
-    if a.fps: env['DM_FPS_TARGET'] = str(a.fps)
-    if a.fps and a.fps > 60: env.update(DM_PRESENT_HZ=str(a.fps), DM_PRESENT_LINK='2')   # the display link at the screen's rate for the variable frame step; at 60 or 30 the host matches the screen to the cap itself
-    if a.scale: env['DM_RENDER_SCALE'] = str(a.scale)
-    for kv in a.env: k, _, v = kv.partition('='); env[k] = v
+    if not romfs.is_dir():
+        fail(f'no RomFS for {ver} in {build}')
+    out.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix='scratch-', dir=out))
+    save, temp = scratch / 'save', scratch / 'temp'
+    shutil.copytree(a.save, save)
+    temp.mkdir()
+    env.update(DM_ROOT=str(build), DM_ROMFS=str(romfs), DM_SAVE=str(save), DM_TEMP=str(temp),
+               SDL_AUDIODRIVER='dummy', DM_KEYS=route['keys'],
+               DM_NVN_TSV=str(out / 'frames.tsv'), DM_NVN_TSV_CALLS='0')
+    shaders = sorted(p for p in (prepared / 'shaders').glob('b-*') if p.is_file() or p.is_dir())
+    if var.get('shaders') or shaders:
+        env['NX_NVN_SHADER_CACHE'] = var.get('shaders') or str(shaders[0])
+    cache = var.get('pipeline_cache') or a.pipeline_cache
+    if cache:
+        shutil.copyfile(Path(cache).expanduser(), temp / 'nvn-pipeline-cache.bin')
+        env['NX_VK_PIPELINE_CACHE'] = str(temp / 'nvn-pipeline-cache.bin')
+    if a.headless:
+        env['SDL_VIDEODRIVER'] = 'dummy'
+    if (prepared / 'aoc').is_dir():
+        env['DM_AOC_DIR'] = str(prepared / 'aoc')
+    if a.fps:
+        env['DM_FPS_TARGET'] = str(a.fps)
+    if a.scale:
+        env['DM_RENDER_SCALE'] = str(a.scale)
+    for kv in a.env:
+        k, _, v = kv.partition('=')
+        env[k] = v
     for k, v in var.items():
-        if k not in ('host', 'msl', 'shmap', 'patched', 'pso'): env[k] = v
+        if k not in path_keys:
+            env[k] = v
     try: run_saves.cloud_off(env, var['DM_SAVE_SYNC'] if 'DM_SAVE_SYNC' in var else run_saves.asked(a.env))   # last, after every override (dm/tools/run_saves.py)
     except run_saves.CloudSync as e: fail(str(e))
-    (out / 'ctl').write_text('')
-    end = route['from'] + route['secs'] + 2
-    # Readback/PNG capture can stall a frame and change adaptive pacing. Keep the
-    # default visual proof after the timing window, before the two-second exit tail.
-    shots = sorted(a.shots) if a.shots else [route['from'] + route['secs'] + 0.5]
+    duration = route['from'] + route['secs'] + 2
     p = None
     if lock: wait_lock(lock)
     try:
         with open(out / 'log.txt', 'w') as log:
-            p = subprocess.Popen([str(host), str(patched)], cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT)
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < end and p.poll() is None:
-            el = time.monotonic() - t0
-            while shots and el >= shots[0]:
-                with open(out / 'ctl', 'a') as c: c.write(f'shot {out}/shot_{int(shots.pop(0))}s.png\n')
-            time.sleep(0.2)
+            p = subprocess.Popen([str(host), 'run', str(patched)], cwd=out, env=env,
+                                 stdout=log, stderr=subprocess.STDOUT)
+        try:
+            p.wait(timeout=duration)
+        except subprocess.TimeoutExpired:
+            pass
     finally:
         if p is not None and p.poll() is None:
             p.send_signal(signal.SIGTERM)
@@ -134,7 +135,7 @@ def run_one(a, gid, build, var, route, out, lock):
 
 def lock_holder(lock):
     """The process ID a measuring lock names (its text: the ID alone, or '… pid <ID>'), when that process still runs; None for a free lock, one naming no ID (taken as held: 0),
-    and a stale one: its process gone and no game running on this Mac"""
+    and a stale one whose process has exited and whose runtime has stopped"""
     try: text = Path(lock).read_text()
     except OSError: return None
     m = re.search(r'(?:^|pid )(\d+)\s*$', text.strip())
@@ -143,10 +144,10 @@ def lock_holder(lock):
     try: os.kill(pid, 0); return pid
     except PermissionError: return pid
     except ProcessLookupError: pass
-    return 0 if subprocess.run(['pgrep', '-x', 'dmhost'], capture_output=True).returncode == 0 else None
+    return 0 if subprocess.run(['pgrep', '-x', 'nxnative-asahi'], capture_output=True).returncode == 0 else None
 
 
-def wait_lock(lock, owner=''):   # the measuring lock other runs on this Mac hold while a game runs (an empty file name turns it off); taken atomically; a stale one is removed
+def wait_lock(lock, owner=''):   # take the shared measuring lock and remove stale locks
     while True:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY); os.write(fd, (f'{owner} pid {os.getpid()}' if owner else str(os.getpid())).encode()); os.close(fd); return
@@ -171,19 +172,20 @@ def table(results, keys):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Benchmark a game in the Mac host along a fixed route (see the comment at the top of this file).')
-    ap.add_argument('build', help='the <id>_build folder of a --platform mac build')
+    ap = argparse.ArgumentParser(description='Benchmark a prepared Asahi game along a repeatable route.')
+    ap.add_argument('build', help='the <id>_build folder from build_asahi_from_nsp.py')
     ap.add_argument('--route', help='a route name from dm/games/<id>/bench.tsv (default: its first)')
     ap.add_argument('--save', help='the save folder the route starts from (default <id>_build/run/save)')
-    ap.add_argument('--variant', action='append', default=[], help="'label:KEY=VALUE,…' (repeatable); keys host, msl, shmap, patched, pso take paths")
+    ap.add_argument('--variant', action='append', default=[], help="'label:KEY=VALUE,…' (repeatable); keys host, patched, shaders and pipeline_cache take paths")
     ap.add_argument('--runs', type=int, default=2)
-    ap.add_argument('--fps', type=int, help='DM_FPS_TARGET for every variant (above 60 with the display link at that rate)')
+    ap.add_argument('--fps', type=int, help='DM_FPS_TARGET for every variant')
     ap.add_argument('--scale', type=float, help='DM_RENDER_SCALE for every variant')
     ap.add_argument('--env', action='append', default=[], help='KEY=VALUE for every variant (repeatable)')
-    ap.add_argument('--pso-archive', help='DM_PSO_ARCHIVE for every variant (the pipeline archive; default the host\'s own)')
-    ap.add_argument('--lock', default='', help='a lock file to hold while a game runs, shared with other measuring runs on this Mac')
-    ap.add_argument('--shots', type=lambda v: [float(x) for x in v.split(',')], help='screenshot times in seconds from host start, comma-separated (default: after the measurement window; in-window captures perturb timing)')
-    ap.add_argument('--no-hud', action='store_true', help='no Metal performance HUD')
+    ap.add_argument('--pipeline-cache', help='copy this Vulkan pipeline cache into each run before starting')
+    ap.add_argument('--headless', action='store_true', help='render without a window or compositor')
+    ap.add_argument('--keys', help='DM_KEYS input script for a custom route')
+    ap.add_argument('--window', nargs=2, type=float, metavar=('START', 'SECONDS'), help='timing window for a custom route')
+    ap.add_argument('--lock', default='', help='a lock file to hold while a game runs, shared with other measuring runs')
     ap.add_argument('--out', help='the output folder (default <id>_build/bench/<date-time>)')
     a = ap.parse_args()
     build = Path(a.build).expanduser().resolve()
@@ -191,7 +193,14 @@ def main():
     if not m or not build.is_dir(): fail(f'{build} is not an <id>_build folder of the NSP script')
     gid = m.group(1).upper()
     rs = routes(gid)
-    if a.route: route = rs.get(a.route) or fail(f'no route {a.route!r} in dm/games/{gid}/bench.tsv (routes: {", ".join(rs) or "none"})')
+    if a.window:
+        if a.route or a.window[0] < 0 or a.window[1] <= 0:
+            ap.error('--window needs a nonnegative start and positive duration, without --route')
+        a.route = 'custom'
+        route = {'keys': a.keys or '', 'from': a.window[0], 'secs': a.window[1], 'about': 'custom route'}
+    elif a.keys:
+        ap.error('--keys requires --window')
+    elif a.route: route = rs.get(a.route) or fail(f'no route {a.route!r} in dm/games/{gid}/bench.tsv (routes: {", ".join(rs) or "none"})')
     elif rs: a.route, route = next(iter(rs.items()))
     else: fail(f'dm/games/{gid}/bench.tsv has no route')
     a.save = Path(a.save).expanduser() if a.save else build / 'run/save'

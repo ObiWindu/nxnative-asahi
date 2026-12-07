@@ -49,7 +49,7 @@ static void put_texture(uint8_t *storage, ptrdiff_t off, const uint8_t rgba[4]) 
 int main(void) {
     void *lib = dlopen("libshaderc_shared.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { printf("SKIP: libshaderc is not installed\n"); return 0; }
-    char dir[] = "/tmp/opencode/nvn-swz-XXXXXX";
+    char dir[] = "/tmp/nvn-swz-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     setenv("NX_NVN_SHADER_CACHE", dir, 1);
     const char *vs_src =
@@ -189,8 +189,9 @@ int main(void) {
     NVNcopyRegion all = {0, 0, 0, 8, 8, 1};
     uint8_t px[8 * 8 * 4];
 
-    for (int pass = 0; pass < 5; pass++) {
-        int id = pass + 1;
+    for (int pass = 0; pass < 6; pass++) {
+        int id = pass == 5 ? 1 : pass + 1;
+        if (pass == 5) NVNF(nvnTexturePoolRegisterTexture)(&tpool, id, &src1, NULL);
         NVNcommandBuffer cb;
         CHECK(NVNF(nvnCommandBufferInitialize)(&cb, &dev) == 1, "swizzle command buffer %d initializes", pass);
         NVNF(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0x50000 + pass * 0x10000, 0x10000);
@@ -232,9 +233,13 @@ int main(void) {
         else if (pass == 3)
             CHECK(mid[0] == 11 && mid[1] == 22 && mid[2] == 33 && mid[3] == 255,
                   "an RGBX8 texture reads its spare byte as alpha 1: %u %u %u %u", mid[0], mid[1], mid[2], mid[3]);
-        else
+        else if (pass == 4)
             CHECK(mid[0] == 0 && mid[1] == 0 && mid[2] == 255 && mid[3] == 255,
                   "BGR565 maps blue to the high bits: %u %u %u %u", mid[0], mid[1], mid[2], mid[3]);
+        else
+            CHECK(mid[0] == 10 && mid[1] == 20 && mid[2] == 30 && mid[3] == 40,
+                  "re-registering an ID without a view removes its swizzle: %u %u %u %u",
+                  mid[0], mid[1], mid[2], mid[3]);
     }
 
     printf("\n%s (%d failure%s)\n", g_fail ? "NVN VIEW SWIZZLE TEST FAILED" : "NVN VIEW SWIZZLE TEST PASSED", g_fail, g_fail == 1 ? "" : "s");

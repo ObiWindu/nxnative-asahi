@@ -13,6 +13,10 @@ BuildRequires:  gcc
 BuildRequires:  python3
 BuildRequires:  vulkan-loader-devel
 BuildRequires:  vulkan-headers
+BuildRequires:  fontconfig-devel
+BuildRequires:  libavcodec-free-devel
+BuildRequires:  libavutil-free-devel
+BuildRequires:  libvpx-devel
 Requires:       vulkan-loader
 Requires:       mesa-vulkan-drivers
 Requires:       SDL3

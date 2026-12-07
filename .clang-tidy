@@ -26,7 +26,6 @@ Checks:
   - clang-analyzer-security.FloatLoopCounter
   - clang-analyzer-security.ArrayBound
   - clang-analyzer-nullability.*
-  - clang-analyzer-osx.*
   - misc-redundant-expression
   - misc-misplaced-const
 CheckOptions:

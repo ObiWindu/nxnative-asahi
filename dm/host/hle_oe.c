@@ -8,15 +8,7 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <TargetConditionals.h>
-#if !TARGET_OS_IPHONE
-#include <crt_externs.h>
-#include <mach-o/dyld.h>
-#endif
-#else
 extern char **g_host_argv;
-#endif
 static _Atomic int g_opmode = -1;
 int dm_opmode(void) {
     int m = g_opmode;
@@ -184,7 +176,6 @@ HLE_FORCE("_ZN2nn2oe23GetPreviousProgramIndexEv", "previous program index: the p
 // The iPhone cannot start a process: with DM_EXEC_OUT=<file> (main.m, an app holding several programs) the program index (4 bytes) and the parameters go to that file, the front end names the next
 // program and schedules a notification that opens the app (front_program_handoff), the app ends, and its next start reads the file and runs that program. A program the app lacks: its first
 // program, with no parameters. An app of one program cannot start itself again: the front end asks the player to open the app again (front_program_handoff with no DM_EXEC_OUT), and the app ends.
-#if !TARGET_OS_IPHONE
 // cwd NULL: stay in this folder. The plan owns what it allocates (prog_plan_free): env (its entries point into environ, tsv or own), the table tsv that exe, cwd and arg point into,
 // and own, the two start keys. The host makes one plan and replaces itself with it (execve); a caller that makes another frees the first
 typedef struct { const char *exe, *cwd; char **argv, **env; char *argv2[3]; char self[4096]; char *tsv, *own[2]; } prog_plan;
@@ -221,18 +212,11 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
         if (!out->exe || !arg || !out->cwd) { LOG("[RED] %s: DM_PROGRAMS's row of program %d lacks exe=, arg= or cwd=", call, prog); return 0; }
         out->argv2[0] = (char *)out->exe; out->argv2[1] = (char *)arg; out->argv = out->argv2; dir = out->cwd;
     } else {
-#ifdef __APPLE__
-        uint32_t sz = sizeof out->self;
-        if (_NSGetExecutablePath(out->self, &sz)) { LOG("[RED] %s: the host's path does not fit", call); return 0; }
-        if (!relaunch && !getcwd(here, sizeof here)) { LOG("[RED] %s: no current folder", call); return 0; }
-        out->exe = out->self; out->argv = *_NSGetArgv();   // main leaves its argv as it was given, and the host never changes folder
-#else
         ssize_t nself = readlink("/proc/self/exe", out->self, sizeof out->self - 1);
         if (nself <= 0) { LOG("[RED] %s: cannot read /proc/self/exe", call); return 0; }
         out->self[nself] = 0;
         if (!relaunch && !getcwd(here, sizeof here)) { LOG("[RED] %s: no current folder", call); return 0; }
         out->exe = out->self; out->argv = g_host_argv;
-#endif
     }
     if (relaunch) env[k++] = "DM_RELAUNCH=1";
     else {
@@ -284,7 +268,6 @@ static void prog_exec(void *p) {
     execve(P->exe, P->argv, P->env);
     LOG("[RED] oe: cannot start %s (errno %d)", P->exe, errno);
 }
-#endif
 static const char *prog_name(int index) {   // the profile's name of a program of this app (game.py header_multi), NULL when it has no such program
 #ifdef DM_GAME_MULTI
     for (size_t i = 0; i < sizeof dm_games / sizeof *dm_games; i++) if (dm_games[i].program == index) return dm_games[i].name;
@@ -300,10 +283,8 @@ static void oe_start(int index, const void *param, size_t n, int relaunch) {
     if (relaunch) snprintf(call, sizeof call, "%s", what); else snprintf(call, sizeof call, "%s(%d, %zu bytes of parameters:%s)", what, index, n, hex);
     int cur = (int)(DM_GAME_PROGRAM_ID & 0xf);
     dm_gfx_quit_begin();   // this program ends: the pipeline archive starts writing now, beside the iPhone's notice (front_program_handoff, 1.5-3 s), and the exit waits for the rest
-#if !TARGET_OS_IPHONE
     static prog_plan P;
     if (oe_plan(index, param, n, relaunch, &P, call)) { dm_host_shutdown_then(what, prog_exec, &P); for (;;) pause(); }
-#endif
     const char *rec = getenv("DM_EXEC_OUT");
     if (rec && *rec) {   // the iPhone, an app holding several programs
         const char *name = prog_name(index); int32_t ix = name ? index : 0;

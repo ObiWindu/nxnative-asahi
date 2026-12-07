@@ -7,7 +7,6 @@
 // gives it (the work buffer's last part), as on Horizon. On the Mac the code memory is a MAP_JIT mapping at one address for the plugin and the game (yuzu maps it the same way), writable
 // only while the plugin runs on that thread (pthread_jit_write_protect_np). iOS runs no code made at run time: there GenerateCode is served from a capture (below).
 #include "hle.h"
-#include <TargetConditionals.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/mman.h>
 #include <libkern/OSCacheControl.h>
@@ -144,22 +143,8 @@ static void jit_serve_load(const char *dir) {
 }
 static const jit_req *jit_find(const char *key) { for (int i = 0; i < g_nreq; i++) if (!strcmp(g_req[i].key, key)) return &g_req[i]; return NULL; }
 // The image at the layout's base: the Mac maps jit.img read + execute, iOS remaps the executable's signed __TEXT,__dm<tag>_jit pages there (as loader.c remaps the modules)
-#if TARGET_OS_IPHONE
-#include <mach/mach.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
-#endif
 static void jit_map_image(uint8_t *at, const char *dir) {
     if (!g_img_size) return;
-#if TARGET_OS_IPHONE
-    (void)dir; unsigned long z = 0; char sn[17]; const char *tg = getenv("DM_EMBED_TAG");   // an app of several programs tags each one's sections (gen_embed.py --tag)
-    snprintf(sn, sizeof sn, "__dm%s_jit", tg ? tg : "");
-    const uint8_t *sec = getsectiondata(&_mh_execute_header, "__TEXT", sn, &z);
-    if (!sec || z < g_img_size || ((uintptr_t)sec & 0x3fff)) die("jit: the image is not in the executable (__TEXT,%s), or smaller than jit.tsv says", sn);
-    vm_address_t a = (vm_address_t)at; vm_prot_t cur = 0, max = 0;
-    if (vm_remap(mach_task_self(), &a, g_img_size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)sec, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS || a != (vm_address_t)at || !(cur & VM_PROT_EXECUTE))
-        die("jit: cannot remap the image to %p", at);
-#else
     char path[1100]; snprintf(path, sizeof path, "%s/jit.img", dir);
     // As loader.c maps the modules on the Mac: copied into anonymous pages, then sealed read + execute (macOS refuses a fixed executable mapping of the file)
     int fd = open(path, O_RDONLY); if (fd < 0) die("jit: no %s", path);
@@ -168,7 +153,6 @@ static void jit_map_image(uint8_t *at, const char *dir) {
     close(fd);
     if (mprotect(at, g_img_size, PROT_READ | PROT_EXEC)) die("jit: cannot seal the image at %p", at);
     sys_icache_invalidate(at, g_img_size);
-#endif
 }   // pre: a module's patch area in front of its base (patch_off < 0)
 static void jit_capture(jit_env *e, uint64_t cmd, const void *in, size_t in_size, const jit_range *c0_in, const uint8_t d32[32], size_t data_size, const void *out, size_t out_size,
                         int ret, const jit_range *o0, const jit_range *o1) {
@@ -239,12 +223,8 @@ HLE_FORCE_DIRECT("_ZN2nn3jit20CreateJitEnvironmentEPNS0_9JitHandleERKNS0_27JitEn
     pthread_mutex_init(&e->mu, NULL);
     e->plugin = m;
     uint8_t *rx = NULL;
-#if TARGET_OS_IPHONE
-    die("jit::CreateJitEnvironment: iOS runs no code generated at run time");
-#else
     rx = mmap(NULL, rx_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (rx == MAP_FAILED) die("jit: MAP_JIT mapping of %#llx bytes failed", (unsigned long long)rx_size);
-#endif
     uint8_t *ro = mmap(NULL, ro_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (ro == MAP_FAILED) die("jit: data memory of %#llx bytes", (unsigned long long)ro_size);
     e->rx = (uint64_t)rx; e->rx_size = rx_size; e->ro = (uint64_t)ro; e->ro_size = ro_size;
@@ -357,13 +337,9 @@ HLE_FORCE_DIRECT("_ZN2nn3jit12GenerateCodeEPNS0_9CodeRangeES2_NS0_9JitHandleEmPK
     if (!e->plugin) return jit_serve(e, c0_out, c1_out, cmd, in, in_size, c0_in, d32, data_size, out, out_size);
     uint64_t t0 = now_ns();
     pthread_mutex_lock(&e->mu);
-#if !TARGET_OS_IPHONE
     pthread_jit_write_protect_np(0);
-#endif
     uint64_t w = e->gen(&ret, &o0, &o1, &e->cfg, cmd, in, in_size, c0_in, c1_in, d32, data_size, out, out_size);
-#if !TARGET_OS_IPHONE
     pthread_jit_write_protect_np(1);
-#endif
     if (!w && !ret && o0.size) {
         if (!range_ok(&o0, e->rx_size)) die("jit::GenerateCode: the plugin returned code range %#llx + %#llx beyond the code memory", (unsigned long long)o0.offset, (unsigned long long)o0.size);
         sys_icache_invalidate((void *)(e->rx + o0.offset), o0.size);

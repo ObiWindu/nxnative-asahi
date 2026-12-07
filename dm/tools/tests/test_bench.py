@@ -44,23 +44,23 @@ class Bench(unittest.TestCase):
 
     def test_cli_relative_paths(self):
         with mock.patch.dict(os.environ), tempfile.TemporaryDirectory() as d:
-            os.environ.pop('DM_PSO_BUNDLE', None)   # exercise the default regardless of the caller's archive override
             root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'
             (build / 'run/save').mkdir(parents=True); (build / 'run/save/sentinel').write_text('original')
-            (build / 'extract/v0/RomFS').mkdir(parents=True); (build / 'pso/mac').mkdir(parents=True)   # the offline archive the Mac app bundles
+            (build / 'extract/v0/RomFS').mkdir(parents=True)
             (root / 'variant/patched_v0').mkdir(parents=True)
-            (root / 'variant/msl').mkdir(); (root / 'variant/pso').mkdir(); (root / 'variant/shmap.tsv').write_text('# synthetic\n')
+            (root / 'variant/shaders').mkdir()
+            (root / 'variant/pipeline.bin').write_bytes(b'warm cache')
             host = root / 'variant/host'
             host.write_text('''#!/usr/bin/env python3
 import json, os, pathlib, sys
-paths = [sys.argv[1]] + [os.environ[k] for k in ('DM_ROOT', 'DM_ROMFS', 'DM_SAVE', 'DM_TEMP', 'DM_MSL_DIR', 'DM_NVN_SHMAP', 'DM_NVN_TSV', 'DM_CTL', 'DM_PSO_BUNDLE')]
+assert sys.argv[1] == 'run'
+paths = [sys.argv[2]] + [os.environ[k] for k in ('DM_ROOT', 'DM_ROMFS', 'DM_SAVE', 'DM_TEMP', 'NX_NVN_SHADER_CACHE', 'DM_NVN_TSV', 'NX_VK_PIPELINE_CACHE')]
 assert all(pathlib.Path(p).is_absolute() for p in paths), paths
-assert pathlib.Path(sys.argv[1]).is_dir()
-assert pathlib.Path(os.environ['DM_MSL_DIR']).is_dir()
-assert pathlib.Path(os.environ['DM_PSO_BUNDLE']) == pathlib.Path(os.environ['DM_ROOT']) / 'pso/mac'
-assert pathlib.Path(os.environ['DM_NVN_SHMAP']).is_file()
-archive = os.environ['DM_PSO_ARCHIVE']
-assert archive == 'off' or pathlib.Path(archive).is_absolute() and pathlib.Path(archive).is_dir()
+assert pathlib.Path(sys.argv[2]).is_dir()
+assert pathlib.Path(os.environ['NX_NVN_SHADER_CACHE']).is_dir()
+cache = pathlib.Path(os.environ['NX_VK_PIPELINE_CACHE'])
+assert cache.read_bytes() == b'warm cache'
+cache.write_bytes(b'changed by guest')
 save = pathlib.Path(os.environ['DM_SAVE']) / 'sentinel'
 assert save.read_text() == 'original'
 save.write_text('child changed its copy')
@@ -72,10 +72,10 @@ pathlib.Path('paths.json').write_text(json.dumps(paths))
             cwd = Path.cwd()
             try:
                 os.chdir(root)
-                variant = 'base:host=variant/host,patched=variant/patched_v0,msl=variant/msl,shmap=variant/shmap.tsv'
-                for extra in (['--variant', variant + ',pso=variant/pso'], ['--variant', variant, '--pso-archive', 'variant/pso'],
-                              ['--variant', variant + ',pso=off'], ['--variant', variant, '--pso-archive', 'off']):
-                    with mock.patch.object(sys, 'argv', ['bench.py', build.name, '--out', 'relative-results', '--runs', '1', '--no-hud'] + extra), \
+                variant = 'base:host=variant/host,patched=variant/patched_v0,shaders=variant/shaders'
+                for extra in (['--variant', variant + ',pipeline_cache=variant/pipeline.bin'],
+                              ['--variant', variant, '--pipeline-cache', 'variant/pipeline.bin']):
+                    with mock.patch.object(sys, 'argv', ['bench.py', build.name, '--out', 'relative-results', '--runs', '1', '--headless'] + extra), \
                          mock.patch.object(bench, 'routes', return_value={'test': route}), contextlib.redirect_stdout(io.StringIO()):
                         with self.assertRaises(SystemExit) as ex: bench.main()
                     self.assertEqual(ex.exception.code, 0, (root / 'relative-results/base-1/log.txt').read_text())
@@ -83,6 +83,7 @@ pathlib.Path('paths.json').write_text(json.dumps(paths))
                     self.assertEqual(results['results']['base'][0]['frames'], 1)
                     self.assertTrue((root / 'relative-results/results.md').is_file())
                     self.assertEqual((build / 'run/save/sentinel').read_text(), 'original')
+                    self.assertEqual((root / 'variant/pipeline.bin').read_bytes(), b'warm cache')
             finally:
                 os.chdir(cwd)
 
@@ -90,7 +91,7 @@ pathlib.Path('paths.json').write_text(json.dumps(paths))
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); build = root / 'build'; (build / 'patched_v0').mkdir(parents=True); (build / 'extract/v0/RomFS').mkdir(parents=True)
             save = root / 'source-save'; save.mkdir(); lock = root / 'bench.lock'
-            a = argparse.Namespace(save=save, pso_archive=None, fps=None, scale=None, env=[], no_hud=True, shots=None)
+            a = argparse.Namespace(save=save, pipeline_cache=None, fps=None, scale=None, env=[], headless=True)
             with self.assertRaises(FileNotFoundError):
                 bench.run_one(a, '01007EF00011E000', build, {'host': str(root / 'missing-host')}, {'keys': '0:A', 'from': 0, 'secs': 1}, root / 'out', lock)
             self.assertFalse(lock.exists(), 'a failed launch must not block the next benchmark')
@@ -99,7 +100,7 @@ pathlib.Path('paths.json').write_text(json.dumps(paths))
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); build = root / 'build'; (build / 'patched_v0').mkdir(parents=True); (build / 'extract/v0/RomFS').mkdir(parents=True)
             save = root / 'source-save'; save.mkdir()
-            a = argparse.Namespace(save=save, pso_archive=None, fps=None, scale=None, env=[], no_hud=True, shots=None)
+            a = argparse.Namespace(save=save, pipeline_cache=None, fps=None, scale=None, env=[], headless=True)
             seen = {}
             def popen(cmd, env, **kw): seen.update(env); raise FileNotFoundError(cmd[0])
             route = {'keys': '0:A', 'from': 0, 'secs': 1}

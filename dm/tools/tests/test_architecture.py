@@ -50,7 +50,7 @@ class TitleIds(unittest.TestCase):
 
     def test_the_scan_reaches_the_host(self):   # an empty or narrowed scan would pass the check above
         files = {str(p.relative_to(REPO)) for p in docs_patches.host_files()}
-        self.assertLessEqual({'dm/host/main.c', 'dm/gfx/nvn/nvn_mtl.m', 'dm/gfx/nvn/nvn_capture.inc'}, files)
+        self.assertLessEqual({'dm/host/main.c', 'src/graphics/nvn/nvn_vk.c', 'dm/gfx/nvn/nvn_capture.inc'}, files)
         self.assertFalse([f for f in files if '/tests/' in f])
 
     def test_comments_are_left_out(self):

@@ -1,4 +1,4 @@
-// DMROMFS1's index loader, shared by the host mount and iOS startup. Startup must validate the same index before replacing a working folder.
+// DMROMFS1 index validation and name lookup for game data and shader caches.
 #pragma once
 #include <errno.h>
 #include <fcntl.h>
@@ -72,4 +72,20 @@ bad: {
     if (m) romfs_image_close(m); else close(fd);
     errno = e; return NULL;
     }
+}
+
+static inline const img_ent *romfs_image_find_child(const romfs_img *image, const img_ent *directory,
+                                                    const char *name, size_t length) {
+    uint64_t first = directory->a, end = first + directory->b;
+    while (first < end) {
+        uint64_t mid = first + (end - first) / 2;
+        const img_ent *entry = &image->e[mid];
+        size_t common = length < entry->nlen ? length : entry->nlen;
+        int order = memcmp(image->names + entry->name, name, common);
+        if (!order) order = (entry->nlen > length) - (entry->nlen < length);
+        if (!order) return entry;
+        if (order < 0) first = mid + 1;
+        else end = mid;
+    }
+    return NULL;
 }

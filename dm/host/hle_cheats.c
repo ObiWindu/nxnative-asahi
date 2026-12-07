@@ -57,10 +57,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <mach/mach.h>       // vm_read_overwrite / vm_write: guest pages the game maps and unmaps while a pass runs (guest_page_read / _write)
-#if !TARGET_OS_IPHONE
 #include <mach/mach_vm.h>    // the alias mapping of main's pages (mach_vm_remap), below; the iPhone SDK has no mach_vm.h
 #include <mach/vm_prot.h>
-#endif
 #include <dispatch/dispatch.h>   // the state files are written off the presenting thread (files_queue)
 #include <errno.h>
 #include <dirent.h>
@@ -173,9 +171,6 @@ static uint8_t *g_alias;       // the alias mapping of main's image (same layout
 // guest starts, so nothing protects or tracks these pages yet); the mapping stays for the process's lifetime, the
 // loader's per-page protections never change after load. Not on the iPhone: its SDK has no mach_vm.h, and its code pages
 // are the app's signed pages, which no mapping can make writable; cheats write only data there
-#if TARGET_OS_IPHONE
-static void alias_setup(void) { g_alias = NULL; }
-#else
 static void alias_setup(void) {
     module_t *m = g_main_mod;
     long pg = sysconf(_SC_PAGESIZE); if (pg <= 0) pg = 0x4000;   // 16 KB on Apple Silicon, a safe floor elsewhere
@@ -192,7 +187,6 @@ static void alias_setup(void) {
     if (kr) { mach_vm_deallocate(mach_task_self(), dst, size); g_alias = NULL; return; }
     g_alias = (uint8_t *)(uintptr_t)dst;
 }
-#endif
 
 // The cheats list, the toggles and one VM pass at a time
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -588,7 +582,7 @@ static int main_write_check(cheat_t *c, uint64_t addr, uint64_t len) {
     }
     if (off < main_rx_end()) {   // the text, to its last page as the loader sealed it
         if (!g_alias) {
-            cheat_kill(c, "%s", TARGET_OS_IPHONE ? "code writes are not possible on the iPhone (the app's signed code pages)" : "code write without the writable alias of main");
+            cheat_kill(c, "code write without the writable alias of main");
             return -1;
         }
         int k = g_changed_state == 1 ? changed_hit(off, len) : -2;
@@ -1106,9 +1100,6 @@ static void files_drain(void) { dispatch_sync(files_queue(), ^{}); }
 // to leave safe mode with. The verdict is taken here, under g_lock; the file itself is written by the files queue, where
 // it checks g_exiting again: a flag queued just before a clean exit must not come back after the exit removed it
 static void running_update(void) {
-#if TARGET_OS_IPHONE
-    return;
-#endif
     if (!g_dir[0] || atomic_load(&g_exiting)) return;
     int any = 0;
     for (int i = 0; i < g_ncheat && !any; i++) {
@@ -1805,7 +1796,6 @@ static void load_all(void) {
     if (g_main_mod && !g_alias) {
         alias_setup();
         if (g_alias) LOG("cheats: writable alias of main mapped");
-        else if (TARGET_OS_IPHONE) LOG("cheats: the iPhone's code pages are signed: cheats write data only");
         else LOG("[RED] cheats: no writable alias of main (mach_vm_remap failed): cheats write data only");
     }
     if (g_alias) changed_load();   // which text words a code write must leave alone (only where code can be written at all)
@@ -1838,10 +1828,8 @@ static void folder_flags(void) {
     char p[1100];
     flag_file(p, sizeof p, "off");
     atomic_store(&g_master, access(p, F_OK) != 0);
-#if !TARGET_OS_IPHONE   // iOS keeps no safe mode (running_update)
     flag_file(p, sizeof p, "running");
     g_safe = access(p, F_OK) == 0;
-#endif
     if (g_safe) LOG("[RED] cheats: the last run ended without a clean exit while cheats were on: every cheat starts off (the Cheats panel restores them)");
 }
 

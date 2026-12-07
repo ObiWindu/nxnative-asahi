@@ -1,16 +1,6 @@
 // Multi-module loading (playing the role of Horizon's rtld): mapping, claiming thread slots, gate registration, cross-module relocation, take-over by name, segment permissions.
 // The code area (original text and patch area) is set to read-only+execute as soon as it is copied in, and from then on the loader only writes data: on iOS these two blocks must be embedded as is as signed code segments.
 #include "dm.h"
-#ifdef __APPLE__
-#include <TargetConditionals.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
-#if TARGET_OS_IPHONE
-#include <mach/mach.h>
-#endif
-#else
-#define TARGET_OS_IPHONE 0
-#endif
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/mman.h>
@@ -43,11 +33,6 @@ static void create_keys(void) {
     if (pthread_key_create(&g_key18, NULL) || pthread_key_create(&g_keytls, NULL) ||
         pthread_key_create(&g_keytlr, NULL) || pthread_key_create(&g_keygate, NULL)) die("cannot create the host key");
     LOG("key numbers K18=%lu KTLS=%lu KTLR=%lu KGATE=%lu", g_key18, g_keytls, g_keytlr, g_keygate);
-#ifdef __APPLE__
-    /* Darwin's TSD is the documented slot array at tpidrro_el0 + 8*key. */
-    pthread_key_t k[KEY_N] = {g_key18, g_keytls, g_keytlr, g_keygate};
-    for (int i = 0; i < KEY_N; i++) g_key_off[i] = (uint64_t)k[i] * 8;
-#else
     /* glibc's struct pthread keeps specific_1stblock as 16-byte entries
        (seq, data). The guest's rewritten sequences want a byte offset from
        tpidr_el0, so discover the block from a unique marker and verify every
@@ -78,18 +63,13 @@ static void create_keys(void) {
     LOG("TSD slots: K18=%#llx KTLS=%#llx KTLR=%#llx KGATE=%#llx (glibc first block, base %p)",
         (unsigned long long)g_key_off[0], (unsigned long long)g_key_off[1], (unsigned long long)g_key_off[2],
         (unsigned long long)g_key_off[3], (void *)(uintptr_t)base);
-#endif
 }
 
 // K slot check: the pthread TSD layout is fixed, slot = tpidrro_el0 + 8*key
 static void tsd_check(void) {
     pthread_setspecific(g_key18, (void *)0x1234);
     uint64_t base;
-#ifdef __APPLE__
-    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(base));
-#else
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(base));
-#endif
     uint64_t off = *(uint64_t *)(g_mod[0].base + g_mod[0].key_page_off + g_mod[0].key_idx[KEY_K18] * 8);
     if (*(uint64_t *)(uintptr_t)(base + off) != 0x1234) die("TSD layout mismatch");
     pthread_setspecific(g_key18, 0);
@@ -261,13 +241,8 @@ static uint64_t resolve_sym(module_t *m, const char *name) {
 static const hle_force_ent *g_force; static unsigned g_nforce; static unsigned *g_force_hits;
 static unsigned *g_fidx, g_fmask;   // name hash over the table: force_lookup runs for every named relocation, and each lookup used to strcmp its way through all 722 entries (the swhle table's scan is hashed the same way, hle.c)
 static void force_init(void) {
-#ifdef __APPLE__
-    unsigned long sz; g_force = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &sz);
-    g_nforce = g_force ? (unsigned)(sz / sizeof *g_force) : 0;
-#else
     { extern const hle_force_ent __start_swforce[], __stop_swforce[];
       g_force = __start_swforce; g_nforce = (unsigned)(__stop_swforce - __start_swforce); }
-#endif
     g_force_hits = calloc(g_nforce + 1, sizeof *g_force_hits);
     unsigned cap = 16; while (cap < g_nforce * 2) cap <<= 1;
     g_fidx = calloc(cap, sizeof *g_fidx); g_fmask = cap - 1;
@@ -749,13 +724,6 @@ const char *dm_jit_serve_dir(void) {
     if (!init) {
         init = 1; const char *e = getenv("DM_JIT_SERVE");
         if (e && *e) strlcpy(dir, e, sizeof dir);
-#if TARGET_OS_IPHONE
-        else if (getenv("DM_ROMFS")) {
-            snprintf(dir, sizeof dir, "%s", getenv("DM_ROMFS")); char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
-            strlcat(dir, "/jit", sizeof dir);
-            char t[1100]; snprintf(t, sizeof t, "%s/jit.tsv", dir); if (access(t, R_OK)) dir[0] = 0;
-        }
-#endif
     }
     return dir[0] ? dir : NULL;
 }
@@ -776,14 +744,8 @@ static void jit_layout_init(void) {
     }
     fclose(f);
     if (!rx || !g_njit_mod) die("%s: no layout", path);
-#if TARGET_OS_IPHONE
-    vm_address_t a = 0;
-    if (vm_allocate(mach_task_self(), &a, g_jit_span, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) die("jit layout: cannot reserve %#llx bytes", (unsigned long long)g_jit_span);
-    g_jit_base = (uint8_t *)a;
-#else
     g_jit_base = mmap(NULL, g_jit_span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_jit_base == MAP_FAILED) die("jit layout: cannot reserve %#llx bytes", (unsigned long long)g_jit_span);
-#endif
     LOG("jit layout (%s): code memory and %d modules in %#llx bytes at %p", path, g_njit_mod, (unsigned long long)g_jit_span, g_jit_base);
 }
 // The place of module m in the layout (its base), NULL when the layout does not name it. Its size and front patch area must be those the image was built with
@@ -797,77 +759,6 @@ static uint8_t *jit_slot(module_t *m, uint64_t size, uint64_t pre) {
 }
 
 
-#if TARGET_OS_IPHONE
-// iOS does not allow code loaded at run time to execute, and Apple allows an executable only one segment with execute permission (ITMS-90999): the image is compiled into this executable by dm/ios/tools/gen_embed.py --
-// the two code blocks (original text, patch area) are sections in __TEXT, and W (the rest of ro + data + bss) is a separate RW segment. The three blocks are not adjacent in the file; here one contiguous address range is reserved,
-// and they are vm_remap'ed back at their original relative positions: code pages with copy=FALSE (sharing the same signed pages with __TEXT, r-x), W with copy=TRUE (copy-on-write, paged only when used).
-// The run-time layout is byte-identical to the original image. Remapping signed pages to a new address and then executing them on iOS is exactly what libffi's trampoline table (FFI_EXEC_TRAMPOLINE_TABLE) does
-#include <mach/mach.h>
-static void remap_at(module_t *m, vm_address_t to, const void *from, unsigned long size, boolean_t copy, vm_prot_t need) {
-    vm_address_t a = to; vm_prot_t cur = 0, max = 0;
-    kern_return_t kr = vm_remap(mach_task_self(), &a, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)from, copy, &cur, &max, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS || a != to) die("%s vm_remap %p → %#lx (%#lx bytes) failed: %d", m->name, from, (unsigned long)to, size, kr);
-    if ((cur & need) != need) die("%s permissions after vm_remap %#x, missing %#x", m->name, cur, need);
-}
-// The image the module sections are read from (front.h dm_set_game_image_header). getsectiondata takes any loaded image's header and applies its slide
-#include "front.h"
-static const struct mach_header_64 *g_game_image = &_mh_execute_header;
-void dm_set_game_image_header(const void *mh) { g_game_image = mh; }
-#define IMAGE_MH g_game_image
-// The NRO modules (loader.c "NRO modules") are packed instead of getting sections of their own: a Mach-O file has at most 255 sections, and Super Smash Bros. Ultimate's 98 NROs would
-// take 294. gen_embed.py puts their pieces one after another, each 16K aligned, in __TEXT,__dm_nro_x0 / __DM_NRO_W,__img / __TEXT,__dm_nro_x1, and __DATA,__dm_nro_tab lists them:
-// 32 bytes of name, then the offset and length of its x0, W and x1 pieces in their sections (u64 each). A module name never holds an underscore, so these names meet no module's
-typedef struct { char name[32]; uint64_t off[3][2]; } nro_ent;
-// DM_EMBED_TAG (main.m, an app holding several programs of one game): the running program's sections are tagged (gen_embed.py --tag: __dm<tag><name>x0, …, __dm<tag>_nro_x0)
-static const char *embed_tag(void) { const char *t = getenv("DM_EMBED_TAG"); return t ? t : ""; }
-static int nro_pieces(const char *name, const uint8_t **x0, unsigned long *z0, const uint8_t **w, unsigned long *zw, const uint8_t **x1, unsigned long *z1) {
-    unsigned long zt, s0, sw, s1;
-    char st[17], s0n[17], swn[17], s1n[17]; const char *g = embed_tag();
-    snprintf(st, sizeof st, "__dm%s_nro_tab", g); snprintf(s0n, sizeof s0n, "__dm%s_nro_x0", g); snprintf(swn, sizeof swn, "__DM%s_NRO_W", g); snprintf(s1n, sizeof s1n, "__dm%s_nro_x1", g);
-    const nro_ent *t = (const nro_ent *)getsectiondata(IMAGE_MH, "__DATA", st, &zt);
-    const uint8_t *b0 = getsectiondata(IMAGE_MH, "__TEXT", s0n, &s0), *bw = getsectiondata(IMAGE_MH, swn, "__img", &sw), *b1 = getsectiondata(IMAGE_MH, "__TEXT", s1n, &s1);
-    if (!t || !b0 || !bw || !b1) return 0;
-    for (unsigned long i = 0; i < zt / sizeof *t; i++) if (!strncmp(t[i].name, name, sizeof t[i].name)) {
-        *x0 = b0 + t[i].off[0][0]; *z0 = t[i].off[0][1]; *w = bw + t[i].off[1][0]; *zw = t[i].off[1][1]; *x1 = b1 + t[i].off[2][0]; *z1 = t[i].off[2][1];
-        return 1;
-    }
-    return 0;
-}
-static void map_image(module_t *m, const char *dir) {
-    (void)dir;
-    char sx0[17], sx1[17], dm[17]; const char *g = embed_tag();
-    snprintf(sx0, sizeof sx0, "__dm%s%sx0", g, m->name); snprintf(sx1, sizeof sx1, "__dm%s%sx1", g, m->name); snprintf(dm, sizeof dm, "__DM%s%sW", g, m->name);
-    unsigned long z0 = 0, zw = 0, z1 = 0;
-    const uint8_t *x0 = NULL, *w = NULL, *x1 = NULL;
-    if (m->nro) { if (!nro_pieces(m->name, &x0, &z0, &w, &zw, &x1, &z1)) die("NRO %s: not in the embedded NRO table (__DATA,__dm_nro_tab)", m->name); }
-    else { x0 = getsectiondata(IMAGE_MH, "__TEXT", sx0, &z0); w = getsectiondata(IMAGE_MH, dm, "__img", &zw); x1 = getsectiondata(IMAGE_MH, "__TEXT", sx1, &z1); }
-    if (!x0 || !w || !x1) die("embedded sections %s / %s / %s missing", sx0, dm, sx1);
-    // The back patch area (patch_nso.py TWO) is a fourth section, __dm<name>x2; NROs never have one (nro_pieces holds three pieces)
-    unsigned long z2 = 0; const uint8_t *x2 = NULL;
-    if (m->back_len) {
-        char sx2[17]; snprintf(sx2, sizeof sx2, "__dm%s%sx2", g, m->name);
-        if (m->nro || !(x2 = getsectiondata(IMAGE_MH, "__TEXT", sx2, &z2)) || z2 != m->back_len || ((uintptr_t)x2 & 0x3FFF)) die("embedded back patch area %s missing or wrong", sx2);
-    }
-    // Patch area before the base (patch_off < 0): W ends at the end of data (FILE_IMAGE_LEN); bss and the key page are zero pages from vm_allocate and are not in the executable
-    int front = m->patch_off < 0;
-    if (z0 + zw != (front ? m->file_image_len : (uint64_t)m->patch_off) || (z0 & 0x3FFF) || (zw & 0x3FFF) || (z1 & 0x3FFF) || ((uintptr_t)x0 & 0x3FFF) || ((uintptr_t)w & 0x3FFF) || ((uintptr_t)x1 & 0x3FFF))
-        die("%s embedded section layout mismatch (x0 %#lx w %#lx x1 %#lx, PATCH_OFF %#llx)", m->name, z0, zw, z1, (unsigned long long)m->patch_off);
-    m->size = front ? m->image_size : m->patch_off + z1;
-    uint64_t pre = front ? (uint64_t)-m->patch_off : 0;
-    if (front) m->patch_len = z1;
-    vm_address_t base = 0; uint8_t *slot = jit_slot(m, m->size, pre);
-    if (slot) base = (vm_address_t)slot - pre;   // inside the jit layout's reservation
-    else if (vm_allocate(mach_task_self(), &base, pre + m->size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) die("%s failed to reserve %#llx bytes of address space", m->name, (unsigned long long)(pre + m->size));
-    base += pre;
-    remap_at(m, base, x0, z0, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    remap_at(m, base + z0, w, zw, TRUE, VM_PROT_READ | VM_PROT_WRITE);
-    // A module with nothing to rewrite has an empty patch area (87 of Super Smash Bros. Ultimate's 98 NROs: no x18, SVC or TLS register use); vm_remap refuses 0 bytes
-    // (KERN_INVALID_ARGUMENT), which stopped the app at launch on an iPhone at the first such NRO (found in PR #94)
-    if (z1) remap_at(m, base + m->patch_off, x1, z1, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    if (z2) remap_at(m, base + m->back_off, x2, z2, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    m->base = (uint8_t *)base; install_key_page(m);
-}
-#else
 static uint8_t *slurp(const char *path, size_t *n) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) die("open %s", path);
@@ -912,7 +803,6 @@ static void map_image(module_t *m, const char *dir) {
     uint64_t po = m->patch_off & ~0x3FFFull;
     if (mprotect(m->base + po, m->size - po, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
 }
-#endif
 
 static char g_module_dir[1024];   // the folder the modules were loaded from (dm_module_dir)
 const char *dm_module_dir(void) { return g_module_dir; }

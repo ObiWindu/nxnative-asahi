@@ -46,7 +46,7 @@ static int is_red(const uint8_t *p) { return p[0] > 200 && p[1] < 40 && p[2] < 4
 int main(void) {
     void *lib = dlopen("libshaderc_shared.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { printf("SKIP: libshaderc is not installed\n"); return 0; }
-    char dir[] = "/tmp/opencode/nvn-alpha-XXXXXX";
+    char dir[] = "/tmp/nvn-alpha-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     setenv("NX_NVN_SHADER_CACHE", dir, 1);
     const char *vs_src =
@@ -152,6 +152,16 @@ int main(void) {
         NVNF(nvnCommandBufferBindVertexStreamState)(&cb, 1, &vs);
         NVNF(nvnCommandBufferBindVertexBuffer)(&cb, 0, (NVNbufferAddress)(uintptr_t)(storage + 0x8000), 48);
         NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 6);
+        if (c == 0) {
+            // Evict the LESS pipeline while its draw is still recorded. The
+            // NEVER draws must leave the first draw's pixels intact.
+            NVNF(nvnColorStateSetAlphaTest)(&cs, NVN_ALPHA_FUNC_NEVER);
+            NVNF(nvnCommandBufferBindColorState)(&cb, &cs);
+            for (int i = 0; i < 10; i++) {
+                NVNF(nvnCommandBufferSetAlphaRef)(&cb, i / 16.0f);
+                NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 6);
+            }
+        }
         NVNcommandHandle h = NVNF(nvnCommandBufferEndRecording)(&cb);
         NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
         NVNF(nvnQueueFinish)(&q);

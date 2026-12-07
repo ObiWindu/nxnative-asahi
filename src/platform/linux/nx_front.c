@@ -1,6 +1,5 @@
-// Linux front end. This first stage is deliberately headless: it runs the
-// guest on the calling thread and reports a missing window honestly. The SDL3
-// window/input/audio layer plugs into the same interface next.
+// Linux front end. SDL owns the window and input loop on the main thread.
+// A session without a window runs the guest on the calling thread.
 #include "hle.h"
 #include "front.h"
 #include "platform/linux/nx_platform.h"
@@ -55,11 +54,10 @@ void front_run(void (*guest)(void)) {
     if (atomic_load_explicit(&g_guest_done, memory_order_acquire)) {
         pthread_join(th, NULL);
         NX_LOGI("frontend: guest returned; shutting the host down");
-        nx_window_destroy(g_run_window); g_run_window = NULL;
         dm_host_shutdown("guest returned");
     } else {
         NX_LOGI("frontend: window closed; shutting the host down");
-        nx_window_destroy(g_run_window); g_run_window = NULL;
+        // The guest may still have Vulkan work using this window during shutdown.
         dm_host_shutdown("window closed");
     }
 }

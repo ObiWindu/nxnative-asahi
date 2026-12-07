@@ -28,6 +28,9 @@ System packages:
 - `python3` for generating the per-game profile header and the synthetic test
   module.
 - Optional: `vulkan-validation-layers` for `NX_VK_VALIDATION=1`.
+- Optional: `fontconfig-devel` and an installed TrueType sans-serif font for
+  Horizon's shared font on Linux. A set of fonts in `DM_FONT_DIR` or a TTF in
+  `DM_SHARED_FONT` takes precedence.
 - Optional: the `shaderc` runtime library for the NVN draw tests; they report
   SKIP when `libshaderc_shared.so.1` is absent.
 - `pipewire`/`pipewire-alsa` or ALSA for audio (SDL3 opens the default device; without one the sink runs silently at the correct rate).
@@ -79,6 +82,10 @@ python3 scripts/build_asahi_from_nsp.py <dump folder>       # no keys
 
 Python 3.12+ with `lz4`, `capstone`, `fonttools`, `zbic` and `zstandard`
 (`python3 -m pip install --user lz4 'capstone>=5,<6' fonttools zbic zstandard`).
+The NVN runtime saves compiled Vulkan pipelines on normal exit. The generated
+run script sets `DM_TEMP`, which holds the cache by default. Set
+`NX_VK_PIPELINE_CACHE` to choose another file.
+
 The script prints a direct launch command and a launcher command. The extracted
 files, rewritten modules, shader cache and prepared game folder stay in
 `<source>/<id>_build/`; delete that folder to start over. A NUP or dump needs
@@ -130,7 +137,7 @@ For a title whose Vulkan shaders are generated at runtime, capture them while
 playing by setting `NX_VK_SHADER_CAPTURE_DIR` on the host process:
 
 ```sh
-NX_VK_SHADER_CAPTURE_DIR="$PWD/vk-capture" build/nxnative-asahi run <prepared-game-folder> main
+NX_VK_SHADER_CAPTURE_DIR="$PWD/vk-capture" <source>/<id>_build/run.sh
 ```
 
 The directory receives content-addressed SPIR-V modules, stage/specialization
@@ -171,9 +178,11 @@ settings under `$XDG_CONFIG_HOME/nxnative/launcher`, and launches with
 NVN shader caches: `dm/gfx/tools/dmsh_build.py` writes `<key>_b.spv` and
 `<key>_b.json` (geometry shaders also get `<key>_bg0.spv` ... `_bg4.spv`, one
 per input topology). On Asahi it writes SPIR-V only; there is no Metal compile.
-`scripts/build_asahi_from_nsp.py` runs the whole build, or point
-`NX_NVN_SHADER_CACHE` at a `b-<chain>` directory (or place it in
-`<game-folder>/shaders/b-<chain>`; the launcher picks the first `b-*` there).
+`scripts/build_asahi_from_nsp.py` runs the whole build and links the resulting
+`b-<chain>.img` into `<game-folder>/shaders`. The runtime reads the shader
+library directly from the image. For a manual run, point `NX_NVN_SHADER_CACHE`
+at the image or an existing unpacked `b-<chain>` directory. The launcher
+uses the current chain version and accepts both forms, with the image taking priority.
 The chain version is in `dm/gfx/nvn/dmsh_chain.h`. The translator, extractor
 and SPIRV-Cross are native AArch64 Linux binaries built from the in-repo
 sources (`dm/tools/native_tools.sh`, `dm/gfx/tools/spirv_cross_bin/build.sh`).
@@ -190,7 +199,7 @@ The Vulkan path expects a graphical session. On a headless SSH session, force
 the headless front end with:
 
 ```sh
-SDL_VIDEODRIVER=dummy build/nxnative-asahi run <folder> main
+SDL_VIDEODRIVER=dummy <source>/<id>_build/run.sh
 ```
 
 In a desktop session, SDL3 creates a Wayland (or X11) window and a Vulkan

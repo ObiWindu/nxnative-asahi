@@ -91,10 +91,13 @@ int main(void) {
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, &red, 1, &range);
     nx_vk_oneshot_end(&vk, cb);
-    int r = nx_vk_present_image(&vk, img, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0);
+    int r = nx_vk_present_image(&vk, img, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0, NULL);
     if (r == 1) { printf("SKIP: presentation not available\n"); return 0; }
     if (r != 0 || !vk.swapchain || !vk.swap_count) { printf("FAIL: present returned %d, swapchain %p count %u\n", r, (void *)vk.swapchain, vk.swap_count); return 1; }
     printf("presentation: swapchain %ux%u, %u images, present ok\n", vk.swap_extent.width, vk.swap_extent.height, vk.swap_count);
+    nx_vk_wait_idle(&vk);
+    nx_vk_destroy_image(&vk, img, mem);
+    nx_vk_shutdown(&vk);
     printf("VK PRESENT TEST PASSED\n");
     return 0;
 }

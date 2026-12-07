@@ -29,12 +29,9 @@ useful emulator functionality — the AArch64 loader and execution, memory model
 Horizon services, shader translation, NVN command model and game profiles — and
 replaces the platform layer.
 
-The macOS implementation is being **phased out as the port advances**. The iOS
-application and IPA packaging have been removed. Metal compilation and the iOS
-shader targets have been removed from the Asahi shader build. Legacy macOS files
-and tools still present in the tree are not part of the Asahi target and are
-removed or replaced as their Linux equivalents become complete. This fork makes
-no promise of continued macOS or iOS compatibility.
+The runtime, launcher, and build target Fedora Asahi Remix. The platform layer
+uses SDL3, FFmpeg and Vulkan through Mesa's Honeykrisp driver. Game preparation
+reuses the upstream extraction, rewriting and shader-analysis tools.
 
 ## Features
 
@@ -175,7 +172,7 @@ over.
 build/nxnative-asahi sysinfo
 build/nxnative-asahi vk-info
 build/nxnative-asahi profile
-build/nxnative-asahi run <prepared-game-folder> main
+<source>/<id>_build/run.sh
 ```
 
 Or start the graphical launcher:

@@ -17,7 +17,6 @@
 #include <sys/xattr.h>
 #include "romfs_image.h"
 #include "save_sync.h"
-#ifndef __APPLE__
 #include <sys/xattr.h>
 #ifndef XATTR_NOFOLLOW
 #define XATTR_NOFOLLOW 0x1
@@ -28,11 +27,6 @@
 static ssize_t fs_getxattr(const char *p, const char *n, void *v, size_t s, uint32_t pos, int opt) { (void)pos; return (opt & XATTR_NOFOLLOW) ? lgetxattr(p, n, v, s) : getxattr(p, n, v, s); }
 static int fs_setxattr(const char *p, const char *n, const void *v, size_t s, uint32_t pos, int opt) { (void)pos; return (opt & XATTR_NOFOLLOW) ? lsetxattr(p, n, v, s, 0) : setxattr(p, n, v, s, 0); }
 static int fs_removexattr(const char *p, const char *n, int opt) { return (opt & XATTR_NOFOLLOW) ? lremovexattr(p, n) : removexattr(p, n); }
-#else
-#define fs_getxattr getxattr
-#define fs_setxattr setxattr
-#define fs_removexattr removexattr
-#endif
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
@@ -153,15 +147,9 @@ static int64_t img_find(const romfs_img *m, const char *rest) {
         size_t len = end - rest;
         if (!(len == 1 && rest[0] == '.')) {
             if (m->e[k].type) { errno = ENOTDIR; return -1; }
-            uint64_t lo = m->e[k].a, hi = lo + m->e[k].b; int found = 0;
-            while (lo < hi) {
-                uint64_t mid = lo + (hi - lo) / 2; const img_ent *x = &m->e[mid];
-                int c = memcmp(m->names + x->name, rest, x->nlen < len ? x->nlen : len);
-                if (!c) c = (x->nlen > len) - (x->nlen < len);
-                if (!c) { k = mid; found = 1; break; }
-                if (c < 0) lo = mid + 1; else hi = mid;
-            }
-            if (!found) { errno = ENOENT; return -1; }
+            const img_ent *child = romfs_image_find_child(m, &m->e[k], rest, len);
+            if (!child) { errno = ENOENT; return -1; }
+            k = (uint64_t)(child - m->e);
         }
         rest = end;
     }
@@ -474,13 +462,11 @@ static int set_guest_name(const char *hp, const char *path) {
     const char *physical = strrchr(hp, '/') + 1;
     if (strcmp(physical, guest)) return fs_setxattr(hp, FS_GUEST_NAME, guest, strlen(guest), 0, XATTR_NOFOLLOW);
     if (!fs_removexattr(hp, FS_GUEST_NAME, XATTR_NOFOLLOW) || errno == ENOATTR) return 0;
-#ifndef __APPLE__
     // This path's physical and guest names are identical, so it has no
     // collision alias to clear. Some Linux filesystems disable user xattrs;
     // in that case there cannot be a stored alias, and ordinary save files
     // must remain usable. Colliding names still require xattrs above.
     if (errno == ENOTSUP || errno == EOPNOTSUPP) return 0;
-#endif
     return -1;
 }
 // Hosts before fwd_slashes took a backslash in a save path as part of the name: save:\savedata0.bin is the file "\savedata0.bin", and save:\dir\f the file "\dir\f" in the save's root.
@@ -1133,13 +1119,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
                 dm_guest_write_prepare((uint8_t *)buf + got, sz - got); continue; }
             if (errno == EFAULT) {   // the destination is not writable host memory: say where, with the protection of its VM region
                 int e = errno;
-#ifdef __APPLE__
-                vm_address_t ra = (vm_address_t)((uint8_t *)buf + got); vm_size_t rs = 0; vm_region_basic_info_data_64_t vi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
-                kern_return_t kr = vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&vi, &cnt, &obj);
-                LOG("[RED] fs ReadFile into %p+%#zx failed at +%#zx (EFAULT): VM region %#lx+%#lx protection %d%s", buf, sz, got, (unsigned long)ra, (unsigned long)rs, kr == KERN_SUCCESS ? vi.protection : -1, kr == KERN_SUCCESS ? "" : " (none)");
-#else
                 LOG("[RED] fs ReadFile into %p+%#zx failed at +%#zx (EFAULT): destination is not writable host memory", buf, sz, got);
-#endif
                 errno = e; }
             return err_res("pread", "fd"); }
         if (r == 0) break;

@@ -88,9 +88,13 @@ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
     if(!s->fenced) return 0; *fence=s->fence; return 1;
 }
-void nvn_queue_gpu_progress(void) {
-    pthread_mutex_lock(&nq_mu); uint64_t done=mtl_completed_fence(); nq_event_write **p=&nq_event_writes;
+static void nq_retire_event_writes(void) {
+    uint64_t done=mtl_completed_fence(); nq_event_write **p=&nq_event_writes;
     while(*p) { nq_event_write *w=*p; if(w->fence<=done) { *p=w->next; free(w); } else p=&w->next; }
+}
+void nvn_queue_gpu_progress(void) {
+    pthread_mutex_lock(&nq_mu);
+    nq_retire_event_writes();
     pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
 }
 static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t gpu_fence) {
@@ -134,6 +138,12 @@ static void *nq_worker(void *unused) {
         scan_again:;
             if(nq_test_held) { pthread_cond_wait(&nq_cv,&nq_mu); continue; }
             int mapped_event_wait=0;
+#ifdef __linux__
+            // Vulkan fences are polled. Retire signals even when the guest is
+            // waiting on the CPU and has no more commands or presents queued.
+            if (nq_event_writes) nq_retire_event_writes();
+            mapped_event_wait = nq_event_writes != NULL;
+#endif
             for(q=nq_queues;q;q=q->next) {
                 j=q->first; if(!j) continue; n=j->first;
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
