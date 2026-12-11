@@ -589,6 +589,22 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Reader:** `uepak.py` `inline_shaders` also takes the global shader cache with no `.ushaderbytecode` as inline when the containers in the pak's folder hold export bundles and no [shader libraries](#unreal-engine-56-iostore-shader-libraries) (`inline_in_containers`; with neither a `.uexp` nor such a container the NSP script stops rather than read the global shaders alone), and `shader_split.py` `ue_legacy_jobs` then also reads the export bundles of the containers beside such a pak, the newest copy of each chunk ID (`mount_order`), through the game's own Oodle in the host's tool mode. Bulk data chunks are skipped. `Toc.names` reads the container's directory index, so a shader's label names its package, as for a pak, and `shader_groups` works the same way.
 - **Found on:** [Mario & Luigi: Brothership](../../dm/games/01006D0017F7A000/README.md): 45,824 unique shaders from 8.8 GB of export bundles in 39 s.
 
+### A registered Asahi profile could not link its shader extents
+
+- **Symptom:** preparing a registered title with a shader cache fails with `UnboundLocalError` for `pdir` while assembling the launcher folder, or uses extents from the wrong profile if that variable happened to be set earlier.
+- **Cause:** `build_asahi_from_nsp.py` used the provisional or derived profile directory variable when linking `cb_extent.tsv`, although that variable is only assigned for those cases.
+- **Fix:** take the table from the selected profile's `g.dir`, which is defined for registered, derived, and provisional profiles.
+- **Check:** the synthetic NUP launcher-folder test selects a registered profile with an extent table and checks the link points to that profile. The test previously failed before linking.
+- **Found on:** the Linux NUP preparation test while investigating [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux); the prepared Zelda build used a derived profile and did not demonstrate this failure.
+
+### Uniform reads indexed by a countdown loop
+
+- **Symptom:** Vulkan stages the full uniform binding for shaders whose dynamic indices stay within a small prefix.
+- **Cause:** `cb_extent.py` treats locals assigned more than once as unbounded. SPIRV-Cross emits a loop-carried counter and copies it into the index expression each iteration.
+- **Fix:** Infer the copied counter's range for the generated descending `do`/`while` form. Check the loop's control flow and all declarations, writes and reads of the counter variables. Use a full binding whenever an index cannot be bounded.
+- **Check:** `test_cb_extent_loop.py` covers a nested dynamic index, duplicate entry points, unknown writes, pointer escapes and overflowing expressions.
+- **Found on:** [Breath of the Wild on Asahi Linux](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
 ### An entry of a package's export list read as an Oodle shader table
 
 - **Symptom:** the shader split reports `the game's decoder in the Mac host failed on a 8 → 30650 byte stream`, the host's output says `asked to decode Legacy compressor; not supported!`, and a run of the NSP script stops with `file(s) could not be read` (a provisional profile goes on without those shaders).

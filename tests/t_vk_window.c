@@ -52,7 +52,7 @@ int main(void) {
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, &red, 1, &range);
     nx_vk_oneshot_end(&vk, cb);
-    int r = nx_vk_present_image(&vk, img, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0, NULL);
+    int r = nx_vk_present_image(&vk, img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0, NULL);
     if (r != 0 || !vk.swapchain || !vk.swap_count) {
         printf("FAIL: present returned %d, swapchain %p, %u images\n", r, (void *)vk.swapchain, vk.swap_count);
         return 1;
@@ -61,7 +61,7 @@ int main(void) {
     uint64_t copy = 0;
     for (unsigned i = 0; i < 20; i++) {
         if (i == 10) vk.swap_dirty = 1;
-        if (nx_vk_present_image(&vk, img, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0, &copy) != 0 || !copy) {
+        if (nx_vk_present_image(&vk, img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, 64, 64, NULL, 0, &copy) != 0 || !copy) {
             printf("FAIL: asynchronous present %u\n", i);
             nx_vk_shutdown(&vk);
             nx_window_destroy(win);

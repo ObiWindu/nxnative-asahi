@@ -10,6 +10,9 @@
 #include <string.h>
 
 extern void *dm_nvn_test_lookup(const char *name);
+extern void mtl_pool_add(const void *mem, uint64_t size);
+extern void mtl_pool_del(const void *mem);
+extern int mtl_addr_known(uint64_t addr, uint64_t len);
 #define NVNF(name) ((NVNT_##name)dm_nvn_test_lookup(#name))
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } else { printf("ok: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
@@ -29,6 +32,17 @@ int main(void) {
     NVNdeviceBuilder db; NVNdevice dev;
     NVNF(nvnDeviceBuilderSetDefaults)(&db); NVNF(nvnDeviceBuilderSetFlags)(&db, 0);
     CHECK(NVNF(nvnDeviceInitialize)(&dev, &db) == 1, "device initializes");
+    static uint8_t pool_ranges[24][64];
+    uint64_t cached = (uintptr_t)pool_ranges[23];
+    mtl_pool_add(pool_ranges[23], sizeof pool_ranges[23]);
+    CHECK(mtl_addr_known(cached, 64), "initial pool range is found");
+    for (int i = 0; i < 23; i++) mtl_pool_add(pool_ranges[i], sizeof pool_ranges[i]);
+    CHECK(mtl_addr_known(cached, 64), "pool remains reachable after table growth and insertion");
+    mtl_pool_del(pool_ranges[23]);
+    CHECK(!mtl_addr_known(cached, 64), "a removed range invalidates the last pool hit");
+    CHECK(!mtl_addr_known(cached - 64, UINT64_MAX), "an overflowing address range is rejected");
+    for (int i = 0; i < 23; i++) mtl_pool_del(pool_ranges[i]);
+
     NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
     static uint8_t storage[1 << 20] __attribute__((aligned(4096)));
     memset(storage, 0, sizeof storage);
@@ -163,6 +177,69 @@ int main(void) {
     NVNF(nvnTextureReadTexels)(&bc_dst, NULL, &bc_all, got_blocks);
     CHECK(memcmp(got_blocks, want_blocks, sizeof blocks) == 0,
           "a block-region copy writes the destination block at its offset only");
+
+    // A CPU-written array with more than 256 layer/mip pairs must upload
+    // every layer in each mip, separately from their layout in guest memory.
+    NVNtexture many_layers = {0};
+    NVNF(nvnTextureBuilderSetDefaults)(&tb);
+    NVNF(nvnTextureBuilderSetDevice)(&tb, &dev);
+    NVNF(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D_ARRAY);
+    NVNF(nvnTextureBuilderSetSize2D)(&tb, 8, 8);
+    NVNF(nvnTextureBuilderSetDepth)(&tb, 65);
+    NVNF(nvnTextureBuilderSetLevels)(&tb, 4);
+    NVNF(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
+    NVNF(nvnTextureBuilderSetStorage)(&tb, &pool, 0x80000);
+    CHECK(NVNF(nvnTextureInitialize)(&many_layers, &tb) == 1, "65-layer mipmapped texture initializes");
+    NVNtextureView last_mip;
+    NVNF(nvnTextureViewSetDefaults)(&last_mip);
+    NVNF(nvnTextureViewSetLevels)(&last_mip, 3, 1);
+    NVNcopyRegion last_texel = {0, 0, 64, 1, 1, 1};
+    NVNcopyRegion first_texel = {0, 0, 0, 1, 1, 1};
+    const uint8_t expected_texel[4] = {23, 45, 67, 255};
+    NVNF(nvnTextureWriteTexels)(&many_layers, &last_mip, &last_texel, expected_texel);
+
+    NVNcommandBuffer cb_array;
+    NVNF(nvnCommandBufferInitialize)(&cb_array, &dev);
+    NVNF(nvnCommandBufferAddCommandMemory)(&cb_array, &pool, 0x60000, 0x10000);
+    NVNF(nvnCommandBufferBeginRecording)(&cb_array);
+    NVNF(nvnCommandBufferCopyTextureToTexture)(&cb_array, &many_layers, &last_mip, &last_texel,
+                                              &array, NULL, &first_texel, 0);
+    NVNcommandHandle h_array = NVNF(nvnCommandBufferEndRecording)(&cb_array);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h_array);
+    NVNF(nvnQueueFinish)(&q);
+    uint8_t uploaded_texel[4];
+    NVNF(nvnTextureReadTexels)(&array, NULL, &first_texel, uploaded_texel);
+    CHECK(memcmp(uploaded_texel, expected_texel, sizeof uploaded_texel) == 0,
+          "texture upload preserves the last layer of the last mip");
+    NVNF(nvnTextureFinalize)(&many_layers);
+
+    // Two NVN objects can name the same render-target bytes. Finalizing
+    // either object must leave the image and its contents alive for the other.
+    NVNtexture owner = {0}, alias = {0};
+    NVNF(nvnTextureBuilderSetDefaults)(&tb);
+    NVNF(nvnTextureBuilderSetDevice)(&tb, &dev);
+    NVNF(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
+    NVNF(nvnTextureBuilderSetSize2D)(&tb, 4, 4);
+    NVNF(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
+    NVNF(nvnTextureBuilderSetFlags)(&tb, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    NVNF(nvnTextureBuilderSetStorage)(&tb, &pool, 0x5000);
+    CHECK(NVNF(nvnTextureInitialize)(&owner, &tb) == 1, "shared target initializes");
+    CHECK(NVNF(nvnTextureInitialize)(&alias, &tb) == 1, "matching storage alias initializes");
+    NVNcommandBuffer cb_alias;
+    NVNF(nvnCommandBufferInitialize)(&cb_alias, &dev);
+    NVNF(nvnCommandBufferAddCommandMemory)(&cb_alias, &pool, 0x50000, 0x10000);
+    NVNF(nvnCommandBufferBeginRecording)(&cb_alias);
+    NVNF(nvnCommandBufferCopyBufferToTexture)(&cb_alias, (NVNbufferAddress)(uintptr_t)(storage + 0x8000),
+                                              &owner, NULL, &arr0, 0);
+    NVNcommandHandle h_alias = NVNF(nvnCommandBufferEndRecording)(&cb_alias);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h_alias);
+    NVNF(nvnQueueFinish)(&q);
+    NVNF(nvnTextureFinalize)(&owner);
+    memset(got_slice, 0, sizeof got_slice);
+    NVNF(nvnTextureReadTexels)(&alias, NULL, &arr0, got_slice);
+    CHECK(memcmp(got_slice, slice_px, sizeof got_slice) == 0,
+          "texture alias reads the GPU-written pixels after its owner finalizes");
+    NVNF(nvnTextureFinalize)(&alias);
 
     printf("\n%s (%d failure%s)\n", g_fail ? "NVN READBACK TEST FAILED" : "NVN READBACK TEST PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;

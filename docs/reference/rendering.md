@@ -385,6 +385,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** host textures are shared by `(pool, offset, description)`.
 - **Found on:** [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md).
 
+### Vulkan render targets shared by storage
+
+- **Symptom:** Vulkan reports `image vkAllocateMemory(...) failed: -2` after otherwise successful frames, and later draws lack render targets or sampled textures.
+- **Cause:** the guest finalizes transient render targets before the submit whose snapshot pins them: the entry retires at finalize, the snapshot's pin lands on nothing, and the replay recreates the entry unfinalized and unpinned, so the job's unpin can never retire it — one leaked image per transient target per frame. Recreating the same storage under a new serial every frame also defeats serial-keyed allocation. (BOTW: ~1,650 clean frames, then heap exhaustion ~45 frames into the first sustained ~3,500-draw/frame scene.)
+- **Fix:** pin/finalize state is remembered per serial while no entry lives (`tex_pend` in `nvn_vk.c`) and applied when the replay recreates the entry, so the job's unpin retires it. Single-level (levels ≤ 1), non-sparse 2D and 2D-array targets with identical storage, target, flags, dimensions, depth, stride and samples, the same bytes per pixel and depth class (formats may differ within the class on the mutable-format image) share one `VkImage`, indexed at guest-init time so the alias link exists before the owner can finalize. Serial identities and queue pins remain separate. The image survives until its last alias retires, and Vulkan destroys it after queued references complete. Returning the guest pool removes its entries from storage lookup so a later pool can reuse the address safely.
+- **Check:** the Vulkan readback test writes through one object, finalizes it and reads the same GPU pixels through another object describing the same storage.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
 ### Transient buffer textures shared by storage
 
 - **Symptom:** the residency line adds and removes thousands of allocations every 300 frames, nearly all from one line, the `res_add` of a buffer texture's view in `tex_mtl_`; the memory line's `finalized textures still referenced` stays at the ghost table's 512 while its puts in total climb by about a hundred or more a frame. No red line and no visible effect: the cost is submit-thread time in residency commits.
@@ -393,6 +401,53 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_upgrade_alias` under Metal validation: live, finalized and IMAGE objects over one range share its view; each registered ID of it moves its coordinates by the same lead; an atomic image write and an R32UI view rebuild nothing; 64 objects made again over the range add nothing to the residency set; another width over the same range is a view of its own; a GPU write through the shared view lands on the texture's own bytes in the pool and reads back through another object. Without the fix 5 of its checks fail.
 - **Found on:** [Mario & Luigi: Brothership](../../dm/games/01006D0017F7A000/README.md) (GitHub issue #1061: about 18 transient buffer textures a frame, 5,350 views added every 300 frames), [FINAL FANTASY RESONANCE](../../dm/games/0100606026F12000/README.md) (GitHub issue #2423, an iPhone 15 Pro Max: about 79,000 added and removed every 300 frames of play, 235 ms of residency commits per 300 frames, the ghost table at about 175 puts a frame). Measured on the Mac (M6, macOS 27.2, `regress.py check` headless at 60 fps, 2026-11-14): Pikmin 4, two runs a side, from about 15,000 views added every 300 frames of its route to 86–232, residency commits from about 1,500 to 114–190 per 300 frames, and the submit thread's wall time a frame from 1.79–1.86 ms to 1.56–1.67 ms at the median (2.26 to 1.92–2.08 ms at p90); OCTOPATH TRAVELER II, one run a side, from 22,898 views added every 300 frames to none by the end of its route, 72,541 residency commits in the run to 1,467 (293 to 70 ms), and the submit thread's wall time from 2.15 to 1.85 ms at the median (3.02 to 2.67 at p90). Frame rate held at 60 in both, and GPU memory was unchanged.
 - **Open:** a view no texture object names any more stays in the table, and resident, until its pool is finalized or a new texture takes its range over. The table holds more entries for it: Pikmin 4's levelled off at about 6,300 (2,400 before, 3,600 of them unreferenced) from frame 3,900 of its route; OCTOPATH TRAVELER II's grew as areas loaded, from about 1,900 to 7,100 over 24,000 frames (2,070 before), and stayed flat within an area. Each costs a Metal object and a place in the residency set, not memory (the set's bytes were the same or lower). No game has shown growth without bound. The memory line reports what the table alone keeps: how many textures, their size (each texture once), the part drawn into or shader-written, and the longest any has gone without a lookup, in submissions. Whether they are part of [Ocarina of Time](../../dm/games/0400486024DEC000/README.md)'s climb from about 11 to 15 GB resident over a long session on an M3 Pro (GitHub issue #2629) is open.
+
+### Vulkan replay reads deferred texture handles during execution
+
+- **Symptom:** a scene shows mostly unlit surfaces, effects and the HUD while replaying command buffers that were recorded before their texture handles were set.
+- **Cause:** `nvnCommandBufferBindTexturesDeferred` records the handle address, but the Vulkan replay copied the values saved at record time.
+- **Fix:** when the replay executes the bind, it reads the current values from the recorded address if the range is readable. Immediate binds still use the recorded values.
+- **Check:** the NVN texture draw test changes a deferred handle after recording and checks that the shader samples the updated texture.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
+### Vulkan uploads large mipmapped texture arrays
+
+- **Symptom:** `texture id ... is not registered` for a registered, CPU-backed array with many layers and mip levels.
+- **Cause:** the uploader used a separate Vulkan copy region for each layer and mip. Arrays with more than 256 such pairs failed before the upload.
+- **Fix:** the staging buffer packs layers consecutively within each mip, and one Vulkan copy region per mip transfers all its layers. Each new mip starts at a block-aligned offset.
+- **Check:** the NVN readback test uploads a 65-layer, four-mip array and checks the contents of the last layer of the last mip.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
+### Vulkan compute reads back only written storage buffers
+
+- **Symptom:** the Vulkan replay copies input storage buffers back to guest memory and waits at dispatches that have nothing to copy back.
+- **Cause:** the replay recorded a CPU copyback for every storage buffer, ignoring the shader's write metadata and the bound byte length.
+- **Fix:** a nonempty binding is copied back only when the shader may write it. Shader caches without write metadata retain conservative copybacks. The replay waits before CPU access if the producer has not yet retired.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
+### Vulkan vertex reads of compute output
+
+- **Symptom:** several writable compute dispatches force separate Vulkan submissions during a frame.
+- **Cause:** the Vulkan replay copied each dispatch's storage output back to guest memory before replaying another command. The first readers of many of those buffers are vertex inputs on the same queue.
+- **Fix:** retain disjoint, pool-backed compute writes in the current recording. A same-batch vertex range covered by one write binds the producer's Vulkan buffer after a compute-to-vertex dependency. The dispatch also makes its shader writes available to host reads. When the batch's fence completes, replay copies all its results to guest memory before publishing events and recycling allocations. CPU reads, intersecting writes and unsupported aliasing paths use the synchronous path.
+- **Check:** the NVN texture test dispatches a vertex producer, draws from it and compares the pixels and copied-back vertices after queue completion. The compute test checks a dispatch that consumes arguments produced by a preceding dispatch.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
+### Compute output overlap checks scan the active texture table
+
+- **Symptom:** Checking whether a writable storage buffer aliases texture storage consumes replay CPU time even when the buffers and textures occupy disjoint guest ranges.
+- **Cause:** The dispatch scans every active texture range. A cache keyed by the texture generation rarely helps when the game creates transient textures during each frame.
+- **Fix:** Maintain counts for 64 KiB address buckets under the texture table lock. An empty bucket proves it contains no active texture bytes. A bucket hit or a range too large for the index still uses the exact scan. Texture allocation, alias lifetime and retirement continue to determine when each range enters and leaves the index.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
+### Vulkan stages only the vertex stream range a draw reads
+
+- **Symptom:** the replay spends milliseconds copying hundreds of megabytes to staging buffers each frame, even when draws read small prefixes of their bound vertex streams.
+- **Cause:** every draw staged the full bound ranges before processing its indices.
+- **Fix:** stage the indices first. Bound each vertex upload by the last referenced vertex or instance, the stream stride and the end of its final attribute. The original bind address and draw indices are retained. Ranges that cannot be bounded safely keep their full size.
+- On Vulkan the same per-batch read-only staging pages now hold uniforms, vertices and indices. Vertex and index bindings include slice offsets. An unbounded vertex range still uses a dedicated buffer.
+- **Check:** the indexed draw tests cover direct and indirect indexed draws, primitive expansion and both positive and negative base vertices.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
 
 ### IMAGE usage does not split texture storage
 
@@ -527,6 +582,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md): agl's BC4 block encoder (`8e2cc2671cae6020`) writes a 32×32 RGTC1 (BC4) texture through an `RGBA16UI` view (one texel per 8-byte block); its twin for a 2D source (`93aa5e22a8202409`) failed in an iPhone run; GitHub issue #4 (reported from an iPhone 14 Pro / A16). [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md): agl's BC4 block encoder (`0544282c162305db`, the same shader Mario Wonder ships) encodes a 32×32×32 BC4 3D texture one depth plane per pass through an `RGBA16UI` view; a raw dump at frame 1500 of the new-game route: the texture was all zeros before, now all 32 planes hold encoded blocks.
 - **Note:** the A16 has no BC formats; the host used to store BC textures decompressed on such GPUs (about 3.9 GB instead of 2.8 GB for BotW, over iOS's limit on a 6 GB iPhone), and that path has since been removed: only GPUs with BC are supported ([GPUs without BC textures are refused at start](#gpus-without-bc-textures-are-refused-at-start)).
 
+### Vulkan render passes encode compressed texture blocks
+
+- **Symptom:** `colour target format 73 cannot be a render target on this device` even though the game selected an integer attachment view.
+- **Cause:** the Vulkan replay checked attachment support on the compressed image format. A block encoder draws into the integer view, where one output texel stores one compressed block.
+- **Fix:** where supported, the image uses Vulkan block-texel-compatible views and extended usage. Its compressed view is sampled and a size-compatible uncompressed view attaches in block coordinates, including a 2D slice of a 3D image.
+- **Check:** the NVN texture test draws four 64-bit blocks through an `RGBA16UI` view of a BC4 volume slice and reads their exact bytes through the compressed image.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
 ### GPUs without BC textures are refused at start
 
 - **Symptom:** on an iPhone before the A17 Pro, the game runs until its first BC texture, then `failed assertion 'Texture Descriptor Validation' … MTLTextureDescriptor has invalid pixelFormat (134).` (or another number from 130 to 153, Metal's BC formats; 134 is `BC3_RGBA`) and `CRASH sig=6`, the backtrace through `tex_mtl`, `tex_by_id` and `encode_args`.
@@ -546,6 +609,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Symptom:** a G-buffer target holds only scattered squares (a different order for each 32×32 tile).
 - **Cause:** on Maxwell the ROP writes only masked channels, so two slots holding the same texture with one at write mask 0 do not interfere. On Apple's TBDR each attachment has its own tile memory and the whole tile is stored at the end of the pass, so the copy stored later (loaded, never written) overwrote the other one's writes.
 - **Fix:** a slot whose texture, level and layer repeat an earlier slot is left unattached (`rt_dup_slot`), also in pipeline prediction; a draw that really writes such a slot is reported once (`color slot … holds the same texture as an earlier slot`). Records hold copies of texture objects (`tex_snap`), so slots are compared by serial, not by pointer.
+- On Vulkan, a later slot whose image view matches an active attachment and whose write mask is zero stays at its shader location as `VK_ATTACHMENT_UNUSED`. The framebuffer binds the view once. The NVN texture test draws with this attachment layout and checks the written pixels.
 - **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md): the G-buffer passes attach the albedo and another buffer twice each (c1 = c2, c3 = c4), the duplicate slots with write mask 0; the albedo held only scattered squares.
 
 ### Passes with no render target
@@ -693,6 +757,52 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** `src/graphics/nvn/nvn_vk.c` and `src/graphics/nvn/nvn_vk_draw.inc` now (1) record every operation of one NVN submission into one command buffer, submit asynchronously and wait only where the CPU needs the GPU's results; (2) defer commit points so consecutive NVN command lists join one submission until a present, a readback or a wait ends the batch; (3) keep one render pass open across consecutive draws with the same attachments (closed on a target change, before a copy/clear/dispatch, and at submit) and create its framebuffer once; (4) emit a sampled-image barrier only when the texture was written since its last read or its layout changes; (5) look textures up in a serial hash with a free list, registered ids in hashes over fixed tables, and texture views in a hash with an LRU bound; (6) upload a CPU-written texture only when its range was flushed since the upload (`nvn_flush_stamp` in `hle_nvn.c`); (7) reuse scratch arrays, skip repeated pipeline/viewport/scissor/stencil/buffer binds, and defer destroyed textures' images/views to the batch that may still use them. The buffer and image copies a wait needs (`sub_flush`) are unchanged.
 - **Check:** `ctest` (43 tests, including `t_nvn_copy`, `t_nvn_texture`, `t_nvn_vk`, `t_nvn_indexed`, `t_nvn_compute*`) and `python3 -m pytest dm/tools/tests -q`.
 - **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md): the title scene went from 140 ms to about 21 ms a frame, with the GPU itself at 9.7 ms; Picross S held 60 fps at 0.3 ms of encode. Open: the CPU encode (about 11.5 ms) plus the GPU work the game waits for (about 7 ms) still exceeded one 16.7 ms vsync period at the title. See the game note for subsequent performance and rendering results.
+
+### Vulkan keeps front and back stencil references independently
+
+- **Symptom:** oppositely wound faces using different stencil references produce the same stencil value or compare against the wrong reference.
+- **Cause:** the Vulkan replay retained both NVN references but set the dynamic Vulkan state for both faces to the front reference; a later change to the back reference alone was also skipped by the state cache.
+- **Fix:** set the two references independently, using one combined command when they match, and cache both values across draws in the render pass.
+- **Check:** `t_nvn_depth` draws opposite windings, changes only the back reference, and reads the two stencil values. On Honeykrisp it read `0x11` on both sides before the fix and `0x11` and `0x33` after it.
+- **Found on:** a code review during [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux) rendering investigation. The traced shrine frame did not enable stencil testing, so this does not explain its dark scene.
+
+### Vulkan applies polygon offset only when enabled
+
+- **Symptom:** a deferred lighting pass drops scene geometry on depth equality, leaving a dark scene even though its G-buffer contains the geometry.
+- **Cause:** the Vulkan replay enabled depth bias whenever the game had set nonzero offset values, ignoring the polygon state's per-primitive enable bits. It also omitted those bits from the graphics pipeline key. In the traced Zelda lighting draw, offset was disabled but the previous values were factor −0.5 and units −5; a diagnostic shader measured raster depth ten D16 steps below the depth mask.
+- **Fix:** enable Vulkan depth bias only for a primitive class named by the NVN polygon offset enables, and include those enables in the pipeline state hash. Filled triangles use the fill bit, line primitives the line bit, and points the point bit.
+- **Check:** `t_nvn_depth` sets a nonzero offset, then draws into two halves with fill bias disabled and enabled. Before the fix both equality draws failed; afterward the disabled draw passes and the enabled draw fails. An Asahi Zelda run with normal equality tests restored Link and the shrine; its color and lighting still need console comparison.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux), Shrine of Resurrection on Switch 1.5.0.
+
+### NVN-wide barriers end Vulkan render passes
+
+- **Symptom:** an NVN barrier inside a draw sequence violates Vulkan rule `VUID-vkCmdPipelineBarrier-None-07889`.
+- **Cause:** replay recorded a queue-wide memory dependency inside a subpass with no self-dependency.
+- **Fix:** finish the active render pass before recording the queue-wide dependency. See the [Vulkan pipeline barrier requirements](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdPipelineBarrier.html).
+- **Check:** the NVN texture test records two draws with the same attachments around an NVN barrier, then checks that replay used two render passes and preserved the pixels.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux) while tracing attachment feedback.
+
+### Vulkan resolves only the resource a split descriptor uses
+
+- **Symptom:** A draw using separate image and sampler descriptors can fail to bind the sampler when its NVN texture handle refers to an unregistered image.
+- **Cause:** Scalar descriptor replay resolved both halves of a combined NVN handle for stand-alone Vulkan bindings.
+- **Fix:** Fetch each half required by the descriptor type. Only image descriptors register an image use or check for feedback, and only sampler descriptors fetch a sampler. The same rule applies to bindless image descriptors with a neighbouring sampler handle.
+- **Check:** `nvn_texture` draws with a registered image and a separate sampler whose texture ID has never been registered.
+- **Found on:** the Vulkan replay review for [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
+### Vulkan pushes small graphics descriptor sets
+
+- **Symptom:** shaders bind thousands of distinct descriptor sets in one frame, each requiring a driver allocation and an update.
+- **Cause:** replay allocated a descriptor set from its batch pool on every draw, even when the device could record all descriptor writes directly into the command buffer.
+- **Fix:** when the device supports push descriptors and the linked layout fits within `maxPushDescriptors`, push the descriptor writes at draw time. Layouts with dynamic offsets, layouts exceeding the limit and devices without the extension retain pool allocation. `NX_VK_PUSH_DESCRIPTORS=0` selects pool allocation for comparison. [Vulkan push descriptor requirements](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdPushDescriptorSet.html).
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
+### Vulkan submits part of a long frame early
+
+- **Symptom:** a long frame leaves the GPU idle while replay records thousands of commands.
+- **Cause:** replay generally collects commands through to present. The GPU starts only after the driver processes the entire Vulkan submission.
+- **Fix:** once per present, submit at a render-target binding after recording at least 1,000 operations. A recording with outstanding compute storage outputs keeps those producers with their consumers. The normal fence retirement path still releases resources in queue order.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
 
 ### Windowed Vulkan presentation on Asahi
 

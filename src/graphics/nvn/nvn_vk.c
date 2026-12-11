@@ -29,6 +29,7 @@
 #include <string.h>
 
 extern int nvn_host_readable(uint64_t address, uint64_t size);
+extern uint64_t nvn_sparse_gen(void);
 void nvkd_rp_close(void);   // the open render pass, in nvn_vk_draw.inc
 uint64_t g_last_window_draw;
 static uint64_t g_hbuf_bytes, g_hbuf_calls, g_hbuf_big;
@@ -37,13 +38,18 @@ typedef struct {
     uint64_t lo, hi;
 } pool_ent;
 
-typedef struct {
-    uint64_t serial;
+typedef struct tex_ent {
+    uint64_t serial, generation;
     tex_t t;
     int live, index;
+    int active_pos;                   // 1-based index in g_active_tex while live or referenced
     unsigned pins;
     int finalized;
     int hnext;                        // next entry in the serial hash bucket (index + 1)
+    struct tex_ent *storage;          // shared image owner, or NULL for an owning entry
+    unsigned storage_refs;            // active aliases of an owning entry
+    int storage_next;                 // next image owner in the storage hash (index + 1)
+    int storage_indexed;
     VkImage img;
     VkDeviceMemory mem;
     VkImageView view;
@@ -55,6 +61,8 @@ typedef struct {
     uint32_t layers, levels, samples;
     int can_attach;                   // the format supports this image's attachment aspect
     int can_sample;                   // the format supports sampled reads
+    int block_attachment;             // an uncompressed attachment view may write the blocks
+    uint8_t plain_view_state;         // 0 unknown, 1 sampled view matches e->view, 2 custom view needed
     VkImageLayout layout;
     int gpu_dirty;                    // last write was ours; otherwise the guest memory is uploaded
     uint64_t wgen, rgen;              // GPU write generation, and the one last ordered for reads
@@ -64,7 +72,7 @@ typedef struct {
     // (Super Mario Odyssey sampled about 600 textures a frame and uploaded
     // each one again, 45 ms).
     int up_valid;
-    uint64_t up_flush;
+    uint64_t up_flush, up_flush_epoch;
     size_t up_size;
 } tex_ent;
 
@@ -93,6 +101,8 @@ typedef struct {
 } post_event;
 
 static NxVk g_vk;
+static PFN_vkCmdPushDescriptorSetKHR g_push_descriptor_set;
+static uint32_t g_max_push_descriptors;
 static _Atomic int g_vk_ready;
 static int g_pipeline_dirty;
 // NVN binds programs per stage (BindProgram's mask): a game may bind its
@@ -124,12 +134,15 @@ static void mu_unlock(void) { pthread_mutex_unlock(&g_mu); }
 // Registered texture and image ids, looked up on every draw. The guest thread
 // registers them while the replay looks them up: the maps take g_mu, and the
 // entries are addressed by index so a realloc of their array is safe.
+static tex_id_ent *tid_find_locked(int id) {
+    if (!g_tid_hash) return NULL;
+    for (int i = g_tid_hash[id_hash_bucket(id, g_tid_hash_n)]; i; i = g_tids[i - 1].hnext)
+        if (g_tids[i - 1].id == id) return &g_tids[i - 1];
+    return NULL;
+}
 static tex_id_ent *tid_find(int id) {
     mu_lock();
-    tex_id_ent *r = NULL;
-    if (g_tid_hash)
-        for (int i = g_tid_hash[id_hash_bucket(id, g_tid_hash_n)]; i && !r; i = g_tids[i - 1].hnext)
-            if (g_tids[i - 1].id == id) r = &g_tids[i - 1];
+    tex_id_ent *r = tid_find_locked(id);
     mu_unlock();
     return r;
 }
@@ -144,13 +157,93 @@ static img_id_ent *imgid_find(int id) {
 }
 
 static pool_ent *g_pools; static int g_npools, g_cpools;
+// Pool insertion and removal move the table entries. Retain the last range
+// by value and invalidate it when the table changes.
+static _Atomic uint64_t g_pool_generation = 1;
+static _Thread_local struct { pool_ent range; uint64_t generation; } g_pool_last_hit;
 // Replaying a draw can retain an entry while other textures are initialized.
 // The index array can grow without moving any entries in these blocks.
 enum { TEX_BLOCK_ENTRIES = 256 };
 static tex_ent **g_tex_blocks;
 static int g_ntex;
+static int *g_active_tex;             // indices of entries with live || storage_refs
+// The memory range and creation generation of each entry in g_active_tex, in
+// the same slots. Exact overlap checks can scan these 24-byte entries instead
+// of chasing 1 KiB tex_ent records through the block table. Breath of the Wild
+// can have over 40,000 active textures during gameplay.
+typedef struct { uint64_t lo, hi, gen; } tex_range;
+static tex_range *g_active_range;
+static int g_nactive_tex, g_active_tex_cap;
+static _Atomic uint64_t g_tex_generation;
+// Address buckets are an inexpensive rejection test for writes into memory
+// that no texture uses. Addresses 8 GiB apart share a bucket, so a hit still
+// requires an exact range scan. All counts are maintained under g_mu.
+enum { TEX_ADDRESS_SHIFT = 16, TEX_ADDRESS_BUCKETS = 1 << 17 };
+static uint32_t g_texture_address_count[TEX_ADDRESS_BUCKETS];
+static unsigned g_texture_address_wide;
+
+static void tex_address_track(tex_range range, int add) {
+    if (range.lo >= range.hi) return;
+    uint64_t first = range.lo >> TEX_ADDRESS_SHIFT;
+    uint64_t last = (range.hi - 1) >> TEX_ADDRESS_SHIFT;
+    if (last - first >= TEX_ADDRESS_BUCKETS) {
+        g_texture_address_wide += add;
+        return;
+    }
+    for (uint64_t page = first; page <= last; page++)
+        g_texture_address_count[page & (TEX_ADDRESS_BUCKETS - 1)] += add;
+}
+
+static int tex_address_maybe_used(uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return 0;
+    uint64_t first = lo >> TEX_ADDRESS_SHIFT;
+    uint64_t last = (hi - 1) >> TEX_ADDRESS_SHIFT;
+    if (g_texture_address_wide || last - first >= TEX_ADDRESS_BUCKETS) return 1;
+    for (uint64_t page = first; page <= last; page++)
+        if (g_texture_address_count[page & (TEX_ADDRESS_BUCKETS - 1)]) return 1;
+    return 0;
+}
+
 static tex_ent *tex_at(int index) {
     return &g_tex_blocks[index / TEX_BLOCK_ENTRIES][index % TEX_BLOCK_ENTRIES];
+}
+
+static tex_range tex_range_of(const tex_ent *e) {
+    uintptr_t lo = e->t.mem ? (uintptr_t)e->t.mem : 0;
+    return (tex_range){lo, lo ? lo + e->t.L.size : 0, e->generation};
+}
+
+static void tex_active_add(tex_ent *e) {
+    if (e->active_pos) return;
+    if (g_nactive_tex == g_active_tex_cap) {
+        int cap = g_active_tex_cap ? g_active_tex_cap * 2 : 256;
+        int *arr = realloc(g_active_tex, (size_t)cap * sizeof *arr);
+        if (!arr) die("NVN Vulkan active texture table allocation failed");
+        tex_range *ranges = realloc(g_active_range, (size_t)cap * sizeof *ranges);
+        if (!ranges) die("NVN Vulkan active texture range table allocation failed");
+        g_active_tex = arr;
+        g_active_range = ranges;
+        g_active_tex_cap = cap;
+    }
+    g_active_tex[g_nactive_tex] = e->index;
+    g_active_range[g_nactive_tex] = tex_range_of(e);
+    tex_address_track(g_active_range[g_nactive_tex], 1);
+    e->active_pos = ++g_nactive_tex;
+}
+
+static void tex_active_remove(tex_ent *e) {
+    int pos = e->active_pos;
+    if (!pos) return;
+    int idx = pos - 1;
+    tex_address_track(g_active_range[idx], -1);
+    int last = --g_nactive_tex;
+    if (idx != last) {
+        int moved = g_active_tex[last];
+        g_active_tex[idx] = moved;
+        g_active_range[idx] = g_active_range[last];
+        tex_at(moved)->active_pos = pos;
+    }
+    e->active_pos = 0;
 }
 // Textures are looked up by serial on every sampled binding, and a game
 // initializes (and finalizes) thousands of them: a linear scan over every one
@@ -160,6 +253,16 @@ static tex_ent *tex_at(int index) {
 // that may still read them.
 static int *g_tex_buckets; static int g_tex_nbuckets;   // index + 1, 0 empty
 static int g_tex_free;                                  // first free entry, index + 1
+static _Atomic uint64_t g_tex_retire_gen = 1;
+static _Atomic uint64_t g_tid_epoch = 2; // even: stable, odd: tid/texture mutation in progress
+static _Atomic uint64_t g_samp_gen = 1;
+static int g_state_dirty = 1;
+static int g_push_dirty = 1;
+static VkPipelineLayout g_cur_push_pl = VK_NULL_HANDLE;
+static void fb_cache_drop_view(VkImageView iv);
+static void staging_cache_clear(void);
+static void staging_cache_invalidate_range(uint64_t addr, uint64_t size);
+static void desc_cache_reset(void);
 // A finalized texture's Vulkan objects go here from the guest thread, which
 // does not hold the replay lock; the next submission drains the list (under
 // the lock) so their destruction follows the batch that may still read them.
@@ -199,6 +302,11 @@ typedef struct upload_block {
 } upload_block;
 static upload_block *g_recorded_uploads, *g_available_uploads;
 static upload_block *g_uniform_page, *g_available_uniform_pages;
+typedef struct {
+    uint64_t address, size;
+    VkBuffer buffer;
+    const void *map;
+} compute_write;
 // A submitted batch: its command buffer, its fence, the objects it uses and
 // the NVN fence number and event posts it completes with. Batches are waited
 // and freed in submission order.
@@ -211,8 +319,69 @@ typedef struct sub_batch {
     upload_block *uploads;
     post_event *posts;
     size_t nposts;
+    uint64_t compute_lo, compute_hi;
+    VkQueryPool prof_qp;
+    size_t ncompute;
+    compute_write compute[];
 } sub_batch;
 static sub_batch *g_batches_head, *g_batches_tail;
+static compute_write g_compute_writes[128];
+static size_t g_compute_write_count, g_submitted_compute_batches;
+static uint64_t g_compute_write_lo = UINT64_MAX, g_compute_write_hi;
+static uint64_t g_compute_tex_generation;
+
+static int compute_range_overlaps(const compute_write *writes, size_t count,
+                                  uint64_t address, uint64_t bytes) {
+    for (size_t i = 0; i < count; i++) {
+        const compute_write *w = &writes[i];
+        if ((address >= w->address && address - w->address < w->size) ||
+            (address < w->address && w->address - address < bytes)) return 1;
+    }
+    return 0;
+}
+
+static int compute_write_overlaps(uint64_t address, uint64_t bytes) {
+    if (!address || !bytes || (!g_compute_write_count && !g_submitted_compute_batches)) return 0;
+    if (nvn_sparse_gen()) return 1;
+    if (address < g_compute_write_hi && (address >= g_compute_write_lo || bytes > g_compute_write_lo - address) &&
+        compute_range_overlaps(g_compute_writes, g_compute_write_count, address, bytes)) return 1;
+    if (g_submitted_compute_batches) for (const sub_batch *b = g_batches_head; b; b = b->next)
+        if (b->ncompute && address < b->compute_hi && (address >= b->compute_lo || bytes > b->compute_lo - address) &&
+            compute_range_overlaps(b->compute, b->ncompute, address, bytes)) return 1;
+    return 0;
+}
+
+// A new texture can name storage that was known only as a buffer when the
+// dispatch was recorded. Drain before any texture upload sees those bytes.
+static int compute_texture_ranges_changed(void) {
+    if (nvn_sparse_gen()) return 1;
+    if (g_compute_tex_generation == atomic_load(&g_tex_generation)) return 0;
+    mu_lock();
+    uint64_t generation = atomic_load(&g_tex_generation);
+    for (int i = 0; i < g_nactive_tex; i++) {
+        const tex_range *r = &g_active_range[i];
+        if (!r->hi || r->gen <= g_compute_tex_generation) continue;
+        if (compute_write_overlaps(r->lo, r->hi - r->lo)) {
+            mu_unlock();
+            return 1;
+        }
+    }
+    g_compute_tex_generation = generation;
+    mu_unlock();
+    return 0;
+}
+
+static const compute_write *compute_vertex_source(uint64_t address, uint64_t bytes) {
+    if (!address || !bytes || address < g_compute_write_lo || address >= g_compute_write_hi) return NULL;
+    for (size_t i = 0; i < g_compute_write_count; i++) {
+        const compute_write *w = &g_compute_writes[i];
+        if (address < w->address) continue;
+        uint64_t offset = address - w->address;
+        if (!(offset & 3) && offset < w->size && bytes <= w->size - offset) return w;
+    }
+    return NULL;
+}
+
 // Commits are logical fence points. Recording continues across them (an NVN
 // command list's GPU work is one stream) and a submission covers every commit
 // made before it, so a frame's two command lists go to the GPU as one batch:
@@ -222,10 +391,20 @@ static uint64_t g_logical_fence;
 static uint64_t g_sub_t0;             // when the submission being recorded began
 // Per-submission replay profiles (NX_VK_PROF=1): where the worker's CPU time
 // goes, printed by mtl_sub_commit.
-enum { PROF_STAGES, PROF_PIPELINE, PROF_FB, PROF_DESC, PROF_HBUF, PROF_BARRIER, PROF_DRAW, PROF_PRESENT, PROF_TEX, PROF_VIEW, PROF_CMD, PROF_SAMP, PROF_UPLOAD, PROF_GPU, PROF_UPD, PROF_CMD2, PROF_SUBMIT, PROF_FREE, PROF_N };
+enum { PROF_STAGES, PROF_PIPELINE, PROF_FB, PROF_DESC, PROF_HBUF, PROF_BARRIER, PROF_DRAW, PROF_PRESENT, PROF_TEX, PROF_VIEW, PROF_CMD, PROF_SAMP, PROF_UPLOAD, PROF_GPU, PROF_UPD, PROF_CMD2, PROF_SUBMIT, PROF_FREE, PROF_IDX, PROF_VTX, PROF_EMIT, PROF_N };
 static int g_sub_batches;
 static int g_sub_uploads;
+static unsigned g_feedback_copies;
+static uint64_t g_vertex_prefix_saved;
+static uint64_t g_prof_ubo_b, g_prof_c1_b, g_prof_drv_b, g_prof_idx_b, g_prof_vtx_b;
+static uint64_t g_prof_ubo_ext_b, g_prof_ubo_full_b, g_prof_ubo_full_n;
+static uint64_t g_prof_desc_pushed, g_prof_desc_skipped;
+static uint64_t g_prof_disp_chk, g_prof_disp_alloc, g_prof_disp_desc, g_prof_disp_out;
+static uint64_t g_prof_rp_barrier_close, g_prof_gpu_ns;
+static unsigned g_compute_readbacks, g_compute_deferred, g_compute_vertex_reads;
+static uint64_t g_compute_readback_bytes;
 static uint64_t g_prof[PROF_N];
+static uint64_t g_texid_fast_hits, g_texid_fast_misses;
 static _Atomic int g_profile;
 static int g_debug;
 static int g_draw_at_enabled;
@@ -254,6 +433,7 @@ static void replay_mu_init(void) {
     pthread_mutex_init(&g_replay_mu, &a);
     pthread_mutexattr_destroy(&a);
 }
+static uint64_t g_dbg_img_create, g_dbg_img_free;
 static void replay_lock(void) { pthread_once(&g_replay_mu_once, replay_mu_init); pthread_mutex_lock(&g_replay_mu); }
 static void replay_unlock(void) { pthread_mutex_unlock(&g_replay_mu); }
 
@@ -265,7 +445,7 @@ static sub_obj *sub_obj_new(int kind) {
 }
 static void sub_free_pool(VkDescriptorPool p) { sub_obj *o = sub_obj_new(0); if (o) o->pool = p; else vkDestroyDescriptorPool(g_vk.device, p, NULL); }
 static void sub_free_fb(VkFramebuffer f) { sub_obj *o = sub_obj_new(1); if (o) o->fb = f; else vkDestroyFramebuffer(g_vk.device, f, NULL); }
-static void sub_free_iv(VkImageView v) { sub_obj *o = sub_obj_new(2); if (o) o->iv = v; else vkDestroyImageView(g_vk.device, v, NULL); }
+static void sub_free_iv(VkImageView v) { fb_cache_drop_view(v); sub_obj *o = sub_obj_new(2); if (o) o->iv = v; else vkDestroyImageView(g_vk.device, v, NULL); }
 static void sub_free_bv(VkBufferView v) { sub_obj *o = sub_obj_new(3); if (o) o->bv = v; else vkDestroyBufferView(g_vk.device, v, NULL); }
 static void sub_free_buffer(VkBuffer b, VkDeviceMemory m) { sub_obj *o = sub_obj_new(4); if (o) { o->buf = b; o->mem = m; } else nx_vk_destroy_buffer(&g_vk, b, m); }
 static void sub_free_image(VkImage i, VkDeviceMemory m) { sub_obj *o = sub_obj_new(5); if (o) { o->img = i; o->mem = m; } else nx_vk_destroy_image(&g_vk, i, m); }
@@ -319,7 +499,7 @@ static void sub_frees_run(sub_obj *objs) {
         case 2: vkDestroyImageView(g_vk.device, o->iv, NULL); break;
         case 3: vkDestroyBufferView(g_vk.device, o->bv, NULL); break;
         case 4: nx_vk_destroy_buffer(&g_vk, o->buf, o->mem); break;
-        case 5: nx_vk_destroy_image(&g_vk, o->img, o->mem); break;
+        case 5: nx_vk_destroy_image(&g_vk, o->img, o->mem); g_dbg_img_free++; break;
         case 6: vkDestroyPipeline(g_vk.device, o->pipeline, NULL); break;
         }
         free(o);
@@ -349,8 +529,19 @@ static void tex_gc_drain(void) {
 }
 
 static int g_sub_ops;   // operations recorded into the current batch
+static VkQueryPool g_prof_qp;
 static VkCommandBuffer rp_cb(void) {
-    if (!g_cb) { g_cb = nx_vk_oneshot_begin(&g_vk); g_sub_ops = 0; }
+    if (!g_cb) {
+        g_cb = nx_vk_oneshot_begin(&g_vk);
+        g_sub_ops = 0;
+        if (g_cb && g_profile) {
+            VkQueryPoolCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+            if (vkCreateQueryPool(g_vk.device, &qci, NULL, &g_prof_qp) == VK_SUCCESS) {
+                vkCmdResetQueryPool(g_cb, g_prof_qp, 0, 2);
+                vkCmdWriteTimestamp(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof_qp, 0);
+            } else g_prof_qp = VK_NULL_HANDLE;
+        }
+    }
     if (g_cb) g_sub_ops++;
     return g_cb;
 }
@@ -360,6 +551,9 @@ static int rp_done(VkCommandBuffer cb) { (void)cb; return 0; }
 // the next submission is recorded. The queue is ordered, so a later submission
 // sees its results; only a CPU read, a present or a wait needs completion.
 static int sub_submit(void) {
+    staging_cache_clear();
+    desc_cache_reset();
+    g_cur_push_pl = VK_NULL_HANDLE;
     tex_gc_drain();
     if (!g_cb && !g_npost && !g_sub_objs && !g_recorded_uploads) return 0;
     uint64_t start = prof_start();
@@ -368,11 +562,12 @@ static int sub_submit(void) {
     g_cb = VK_NULL_HANDLE;
     g_uniform_page = NULL;
 
-    sub_batch *b = calloc(1, sizeof *b);
+    sub_batch *b = calloc(1, sizeof *b + g_compute_write_count * sizeof b->compute[0]);
     VkResult r = VK_ERROR_OUT_OF_HOST_MEMORY;
     if (!b) goto fail;
     if (cb) {
         uint64_t end_start = prof_start();
+        if (g_prof_qp) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof_qp, 1);
         r = vkEndCommandBuffer(cb);
         prof_add(PROF_CMD, end_start);
         if (r != VK_SUCCESS) goto fail;
@@ -386,6 +581,7 @@ static int sub_submit(void) {
         .pCommandBuffers = cb ? &cb : NULL,
     };
     uint64_t queue_start = prof_start();
+    if (g_draw_at_enabled) { static int bseq; LOG("[nvn/vk] submit batch %d ops %d draws %llu cb %p", ++bseq, g_sub_ops, (unsigned long long)g_sub_draws, (void*)cb); }
     struct timespec cpu_start, cpu_end;
     if (g_profile) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start);
     r = vkQueueSubmit(g_vk.queue, 1, &si, b->fence);
@@ -400,12 +596,24 @@ static int sub_submit(void) {
     if (r != VK_SUCCESS) goto fail;
 
     b->cb = cb;
+    b->prof_qp = g_prof_qp;
+    g_prof_qp = VK_NULL_HANDLE;
     b->objs = g_sub_objs;
     b->uploads = g_recorded_uploads;
     g_recorded_uploads = NULL;
     b->fence_no = g_logical_fence;
     b->posts = g_post;
     b->nposts = g_npost;
+    if (g_compute_write_count) {
+        b->ncompute = g_compute_write_count;
+        b->compute_lo = g_compute_write_lo;
+        b->compute_hi = g_compute_write_hi;
+        memcpy(b->compute, g_compute_writes, b->ncompute * sizeof b->compute[0]);
+        g_submitted_compute_batches++;
+        g_compute_write_count = 0;
+        g_compute_write_lo = UINT64_MAX;
+        g_compute_write_hi = 0;
+    }
     g_sub_objs = NULL;
     g_batch_dpool = VK_NULL_HANDLE;
     g_batch_dpool_sets = 0;
@@ -420,6 +628,9 @@ static int sub_submit(void) {
     return 0;
 
 fail:
+    g_compute_write_count = 0;
+    g_compute_write_lo = UINT64_MAX;
+    g_compute_write_hi = 0;
     LOG("[RED] [nvn/vk] Vulkan batch submission failed: %d", (int)r);
     if (b && b->fence) vkDestroyFence(g_vk.device, b->fence, NULL);
     free(b);
@@ -449,6 +660,14 @@ static void sub_retire_oldest(void) {
     g_batches_head = b->next;
     if (!g_batches_head) g_batches_tail = NULL;
     uint64_t start = prof_start();
+    // Complete guest writes before waking waiters or recycling upload storage.
+    if (b->ncompute) {
+        for (size_t i = 0; i < b->ncompute; i++) {
+            const compute_write *w = &b->compute[i];
+            memcpy((void *)(uintptr_t)w->address, w->map, (size_t)w->size);
+        }
+        g_submitted_compute_batches--;
+    }
     for (size_t i = 0; i < b->nposts; i++) {
         const post_event *post = &b->posts[i];
         if (!post->val) continue;
@@ -460,6 +679,14 @@ static void sub_retire_oldest(void) {
     free(b->posts);
     sub_frees_run(b->objs);
     sub_recycle_uploads(b->uploads);
+    if (b->prof_qp) {
+        uint64_t ts[2] = {0, 0};
+        if (vkGetQueryPoolResults(g_vk.device, b->prof_qp, 0, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
+            double period = g_vk.caps.props.limits.timestampPeriod > 0 ? g_vk.caps.props.limits.timestampPeriod : 1.0;
+            g_prof_gpu_ns += (uint64_t)((double)(ts[1] - ts[0]) * period);
+        }
+        vkDestroyQueryPool(g_vk.device, b->prof_qp, NULL);
+    }
     vkDestroyFence(g_vk.device, b->fence, NULL);
     if (b->cb) vkFreeCommandBuffers(g_vk.device, g_vk.cmd_pool, 1, &b->cb);
     free(b);
@@ -505,6 +732,7 @@ static uint64_t *g_unknown_counter_reports;
 static size_t g_unknown_counter_report_count, g_unknown_counter_report_capacity;
 static int g_unknown_counter_reports_all;
 static int g_counter_warned;
+static unsigned g_samples_reports, g_conditions_unknown;
 static uint64_t g_present_count;
 static _Atomic uint64_t g_stat_draws, g_stat_passes;
 
@@ -544,10 +772,12 @@ static void nvn_report_counter(const uint8_t *record) {
         // The timestamp is the CPU's guest clock, and a render condition later in
         // this submission must see it: write it now (prior GPU work need not have
         // completed for a time value; the value names when the report was reached).
+        if (compute_write_overlaps(address, sizeof(NVNcounterData))) sub_flush();
         NVNcounterData result = {0, nvn_timestamp_from_ns(guest_ns())};
         memcpy((void *)(uintptr_t)address, &result, sizeof result);
         return;
     }
+    if (g_profile && type == NVN_COUNTER_TYPE_SAMPLES_PASSED) g_samples_reports++;
     if (address) nvn_counter_report_mark_unknown(address);
     if (!g_counter_warned) {
         g_counter_warned = 1;
@@ -565,6 +795,7 @@ static void nvn_render_condition(const p_render_cond *condition) {
         nvn_host_readable(a, sizeof x) && nvn_host_readable(b, sizeof y) &&
         !nvn_counter_report_unknown(a) && !nvn_counter_report_unknown(b);
     if (known) {
+        if (compute_write_overlaps(a, sizeof x) || compute_write_overlaps(b, sizeof y)) sub_flush();
         memcpy(&x, (const void *)(uintptr_t)a, sizeof x);
         memcpy(&y, (const void *)(uintptr_t)b, sizeof y);
         g_rc_skip = condition->mode ? x == y : x != y;
@@ -573,6 +804,7 @@ static void nvn_render_condition(const p_render_cond *condition) {
         // this backend. Drawing is conservative and matches the guest's visible
         // output; it only gives up the culling optimization.
         g_rc_skip = 0;
+        if (g_profile) g_conditions_unknown++;
     }
     if (g_debug)
         LOG("[nvn/vk] render condition mode %d at %#llx: %llu / %llu%s%s",
@@ -604,9 +836,32 @@ static void vk_ready(void) {
     cfg.window = nx_front_window();
     cfg.enable_swapchain = cfg.window != NULL;
     if (nx_vk_init(&g_vk, &cfg) != 0) die("NVN Vulkan backend: cannot create a Vulkan device");
+#ifndef DM_GAME_NVn_EXPOSURE
+#define DM_GAME_NVn_EXPOSURE 1.0f
+#endif
+    {
+        float exposure = DM_GAME_NVn_EXPOSURE;
+        const char *ee = nx_env("NX_VK_EXPOSURE");
+        if (ee && *ee) exposure = (float)strtod(ee, NULL);
+        nx_vk_set_present_exposure(&g_vk, exposure);
+        if (exposure != 1.0f) LOG("[nvn/vk] present exposure %.3g (profile, NX_VK_EXPOSURE overrides)", exposure);
+    }
+    if (nx_env_bool("NX_VK_PUSH_DESCRIPTORS", 1) &&
+        nx_vk_supports_extension(&g_vk, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+        g_push_descriptor_set = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_vk.device, "vkCmdPushDescriptorSetKHR");
+        VkPhysicalDevicePushDescriptorPropertiesKHR push = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
+        };
+        VkPhysicalDeviceProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &push };
+        vkGetPhysicalDeviceProperties2(g_vk.physical, &props);
+        if (g_push_descriptor_set) g_max_push_descriptors = push.maxPushDescriptors;
+    }
     nx_vk_pipeline_cache_load(&g_vk, pipeline_cache_path());
+    if (nx_env_bool("NX_VK_NO_PUSH_DESC", 0)) g_max_push_descriptors = 0;
     g_profile = nx_env_bool("NX_VK_PROF", 0);
     g_debug = nx_env_bool("NX_VK_DEBUG", 0);
+    if (g_profile && g_max_push_descriptors)
+        LOG("[nvn/vk] push descriptors enabled (limit %u)", g_max_push_descriptors);
     const char *draw_at = nx_env("NX_VK_DRAWAT");
     g_draw_at_enabled = draw_at != NULL;
     if (draw_at) g_draw_at = (uint64_t)atoll(draw_at);
@@ -802,19 +1057,198 @@ static int nvn_fmt_no_alpha(int f) {
 }
 
 static tex_ent *tex_ensure_impl(const tex_t *t);
+// Pin/finalize state for serials with no live entry. The guest can finalize a
+// texture before the submit whose snapshot pins it, and the snapshot can pin
+// a serial whose entry was already retired; the replay then recreates the
+// entry on its next ensure. Only this remembered state lets the job's unpin
+// retire the recreation: without it the pin is dropped and the entry never
+// retires, leaking one image per such texture (BOTW recreates its transient
+// render targets over the same storage every frame, so the leak is per
+// frame). All functions here run under g_mu.
+typedef struct { uint64_t serial; unsigned pins; int finalized; int next; } tex_pend_ent; // next: chain index + 1, 0 = end; serial 0 = free slot
+static tex_pend_ent *g_pend;
+static int g_npend, g_cpend, g_pend_live, g_pend_free;
+static int *g_pend_buckets, g_pend_nbuckets;
+static int pend_bucket(uint64_t s, int n) {
+    s ^= s >> 33; s *= 0xff51afd7ed558ccdull;
+    s ^= s >> 33; s *= 0xc4ceb9fe1a85ec53ull;
+    s ^= s >> 33;
+    return (int)(s & (uint64_t)(n - 1));
+}
+static void pend_rehash_locked(int n) {
+    int *nb = calloc((size_t)n, sizeof *nb);
+    if (!nb) die("NVN Vulkan pending texture table allocation failed");
+    free(g_pend_buckets);
+    g_pend_buckets = nb; g_pend_nbuckets = n;
+    for (int i = 0; i < g_npend; i++) {
+        tex_pend_ent *e = &g_pend[i];
+        if (!e->serial) continue;
+        int h = pend_bucket(e->serial, n);
+        e->next = nb[h];
+        nb[h] = i + 1;
+    }
+}
+static tex_pend_ent *pend_find_locked(uint64_t serial) {
+    if (!g_pend_buckets || !serial) return NULL;
+    for (int i = g_pend_buckets[pend_bucket(serial, g_pend_nbuckets)]; i; i = g_pend[i - 1].next)
+        if (g_pend[i - 1].serial == serial) return &g_pend[i - 1];
+    return NULL;
+}
+static void pend_erase_locked(uint64_t serial) {
+    if (!g_pend_buckets) return;
+    int *link = &g_pend_buckets[pend_bucket(serial, g_pend_nbuckets)];
+    while (*link) {
+        tex_pend_ent *e = &g_pend[*link - 1];
+        if (e->serial == serial) {
+            *link = e->next;
+            e->serial = 0; e->pins = 0; e->finalized = 0;
+            e->next = g_pend_free;
+            g_pend_free = (int)(e - g_pend) + 1;
+            g_pend_live--;
+            return;
+        }
+        link = &e->next;
+    }
+}
+// Entries for serials that are finalized and never recreated again would
+// accumulate for the lifetime of the process. Bound the table: past the cap,
+// finalized-only entries (no pins outstanding) are dropped, which only
+// restores the leak for those serials if they are ever ensured again.
+static void pend_prune_locked(void) {
+    for (int i = 0; i < g_npend; i++)
+        if (g_pend[i].serial && g_pend[i].finalized && !g_pend[i].pins)
+            pend_erase_locked(g_pend[i].serial);
+}
+static tex_pend_ent *pend_get_locked(uint64_t serial) {
+    tex_pend_ent *e = pend_find_locked(serial);
+    if (e) return e;
+    if (!g_pend_buckets) pend_rehash_locked(256);
+    else if (g_pend_live > g_pend_nbuckets * 2) pend_rehash_locked(g_pend_nbuckets * 2);
+    if (g_pend_live >= (1 << 20)) pend_prune_locked();
+    int index;
+    if (g_pend_free) {
+        index = g_pend_free - 1;
+        e = &g_pend[index];
+        g_pend_free = e->next;
+    } else {
+        if (g_npend == g_cpend) {
+            int cap = g_cpend ? g_cpend * 2 : 256;
+            g_pend = realloc(g_pend, (size_t)cap * sizeof *g_pend);
+            if (!g_pend) die("NVN Vulkan pending texture table allocation failed");
+            g_cpend = cap;
+        }
+        index = g_npend++;
+        e = &g_pend[index];
+    }
+    memset(e, 0, sizeof *e);
+    e->serial = serial;
+    int h = pend_bucket(serial, g_pend_nbuckets);
+    e->next = g_pend_buckets[h];
+    g_pend_buckets[h] = index + 1;
+    g_pend_live++;
+    return e;
+}
+static void pend_take_locked(uint64_t serial, unsigned *pins, int *finalized) {
+    tex_pend_ent *e = pend_find_locked(serial);
+    *pins = e ? e->pins : 0;
+    *finalized = e && e->finalized;
+    if (e) pend_erase_locked(serial);
+}
 static tex_ent *tex_ensure(const tex_t *t) {
     uint64_t t0 = prof_start();
     tex_ent *r = tex_ensure_impl(t);
     prof_add(PROF_TEX, t0);
     return r;
 }
+
+// Storage sharing: a compressible 2D texture whose guest storage (pool,
+// offset) and descriptor match an existing entry's reuses that entry's image
+// instead of allocating another. Transient render targets are recreated over
+// the same pool slot every frame; without sharing each one allocates its own
+// image and the device runs out of memory. Aliases resolve to the owner in
+// tex_ensure/texid_image; the owner retires only after its last alias.
+static int *g_tex_storage;
+static int g_tex_storage_n, g_n_storage_owner;
+
+static int tex_storage_shareable(const tex_t *t) {
+    return t->mem && (t->d.target == NVN_TEXTURE_TARGET_2D || t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY) &&
+           t->d.levels <= 1 && !(t->d.flags & NVN_TEXTURE_FLAGS_SPARSE);
+}
+static uint32_t tex_storage_hash(const tex_t *t) {
+    uint64_t h = (uint64_t)(uintptr_t)t->pool ^ (uint64_t)(uintptr_t)t->mem ^ t->off;
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+    return (uint32_t)h;
+}
+static void tex_storage_grow(void) {
+    int nn = g_tex_storage_n ? g_tex_storage_n * 2 : 256;
+    int *nb = calloc((size_t)nn, sizeof *nb);
+    if (!nb) return;
+    for (int i = 0; i < g_ntex; i++) {
+        tex_ent *o = tex_at(i);
+        if (!o->live || !o->storage_indexed) continue;
+        uint32_t h = tex_storage_hash(&o->t) & (uint32_t)(nn - 1);
+        o->storage_next = nb[h];
+        nb[h] = i + 1;
+    }
+    free(g_tex_storage);
+    g_tex_storage = nb; g_tex_storage_n = nn;
+}
+static void tex_storage_index(tex_ent *e) {
+    if (e->storage || e->storage_indexed || !tex_storage_shareable(&e->t)) return;
+    if (!g_tex_storage) tex_storage_grow();
+    if (g_n_storage_owner > g_tex_storage_n * 2) tex_storage_grow();
+    uint32_t h = tex_storage_hash(&e->t) & (uint32_t)(g_tex_storage_n - 1);
+    for (int i = g_tex_storage[h]; i;) {
+        tex_ent *o = tex_at(i - 1);
+        int next = o->storage_next;
+        if (o->live && o->t.pool == e->t.pool && o->t.mem == e->t.mem && o->t.off == e->t.off &&
+            o->t.d.target == e->t.d.target && o->t.d.flags == e->t.d.flags &&
+            o->t.d.width == e->t.d.width && o->t.d.height == e->t.d.height && o->t.d.depth == e->t.d.depth &&
+            o->t.d.levels == e->t.d.levels && o->t.d.stride == e->t.d.stride && o->t.d.samples == e->t.d.samples &&
+            nvn_fmt_bpb(o->t.d.format, NULL, NULL) == nvn_fmt_bpb(e->t.d.format, NULL, NULL) &&
+            ((o->t.d.format >= NVN_FORMAT_STENCIL8 && o->t.d.format <= NVN_FORMAT_DEPTH32F_STENCIL8) ==
+             (e->t.d.format >= NVN_FORMAT_STENCIL8 && e->t.d.format <= NVN_FORMAT_DEPTH32F_STENCIL8))) {
+            e->storage = o;
+            o->storage_refs++;
+            return;
+        }
+        i = next;
+    }
+    e->storage_indexed = 1;
+    e->storage_next = g_tex_storage[h];
+    g_tex_storage[h] = e->index + 1;
+    g_n_storage_owner++;
+}
+static void tex_storage_unlink(tex_ent *e) {
+    if (!e->storage_indexed || !g_tex_storage) return;
+    uint32_t h = tex_storage_hash(&e->t) & (uint32_t)(g_tex_storage_n - 1);
+    int *link = &g_tex_storage[h];
+    int found = 0;
+    while (*link) {
+        tex_ent *o = tex_at(*link - 1);
+        if (o == e) { *link = o->storage_next; found = 1; break; }
+        link = &o->storage_next;
+    }
+    e->storage_next = 0;
+    e->storage_indexed = 0;
+    if (found) g_n_storage_owner--;
+}
 static tex_ent *tex_ensure_impl(const tex_t *t) {
     if (!t || !t->serial) return NULL;
     mu_lock();
     tex_ent *e = tex_find(t->serial);
     if (!e) { mtl_tex_init(t); e = tex_find(t->serial); }   // g_mu is recursive
+    if (!e) { mu_unlock(); return NULL; }
+    // Resolve storage aliases to their owner before any image check: an alias
+    // never owns an image, so falling through would allocate a private one on
+    // the alias entry that its retire path then drops without freeing.
+    if (!e->storage && !e->storage_indexed) tex_storage_index(e);
+    if (e->storage) {
+        tex_t owner_t = e->storage->t;
+        mu_unlock();
+        return tex_ensure_impl(&owner_t);
+    }
     mu_unlock();
-    if (!e) return NULL;
     if (e->img) return e;
     e->fmt = vkfmt(t->d.format);
     if (e->fmt == VK_FORMAT_UNDEFINED) {
@@ -889,19 +1323,52 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
     VkImageCreateFlags image_flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if (is3d && g_vk.caps.api_version >= VK_API_VERSION_1_1 && g_vk.caps.image_2d_view_of_3d)
         image_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
-    if (nx_vk_create_image(&g_vk, is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, e->fmt, extent, levels, layers, samples, VK_IMAGE_TILING_OPTIMAL, image_flags,
+    VkImageType image_type = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    // Keep block-compressed sampling and integer block writes in a single
+    // image. The compressed view does not inherit colour-attachment usage.
+    int bw, bh;
+    int block_bytes = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    int block_attachment = 0;
+    VkImageUsageFlags base_usage = usage;
+    if ((bw > 1 || bh > 1) && (block_bytes == 8 || block_bytes == 16) &&
+        g_vk.caps.api_version >= VK_API_VERSION_1_1 && (!is3d || g_vk.caps.image_2d_view_of_3d)) {
+        VkFormat block_fmt = block_bytes == 8 ? VK_FORMAT_R16G16B16A16_UINT : VK_FORMAT_R32G32B32A32_UINT;
+        VkFormatProperties block_props;
+        vkGetPhysicalDeviceFormatProperties(g_vk.physical, block_fmt, &block_props);
+        VkImageCreateFlags block_flags = image_flags | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                                        VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        VkImageUsageFlags block_usage = usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImageFormatProperties ip;
+        if ((block_props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+            vkGetPhysicalDeviceImageFormatProperties(g_vk.physical, e->fmt, image_type,
+                VK_IMAGE_TILING_OPTIMAL, block_usage, block_flags, &ip) == VK_SUCCESS &&
+            extent.width <= ip.maxExtent.width && extent.height <= ip.maxExtent.height &&
+            extent.depth <= ip.maxExtent.depth && levels <= ip.maxMipLevels &&
+            layers <= ip.maxArrayLayers && (samples & ip.sampleCounts)) {
+            block_attachment = 1;
+            image_flags = block_flags;
+            usage = block_usage;
+        }
+    }
+    if (nx_vk_create_image(&g_vk, image_type, e->fmt, extent, levels, layers, samples, VK_IMAGE_TILING_OPTIMAL, image_flags,
                            usage, VK_IMAGE_LAYOUT_UNDEFINED, &e->img, &e->mem) != 0) return NULL;
     VkImageAspectFlags aspect = depth_fmt ? ((t->d.format == NVN_FORMAT_DEPTH24_STENCIL8 || t->d.format == NVN_FORMAT_DEPTH32F_STENCIL8 || t->d.format == NVN_FORMAT_STENCIL8) ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT) : VK_IMAGE_ASPECT_COLOR_BIT;
     if (t->d.format == NVN_FORMAT_STENCIL8) aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+    VkImageViewUsageCreateInfo view_usage = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = base_usage,
+    };
     VkImageViewCreateInfo vi = {0};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.pNext = block_attachment ? &view_usage : NULL;
     vi.image = e->img; vi.viewType = view_type; vi.format = e->fmt;
     vi.subresourceRange = (VkImageSubresourceRange){aspect, 0, levels, 0, layers};
     if (vkCreateImageView(g_vk.device, &vi, NULL, &e->view) != VK_SUCCESS) { nx_vk_destroy_image(&g_vk, e->img, e->mem); e->img = VK_NULL_HANDLE; e->mem = VK_NULL_HANDLE; return NULL; }
     e->view_type = view_type; e->aspect = aspect; e->layers = layers; e->levels = levels; e->samples = samples;
     e->can_attach = can_attach;
+    e->block_attachment = block_attachment;
     e->can_sample = (f & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
     e->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_dbg_img_create++;
     e->gpu_dirty = 0;
     return e;
 }
@@ -911,7 +1378,7 @@ static void clear_color_record(const p_clear_color *c);
 static void pool_find(uint64_t addr, uint64_t len, pool_ent **out) {
     mu_lock();
     *out = NULL;
-    for (int i = 0; i < g_npools; i++) if (addr >= g_pools[i].lo && addr + len <= g_pools[i].hi) { *out = &g_pools[i]; break; }
+    for (int i = 0; i < g_npools; i++) if (addr >= g_pools[i].lo && addr <= g_pools[i].hi && len <= g_pools[i].hi - addr) { *out = &g_pools[i]; break; }
     mu_unlock();
 }
 
@@ -999,7 +1466,28 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, 
     for (int i = 0; i < ndel; i++) mtl_pool_del(del[i]);
     for (int i = 0; i < nadd; i++) mtl_pool_add(add[i], size[i]);
 }
-void mtl_alias_drop_pool(const void *pool) { (void)pool; }
+// Returning a guest pool removes its owners from storage lookup, so a later
+// pool reusing the address cannot be mistaken for sharing with the old one.
+// Live entries keep their images; aliases already resolved keep working.
+void mtl_alias_drop_pool(const void *pool) {
+    if (!pool || !g_tex_storage) return;
+    mu_lock();
+    for (int b = 0; b < g_tex_storage_n; b++) {
+        int *link = &g_tex_storage[b];
+        while (*link) {
+            tex_ent *o = tex_at(*link - 1);
+            if (o->t.pool == pool) {
+                *link = o->storage_next;
+                o->storage_next = 0;
+                o->storage_indexed = 0;
+                g_n_storage_owner--;
+            } else {
+                link = &o->storage_next;
+            }
+        }
+    }
+    mu_unlock();
+}
 void mtl_sp_phys_gone(const void *mem, uint64_t size) { (void)mem; (void)size; }
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n) {
     pool_ent *p = NULL; pool_find(a, 1, &p);
@@ -1047,14 +1535,56 @@ void mtl_tex_init(const tex_t *t) {
         e->serial = t->serial;
         tex_hash_ensure();
         e->live = 1;
+        pend_take_locked(e->serial, &e->pins, &e->finalized);
         tex_hash_insert(e);
     }
+    int was_active = e->active_pos != 0;
+    tex_range old_range = was_active ? g_active_range[e->active_pos - 1] : (tex_range){0, 0, 0};
+    // A rewritten descriptor changes the storage key: leave the old storage
+    // lookup before overwriting (unlink hashes the old descriptor).
+    if (e->storage) {
+        tex_ent *owner = e->storage;
+        e->storage = NULL;
+        if (owner->storage_refs) owner->storage_refs--;
+    }
+    if (e->storage_indexed) tex_storage_unlink(e);
     e->t = *t;
+    tex_range new_range = tex_range_of(e);
+    if (!was_active || old_range.lo != new_range.lo || old_range.hi != new_range.hi) {
+        if (was_active) tex_active_remove(e);
+        e->generation = atomic_fetch_add_explicit(&g_tex_generation, 1, memory_order_relaxed) + 1;
+        tex_active_add(e);
+    }
+    // Index storage sharing at guest-init time, as the alias link must exist
+    // before the owner can finalize (its image then survives for the alias).
+    tex_storage_index(e);
     mu_unlock();
 }
 
 // Called with both replay and table locks held after the last queue reference.
 static void tex_retire(tex_ent *e) {
+    // No g_tid_epoch bump here: that epoch guards texture-id registration
+    // changes only, so the sampled-texture fast cache survives the thousands
+    // of retirements a frame performs. Slot reuse after a retire is caught by
+    // the fast cache's serial check, and the slow path keeps retire_gen.
+    atomic_fetch_add_explicit(&g_tex_retire_gen, 1, memory_order_release);
+    if (e->storage) {
+        tex_ent *owner = e->storage;
+        e->storage = NULL;
+        if (owner->storage_refs) owner->storage_refs--;
+        tex_active_remove(e);
+        if (e->finalized) pend_get_locked(e->serial)->finalized = 1;
+        tex_hash_remove(e);
+        e->live = 0;
+        e->hnext = g_tex_free;
+        g_tex_free = e->index + 1;
+        if (!owner->storage_refs && owner->finalized && !owner->pins) tex_retire(owner);
+        return;
+    }
+    if (e->storage_indexed && e->storage_refs > 0) return;   // aliases still use the image; the last alias retires it
+    if (e->storage_indexed) tex_storage_unlink(e);
+    tex_active_remove(e);
+    if (e->finalized) pend_get_locked(e->serial)->finalized = 1;
     tex_gc *g = calloc(1, sizeof *g);
     if (!g) die("NVN Vulkan texture retirement allocation failed");
     g->serial = e->serial;
@@ -1081,6 +1611,8 @@ void mtl_tex_release(tex_t *t) {
     if (e) {
         e->finalized = 1;
         if (!e->pins) tex_retire(e);
+    } else {
+        pend_get_locked(t->serial)->finalized = 1;
     }
     mu_unlock();
     replay_unlock();
@@ -1090,6 +1622,7 @@ void mtl_tex_pin(uint64_t serial) {
     mu_lock();
     tex_ent *e = tex_find_locked(serial);
     if (e) e->pins++;
+    else pend_get_locked(serial)->pins++;
     mu_unlock();
 }
 
@@ -1097,7 +1630,16 @@ void mtl_tex_unpin(uint64_t serial) {
     // Take the replay lock only for an unpin that can retire an entry.
     mu_lock();
     tex_ent *e = tex_find_locked(serial);
-    int retire = e && e->pins && !--e->pins && e->finalized;
+    if (!e) {
+        tex_pend_ent *p = pend_find_locked(serial);
+        if (p) {
+            if (p->pins) p->pins--;
+            if (!p->pins && !p->finalized) pend_erase_locked(serial);
+        }
+        mu_unlock();
+        return;
+    }
+    int retire = e->pins && !--e->pins && e->finalized;
     mu_unlock();
     if (!retire) return;
 
@@ -1124,6 +1666,7 @@ int mtl_tex_cpu_rewritten(const tex_t *t) { (void)t; return 0; }
 void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
     if (!t) return;
     mu_lock();
+    atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     tex_id_ent *e = tid_find(id);
     if (!e) {
         // A fixed, generous table: reallocating it would move entries the
@@ -1133,6 +1676,7 @@ void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
         if (g_ntid == g_ctid) {
             static int warned;
             if (!warned++) LOG("[RED] [nvn/vk] more than %d registered texture ids; the table no longer grows", g_ctid);
+            atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
             mu_unlock(); return;
         }
         tid_hash_ensure();
@@ -1142,12 +1686,16 @@ void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
     e->t = *t; e->gone = 0;
     e->has_view = v != NULL;
     if (v) e->v = *v;
+    atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     mu_unlock();
     mtl_tex_init(t);
 }
 void mtl_reg_tex_gone(int id) {
     mu_lock();
-    tex_id_ent *e = tid_find(id); if (e) e->gone = 1;
+    atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
+    tex_id_ent *e = tid_find(id);
+    if (e && !e->gone) e->gone = 1;
+    atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     mu_unlock();
 }
 void mtl_reg_image(int id, const tex_t *t, const view_t *v) {
@@ -1188,10 +1736,10 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     static int logged;
     if (g_profile && logged < 6) { logged++; LOG("[nvn/vk] readback serial %llx %ux%u", (unsigned long long)(t ? t->serial : 0), t ? t->d.width : 0, t ? t->d.height : 0); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
     replay_lock();
-    sub_flush();   // the CPU reads what the GPU has written
     if (!t || !dst) { replay_unlock(); return; }
     tex_ent *e = tex_ensure(t);
     if (!e) { replay_unlock(); return; }
+    sub_flush();   // the CPU reads what the GPU has written
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     uint32_t lw = t->d.width >> level, lh = t->d.height >> level;
     uint32_t lz = is3d ? (t->d.depth >> level) : 1;
@@ -1377,6 +1925,7 @@ void mtl_prog_forget(const prog_t *p) {
 void mtl_sub_begin(void) {
     replay_lock();
     vk_ready();
+    staging_cache_clear();
     // Recording continues into the open batch: consecutive NVN command lists
     // are one GPU stream until something needs the GPU's results (present,
     // readback, a wait) or the batch grows too large.
@@ -1399,6 +1948,7 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     sub_flush(); if (dst && n) memset((void *)(uintptr_t)dst, value, n);
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
+    if (compute_write_overlaps((uintptr_t)val, sizeof *val)) sub_flush();
     if (g_npost == g_post_capacity) {
         size_t capacity = g_post_capacity ? 2 * g_post_capacity : 8;
         post_event *posts = realloc(g_post, capacity * sizeof *posts);
@@ -1426,8 +1976,28 @@ uint64_t mtl_sub_commit(void) {
             g_prof[PROF_STAGES] / 1e6, g_prof[PROF_PIPELINE] / 1e6, g_prof[PROF_FB] / 1e6, g_prof[PROF_DESC] / 1e6,
             g_prof[PROF_HBUF] / 1e6, g_prof[PROF_TEX] / 1e6, g_prof[PROF_VIEW] / 1e6,
             g_prof[PROF_BARRIER] / 1e6, g_prof[PROF_CMD] / 1e6);
-        LOG("[nvn/vk] prof: sampler %.2f upload %.2f update %.2f tail %.2f submit %.2f free %.2f ms (%d uploads), textures %d samplers %d", g_prof[PROF_SAMP] / 1e6, g_prof[PROF_UPLOAD] / 1e6,
-            g_prof[PROF_UPD] / 1e6, g_prof[PROF_CMD2] / 1e6, g_prof[PROF_SUBMIT] / 1e6, g_prof[PROF_FREE] / 1e6, g_sub_uploads, g_ntex, g_nsamp);
+        LOG("[nvn/vk] prof: sampler %.2f upload %.2f update %.2f tail %.2f (idx %.2f vtx %.2f emit %.2f) submit %.2f free %.2f ms (%d uploads), gpu %.2f ms, textures %d samplers %d", g_prof[PROF_SAMP] / 1e6, g_prof[PROF_UPLOAD] / 1e6,
+            g_prof[PROF_UPD] / 1e6, g_prof[PROF_CMD2] / 1e6, g_prof[PROF_IDX] / 1e6, g_prof[PROF_VTX] / 1e6, g_prof[PROF_EMIT] / 1e6,             g_prof[PROF_SUBMIT] / 1e6, g_prof[PROF_FREE] / 1e6, g_sub_uploads, g_prof_gpu_ns / 1e6, g_ntex, g_nsamp);
+        LOG("[nvn/vk] prof: images created %llu freed %llu live %lld", (unsigned long long)g_dbg_img_create, (unsigned long long)g_dbg_img_free, (long long)(g_dbg_img_create - g_dbg_img_free));
+        LOG("[nvn/vk] prof: bytes KB: ubo %llu (ext %llu full %lluKB/%llu) c1 %llu drv %llu idx %llu vtx %llu | pdesc %llu skip %llu | rp_barrier_close %llu",
+            (unsigned long long)(g_prof_ubo_b / 1024),
+            (unsigned long long)(g_prof_ubo_ext_b / 1024),
+            (unsigned long long)(g_prof_ubo_full_b / 1024), (unsigned long long)g_prof_ubo_full_n,
+            (unsigned long long)(g_prof_c1_b / 1024),
+            (unsigned long long)(g_prof_drv_b / 1024), (unsigned long long)(g_prof_idx_b / 1024),
+            (unsigned long long)(g_prof_vtx_b / 1024),
+            (unsigned long long)g_prof_desc_pushed, (unsigned long long)g_prof_desc_skipped,
+            (unsigned long long)g_prof_rp_barrier_close);
+        LOG("[nvn/vk] prof: texid fast hits %llu misses %llu", (unsigned long long)g_texid_fast_hits, (unsigned long long)g_texid_fast_misses);
+        if (g_sub_dispatches) {
+            LOG("[nvn/vk] prof: dispatch ms: chk %.2f alloc %.2f desc %.2f out %.2f",
+                g_prof_disp_chk / 1e6, g_prof_disp_alloc / 1e6, g_prof_disp_desc / 1e6, g_prof_disp_out / 1e6);
+        }
+        g_prof_ubo_b = g_prof_c1_b = g_prof_drv_b = g_prof_idx_b = g_prof_vtx_b = 0;
+        g_prof_ubo_ext_b = g_prof_ubo_full_b = g_prof_ubo_full_n = 0;
+        g_prof_desc_pushed = g_prof_desc_skipped = 0;
+        g_prof_disp_chk = g_prof_disp_alloc = g_prof_disp_desc = g_prof_disp_out = 0;
+        g_prof_rp_barrier_close = g_prof_gpu_ns = 0;
         {
             int best[6]; for (int k = 0; k < 6; k++) best[k] = -1;
             for (int op = 0; op < 256; op++) if (g_op_n[op]) {
@@ -1445,7 +2015,21 @@ uint64_t mtl_sub_commit(void) {
             LOG("[nvn/vk] prof: op time %.2f ms in %d calls:%s | end %.2f queue %.2f", total / 1e6, calls, line, g_prof[PROF_CMD] / 1e6, g_prof[PROF_PRESENT] / 1e6);
             memset(g_op_n, 0, sizeof g_op_n); memset(g_op_ns, 0, sizeof g_op_ns);
         }
-        LOG("[nvn/vk] prof: staging %llu calls, %llu KB, %llu large", (unsigned long long)g_hbuf_calls, (unsigned long long)(g_hbuf_bytes / 1024), (unsigned long long)g_hbuf_big);
+        LOG("[nvn/vk] prof: staging %llu calls, %llu KB, %llu large; compute output dispatches %u (%llu bytes), deferred %u, GPU vertex bindings %u",
+            (unsigned long long)g_hbuf_calls, (unsigned long long)(g_hbuf_bytes / 1024), (unsigned long long)g_hbuf_big,
+            g_compute_readbacks, (unsigned long long)g_compute_readback_bytes,
+            g_compute_deferred, g_compute_vertex_reads);
+        if (g_vertex_prefix_saved)
+            LOG("[nvn/vk] prof: omitted %llu KB of vertex prefixes", (unsigned long long)(g_vertex_prefix_saved / 1024));
+        g_vertex_prefix_saved = 0;
+        if (g_feedback_copies) LOG("[nvn/vk] prof: %u attachment feedback copies", g_feedback_copies);
+        g_feedback_copies = 0;
+        if (g_samples_reports || g_conditions_unknown)
+            LOG("[nvn/vk] prof: %u samples-passed reports, %u render conditions with unknown operands",
+                g_samples_reports, g_conditions_unknown);
+        g_samples_reports = g_conditions_unknown = 0;
+        g_compute_readbacks = g_compute_deferred = g_compute_vertex_reads = 0;
+        g_compute_readback_bytes = 0;
         g_hbuf_calls = g_hbuf_bytes = g_hbuf_big = 0;
         g_sub_uploads = 0;
         g_sub_draws = g_sub_dispatches = g_sub_batches = 0;
@@ -1537,17 +2121,19 @@ static int upload_guest_texture(const tex_t *t, tex_ent *e) {
     return _r;
 }
 uint64_t nvn_flush_stamp(const void *p, uint64_t n);   // hle_nvn.c: the newest flush over a range
+uint64_t nvn_flush_epoch(void);   // hle_nvn.c: incremented whenever flushed ranges change
 // Whether the GPU has written [addr, addr + len): a render target or storage
 // image with its dirty flag, or a storage buffer bound for writing this batch.
 // A CPU read of such a range must wait for the GPU; one of plain guest data
 // need not (indirect arguments and multi-draw lists are built by the CPU).
 int nvn_range_gpu_written(uint64_t addr, uint64_t len) {
     if (!addr || !len) return 1;
+    if (compute_write_overlaps(addr, len)) return 1;
     int hit = 0;
     mu_lock();
-    for (int i = 0; i < g_ntex && !hit; i++) {
-        tex_ent *e = tex_at(i);
-        if (!e->live || !e->gpu_dirty || !e->t.mem) continue;
+    for (int i = 0; i < g_nactive_tex && !hit; i++) {
+        tex_ent *e = tex_at(g_active_tex[i]);
+        if ((!e->live && !e->storage_refs) || !e->gpu_dirty || !e->t.mem) continue;
         uint64_t lo = (uint64_t)(uintptr_t)e->t.mem, hi = lo + e->t.L.size;
         hit = addr < hi && lo < addr + len;
     }
@@ -1563,16 +2149,21 @@ int nvn_range_gpu_written(uint64_t addr, uint64_t len) {
 // Whether the guest storage was flushed since the image's last upload. A
 // texture the GPU wrote (a render target) holds the GPU's content and is not
 // uploaded.
-static int tex_stale(const tex_ent *e, const tex_t *t) {
+static int tex_stale(tex_ent *e, const tex_t *t) {
     if (e->gpu_dirty) return 0;
     if (!e->up_valid || !t->mem || e->up_size != t->L.size) return 1;
-    return nvn_flush_stamp(t->mem, t->L.size) != e->up_flush;
+    uint64_t ep = nvn_flush_epoch();
+    if (e->up_flush_epoch == ep) return 0;
+    if (nvn_flush_stamp(t->mem, t->L.size) != e->up_flush) return 1;
+    e->up_flush_epoch = ep;
+    return 0;
 }
 
 static int upload_guest_texture_impl(const tex_t *t, tex_ent *e) {
     if (!t->mem) return -1;
     // The flush serial is taken before the storage is read: a flush after this
     // point is newer than the stamp and uploads the content again next time.
+    uint64_t up_epoch = nvn_flush_epoch();
     uint64_t up_flush = nvn_flush_stamp(t->mem, t->L.size);
     e->up_valid = 0;
     if (e->samples > 1) { LOG("[RED] [nvn/vk] cannot upload CPU data into a %u-sample texture", e->samples); return -1; }
@@ -1587,59 +2178,51 @@ static int upload_guest_texture_impl(const tex_t *t, tex_ent *e) {
     uint32_t layers = e->layers ? e->layers : 1;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     uint32_t depth = is3d && t->d.depth ? t->d.depth : 1;
-    // Stage every level and layer tightly: block rows for block-compressed formats, pixel
-    // rows otherwise. The staging buffer holds all levels one after another.
+    // A Vulkan region can copy all array layers of a mip in order. The
+    // staging layout packs those layers together, then aligns the next mip.
+    VkBufferImageCopy copies[32] = {0};
+    if (levels > sizeof copies / sizeof *copies) return -1;
     size_t total = 0;
-    VkBufferImageCopy copies[256]; memset(copies, 0, sizeof copies);
-    if ((size_t)levels * layers > 256) return -1;
-    uint32_t nc = 0;
-    for (uint32_t l = 0; l < levels; l++) for (uint32_t layer = 0; layer < layers; layer++) {
+    size_t offset_alignment = (size_t)bpb * 4;
+    for (uint32_t l = 0; l < levels; l++) {
         uint32_t lw = w >> l, lh = h >> l, ld = depth >> l;
         if (!lw) lw = 1;
         if (!lh) lh = 1;
         if (!ld) ld = 1;
-        uint32_t bx = (lw + (uint32_t)bw - 1) / (uint32_t)bw;
-        uint32_t by = (lh + (uint32_t)bh - 1) / (uint32_t)bh;
-        size_t row = (size_t)bx * (size_t)bpb;
-        copies[nc].bufferOffset = total;
-        copies[nc].imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, l, layer, 1};
-        copies[nc].imageExtent = (VkExtent3D){lw, lh, ld};
-        total += row * by * ld;
-        nc++;
+        size_t bx = (lw + (uint32_t)bw - 1) / (uint32_t)bw;
+        size_t by = (lh + (uint32_t)bh - 1) / (uint32_t)bh;
+        total += (offset_alignment - total % offset_alignment) % offset_alignment;
+        copies[l].bufferOffset = total;
+        copies[l].imageSubresource = (VkImageSubresourceLayers){
+            (e->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT :
+            (e->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT, l, 0, layers};
+        copies[l].imageExtent = (VkExtent3D){lw, lh, ld};
+        total += bx * by * ld * (size_t)bpb * layers;
     }
     if (!total) return -1;
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void *map = NULL;
     if (nx_vk_create_buffer(&g_vk, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &buf, &mem, &map) != 0) return -1;
-    uint8_t *tmp = NULL;
-    nc = 0;
-    for (uint32_t l = 0; l < levels; l++) for (uint32_t layer = 0; layer < layers; layer++) {
-        uint32_t lw = w >> l, lh = h >> l, ld = depth >> l;
-        if (!lw) lw = 1;
-        if (!lh) lh = 1;
-        if (!ld) ld = 1;
-        uint32_t bx = (lw + (uint32_t)bw - 1) / (uint32_t)bw;
-        uint32_t by = (lh + (uint32_t)bh - 1) / (uint32_t)bh;
-        size_t row = (size_t)bx * (size_t)bpb;
-        uint8_t *dst = (uint8_t *)map + copies[nc].bufferOffset;
-        if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) {
-            size_t pitch = l ? row : (t->L.layer_size ? (size_t)(t->L.layer_size / by) : row);
-            if (pitch < row) pitch = row;
-            const uint8_t *src = t->mem + (size_t)layer * t->L.layer_size + nvn_tex_level_offset(&t->d, l);
-            for (uint32_t y = 0; y < by * ld; y++) memcpy(dst + (size_t)y * row, src + (size_t)y * pitch, row);
-        } else {
-            size_t n = row * by * ld;
-            tmp = malloc(n);
-            if (!tmp) { nx_vk_destroy_buffer(&g_vk, buf, mem); return -1; }
-            if (nvn_deswizzle(&t->d, l, layer, t->mem, tmp, row) != 0) {
-                free(tmp); nx_vk_destroy_buffer(&g_vk, buf, mem);
+    for (uint32_t l = 0; l < levels; l++) {
+        VkExtent3D extent = copies[l].imageExtent;
+        size_t bx = (extent.width + (uint32_t)bw - 1) / (uint32_t)bw;
+        size_t by = (extent.height + (uint32_t)bh - 1) / (uint32_t)bh;
+        size_t row = bx * (size_t)bpb;
+        size_t rows = by * extent.depth;
+        uint8_t *dst = (uint8_t *)map + copies[l].bufferOffset;
+        for (uint32_t layer = 0; layer < layers; layer++, dst += row * rows) {
+            if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) {
+                size_t pitch = l ? row : (t->L.layer_size ? (size_t)(t->L.layer_size / by) : row);
+                if (pitch < row) pitch = row;
+                const uint8_t *src = t->mem + (size_t)layer * t->L.layer_size + nvn_tex_level_offset(&t->d, l);
+                for (size_t y = 0; y < rows; y++) memcpy(dst + y * row, src + y * pitch, row);
+            } else if (nvn_deswizzle(&t->d, l, layer, t->mem, dst, row) != 0) {
+                vkUnmapMemory(g_vk.device, mem);
+                nx_vk_destroy_buffer(&g_vk, buf, mem);
                 LOG("[RED] [nvn/vk] cannot deswizzle format %d level %u", t->d.format, l);
                 return -1;
             }
-            memcpy(dst, tmp, n);
-            free(tmp); tmp = NULL;
         }
-        nc++;
     }
     // Inside a submission the upload is recorded after the commands already in
     // the batch (whose layout transitions it must follow); on its own it is a
@@ -1656,7 +2239,7 @@ static int upload_guest_texture_impl(const tex_t *t, tex_ent *e) {
     b.subresourceRange = tex_subresources(e);
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    vkCmdCopyBufferToImage(cb, buf, e->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, nc, copies);
+    vkCmdCopyBufferToImage(cb, buf, e->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, copies);
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
@@ -1669,35 +2252,91 @@ static int upload_guest_texture_impl(const tex_t *t, tex_ent *e) {
         nx_vk_destroy_buffer(&g_vk, buf, mem);
     }
     e->layout = VK_IMAGE_LAYOUT_GENERAL;
-    e->up_valid = 1; e->up_flush = up_flush; e->up_size = (size_t)t->L.size;
+    e->up_valid = 1; e->up_flush = up_flush; e->up_flush_epoch = up_epoch; e->up_size = (size_t)t->L.size;
     return 0;
 }
 
 #include "nvn_vk_draw.inc"
 
 static int g_present_warned;
+static float nx_half_to_float(uint16_t hv) {
+    uint32_t sign = (uint32_t)(hv >> 15) << 31;
+    uint32_t exp = (hv >> 10) & 0x1f;
+    uint32_t frac = hv & 0x3ff;
+    uint32_t bits;
+    if (exp == 0) {
+        if (!frac) return sign ? -0.0f : 0.0f;
+        exp = 1;
+        while (!(frac & 0x400)) { frac <<= 1; exp--; }
+        frac &= 0x3ff;
+        bits = sign | ((exp + 112) << 23) | (frac << 13);
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (frac << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (frac << 13);
+    }
+    float f; memcpy(&f, &bits, sizeof f); return f;
+}
+
 // NX_VK_PRESENT_DUMP=<dir>[:<n>]: write the first n presented frames (default
 // 3) as PPM files, for headless bring-up where no window surface exists. The
-// image is read through mtl_read_texels in the texture's own format; only
-// 8-bit RGBA/BGRA targets are written, and a lower-left window origin flips
-// the rows so the file reads like the screen.
+// Image readback uses the texture's own format; RG8 and depth/float formats
+// are also supported for intermediate-target diagnostics. A lower-left window
+// origin flips the rows so the file reads like the screen.
 static void tex_write_ppm(const tex_t *t, uint32_t index, const char *dir, const char *prefix) {
-    if (t->d.levels > 1 ||
-        (t->d.target != NVN_TEXTURE_TARGET_2D &&
-         !(t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY && t->d.depth == 1))) return;
+    if (t->d.target != NVN_TEXTURE_TARGET_2D &&
+        !(t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY && t->d.depth == 1)) {
+        static int tlogged;
+        if (tlogged < 20) { tlogged++; LOG("[nvn/vk] dump: serial %llx target %d depth %u %ux%u fmt %#x (layer 0 dumped)",
+            (unsigned long long)t->serial, (int)t->d.target, t->d.depth, t->d.width, t->d.height, t->d.format); }
+    }
     int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     uint32_t w = t->d.width, h = t->d.height;
     int packed10 = t->d.format == NVN_FORMAT_RGB10A2 || t->d.format == NVN_FORMAT_RGB10A2SN;
     int r11g11b10 = t->d.format == NVN_FORMAT_R11G11B10F;
-    if ((bpb != 4 && !packed10 && !r11g11b10) || bw != 1 || bh != 1 || !w || !h) {
+    int rg8 = t->d.format == NVN_FORMAT_RG8;
+    int depth16 = t->d.format == NVN_FORMAT_DEPTH16;
+    int float32 = t->d.format == NVN_FORMAT_R32F || t->d.format == NVN_FORMAT_DEPTH32F;
+    int r16f = t->d.format == NVN_FORMAT_R16F;
+    int r8 = t->d.format == NVN_FORMAT_R8;
+    int r16u = t->d.format == NVN_FORMAT_R16;
+    if ((bpb != 4 && !rg8 && !depth16 && !r16f && !r8 && !r16u) || bw != 1 || bh != 1 || !w || !h) {
         static int warned;
         if (!warned++) LOG("[nvn/vk] present dump: format %#x is not an 8-bit colour format; frames are not written", t->d.format);
         return;
     }
-    uint8_t *px = malloc((size_t)w * h * 4);
+    uint8_t *px = malloc((size_t)w * h * bpb);
     if (!px) return;
     NVNcopyRegion all = {0, 0, 0, (int)w, (int)h, 1};
-    mtl_read_texels(t, 0, 0, &all, px, (size_t)w * 4, (size_t)w * h * 4);
+    unsigned dump_layer = 0;
+    { const char *dl = nx_env("NX_VK_DUMP_LAYER"); if (dl && *dl) dump_layer = (unsigned)atoi(dl); }
+    if (nx_env("NX_VK_DUMP_ALL_LAYERS") && *nx_env("NX_VK_DUMP_ALL_LAYERS")) {
+        tex_ent *e = tex_ensure(t);
+        unsigned nl = (e && e->layers > 1) ? e->layers : 1;
+        for (unsigned lay = 0; lay < nl; lay++) {
+            memset(px, 0, (size_t)w * h * bpb);
+            mtl_read_texels(t, 0, lay, &all, px, (size_t)w * bpb, (size_t)w * h * bpb);
+            char lpath[600];
+            snprintf(lpath, sizeof lpath, "%s/%s_%08x_L%u.ppm", dir, prefix, index, lay);
+            FILE *lf = fopen(lpath, "wb");
+            if (!lf) continue;
+            fprintf(lf, "P6\n%u %u\n255\n", w, h);
+            for (uint32_t y = 0; y < h; y++) {
+                const uint8_t *row = px + (size_t)(g_origin_ll ? h - 1 - y : y) * w * bpb;
+                for (uint32_t x = 0; x < w; x++) {
+                    const uint8_t *p = row + (size_t)x * bpb;
+                    uint8_t rgb[3];
+                    if (depth16) { uint16_t v; memcpy(&v, p, 2); rgb[0] = (uint8_t)(v >> 8); rgb[1] = (uint8_t)v; rgb[2] = 0; }
+                    else { rgb[0] = p[0]; rgb[1] = bpb > 1 ? p[1] : p[0]; rgb[2] = bpb > 2 ? p[2] : p[0]; }
+                    fwrite(rgb, 1, 3, lf);
+                }
+            }
+            fclose(lf);
+        }
+        free(px);
+        return;
+    }
+    mtl_read_texels(t, 0, dump_layer, &all, px, (size_t)w * bpb, (size_t)w * h * bpb);
     char path[600];
     snprintf(path, sizeof path, "%s/%s_%08x.ppm", dir, prefix, index);
     FILE *f = fopen(path, "wb");
@@ -1705,9 +2344,9 @@ static void tex_write_ppm(const tex_t *t, uint32_t index, const char *dir, const
     fprintf(f, "P6\n%u %u\n255\n", w, h);
     int bgra = t->d.format == NVN_FORMAT_BGRA8 || t->d.format == NVN_FORMAT_BGRA8_SRGB;
     for (uint32_t y = 0; y < h; y++) {
-        const uint8_t *row = px + (size_t)(g_origin_ll ? h - 1 - y : y) * w * 4;
+        const uint8_t *row = px + (size_t)(g_origin_ll ? h - 1 - y : y) * w * bpb;
         for (uint32_t x = 0; x < w; x++) {
-            const uint8_t *p = row + (size_t)x * 4;
+            const uint8_t *p = row + (size_t)x * bpb;
             uint8_t rgb[3];
             if (packed10) {
                 uint32_t v; memcpy(&v, p, 4);
@@ -1730,6 +2369,30 @@ static void tex_write_ppm(const tex_t *t, uint32_t index, const char *dir, const
                     x = powf(x < 0 ? 0 : x > 1 ? 1 : x, 1.0f / 2.2f);
                     rgb[c] = (uint8_t)(x * 255.0f + 0.5f);
                 }
+            } else if (r8) {
+                rgb[0] = rgb[1] = rgb[2] = p[0];
+            } else if (rg8) {
+                rgb[0] = p[0]; rgb[1] = p[1]; rgb[2] = 0;
+            } else if (depth16) {
+                // Preserve both bytes for depth comparisons: R is the high
+                // byte, G the low byte, and B is zero.
+                uint16_t value; memcpy(&value, p, sizeof value);
+                rgb[0] = (uint8_t)(value >> 8); rgb[1] = (uint8_t)value; rgb[2] = 0;
+            } else if (r16u) {
+                uint16_t hv; memcpy(&hv, p, sizeof hv);
+                uint8_t g8 = (uint8_t)(hv >> 8);
+                rgb[0] = rgb[1] = rgb[2] = g8;
+            } else if (r16f) {
+                uint16_t hv; memcpy(&hv, p, sizeof hv);
+                float value = nx_half_to_float(hv);
+                float x = value > 0 ? value / (1.0f + value) : 0.0f;   // tonemap, as R11G11B10F above
+                uint8_t g8 = (uint8_t)(powf(x, 1.0f / 2.2f) * 255.0f + 0.5f);
+                rgb[0] = rgb[1] = rgb[2] = g8;
+            } else if (float32) {
+                float value; memcpy(&value, p, sizeof value);
+                if (!(value >= 0.0f)) value = 0.0f;
+                if (value > 1.0f) value = 1.0f;
+                rgb[0] = rgb[1] = rgb[2] = (uint8_t)(value * 255.0f + 0.5f);
             } else {
                 rgb[0] = bgra ? p[2] : p[0]; rgb[1] = p[1]; rgb[2] = bgra ? p[0] : p[2];
             }
@@ -1759,6 +2422,68 @@ static void present_dump(const tex_t *t, uint32_t index) {
     }
     if (!on || !limit || every < 1 || (int)index > limit || index % (uint32_t)every) return;
     tex_write_ppm(t, index, dir, "frame");
+}
+
+// NX_VK_DUMP_TEX=<tex_t serial hex>:<dir>[:<present>]: dump that texture
+// (level/layer 0) at the given present (default: the NX_VK_DRAWAT present,
+// else the first). For persistent targets a draw-time dump never keeps.
+static void serial_dump_at_present(void) {
+    static int checked;
+    static uint64_t serial;
+    static char list[256];
+    static char dir[512];
+    static uint64_t at;
+    if (!checked) {
+        checked = 1;
+        const char *e = nx_env("NX_VK_DUMP_TEX");
+        if (!e || !*e) return;
+        const char *colon = strchr(e, ':');
+        if (!colon) return;
+        snprintf(list, sizeof list, "%.*s", (int)(colon - e), e);
+        serial = strtoull(list, NULL, 16);
+        snprintf(dir, sizeof dir, "%s", colon + 1);
+        if (strchr(list, 'x')) {   // optional <fmt hex>: segment before the dir
+            char *p = dir;
+            while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) p++;
+            if (*p == ':' && p > dir) memmove(dir, p + 1, strlen(p));
+        }
+        char *c = strrchr(dir, ':');
+        at = 0;
+        if (c && strchr(c + 1, '/') == NULL) { at = strtoull(c + 1, NULL, 10); *c = 0; }
+        if (!at) at = g_draw_at_enabled ? g_draw_at : 1;
+        LOG("[nvn/vk] dump-tex init: list '%s' serial %llx dir '%s' at %llu", list, (unsigned long long)serial, dir, (unsigned long long)at);
+    }
+    if (!serial && !strchr(list, 'x')) return;
+    if (g_present_count != at) return;
+    if (strchr(list, 'x')) {   // <W>x<H>[:<fmt hex>] form: first live ent matching
+        unsigned w, h;
+        if (sscanf(list, "%ux%u", &w, &h) == 2) {
+            int hits = 0;
+            for (int i = 0; i < g_ntex; i++) {
+                tex_ent *cand = tex_at(i);
+                if (cand->live && cand->t.d.width == w && cand->t.d.height == h) {
+                    LOG("[nvn/vk] dump-tex: size match serial %llx fmt %#x target %d pins %u finalized %d", (unsigned long long)cand->serial, cand->t.d.format, cand->t.d.target, cand->pins, cand->finalized);
+                    tex_write_ppm(&cand->t, (uint32_t)cand->serial, dir, "tex");
+                    if (++hits >= 16) break;
+                }
+            }
+            if (!hits) LOG("[nvn/vk] dump-tex: no live %ux%u ent", w, h);
+        }
+        return;
+    }
+    for (char *p = list;;) {
+        uint64_t s = strtoull(p, &p, 16);
+        tex_ent *e2 = tex_find(s);
+        if (!e2) LOG("[nvn/vk] dump-tex: serial %llx not found", (unsigned long long)s);
+        else {
+            LOG("[nvn/vk] dump-tex: serial %llx target %d depth %u levels %u %ux%u fmt %#x",
+                (unsigned long long)s, (int)e2->t.d.target, e2->t.d.depth, e2->t.d.levels,
+                e2->t.d.width, e2->t.d.height, e2->t.d.format);
+            tex_write_ppm(&e2->t, (uint32_t)g_present_count, dir, "tex");
+        }
+        if (*p != ',') break;
+        p++;
+    }
 }
 
 // A dump of one texture by its serial, asked for from the draw block: the
@@ -1792,12 +2517,16 @@ static uint64_t mtl_present_locked(const tex_t *t, double period_s, const int cr
     }
 
     uint64_t p1 = prof_start();
-    if (tex_stale(e, t) && upload_guest_texture(t, e) != 0) return g_present_count;
+    if (tex_stale(e, t)) {
+        if (compute_write_overlaps((uintptr_t)t->mem, t->L.size)) sub_flush();
+        if (upload_guest_texture(t, e) != 0) return g_present_count;
+    }
     if (g_debug)
         LOG("[nvn/vk] present: serial %llu %ux%u fmt %d level %u layer %u", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.levels, t->d.target);
+    serial_dump_at_present();
     present_dump(t, g_present_count);
     uint64_t p2 = prof_start();
-    int r = nx_vk_present_image(&g_vk, e->img, e->layout, t->d.width ? t->d.width : 1, t->d.height ? t->d.height : 1, crop, g_origin_ll, copy);
+    int r = nx_vk_present_image(&g_vk, e->img, e->fmt, e->layout, t->d.width ? t->d.width : 1, t->d.height ? t->d.height : 1, crop, g_origin_ll, copy);
     if (g_profile)
         LOG("[nvn/vk] present: gpu wait %.2f ms, present %.2f ms", (double)(p1 - p0) / 1e6, (double)(nx_monotonic_ns() - p2) / 1e6);
     if (r == 1) {
@@ -1844,8 +2573,26 @@ void mtl_exec(const uint8_t *p) {
         case OP_SIGNAL_EVENT: { volatile uint32_t *v; uint32_t m, x; memcpy(&v, a, 8); memcpy(&m, a + 8, 4); memcpy(&x, a + 12, 4); mtl_sub_event(v, m, x); break; }
         case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, a + 8, 8); memcpy(&n, a + 16, 8); mtl_sub_copy(s_, d, n); break; }
         case OP_CLEAR_BUF: { uint64_t d; uint32_t v; memcpy(&d, a, 8); memcpy(&v, a + 8, 4); mtl_sub_fill(d, *(uint64_t *)(a + 16), v); break; }
-        case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, a + 8, 8); if (d && n) memcpy((void *)(uintptr_t)d, a + 16, n); break; }
+        case OP_UPDATE_UB: {
+            uint64_t d, n;
+            memcpy(&d, a, 8);
+            memcpy(&n, a + 8, 8);
+            if (compute_write_overlaps(d, n)) sub_flush();
+            if (d && n) {
+                staging_cache_invalidate_range(d, n);
+                memcpy((void *)(uintptr_t)d, a + 16, n);
+            }
+            break;
+        }
         case OP_SET_RT: {
+            static uint64_t early_submit_frame = UINT64_MAX;
+            // Start the GPU once a long frame has recorded a complete
+            // prefix. Keep particle producers with their vertex reads.
+            if (g_sub_ops >= 1000 && early_submit_frame != g_present_count &&
+                !g_compute_write_count && !g_submitted_compute_batches) {
+                early_submit_frame = g_present_count;
+                sub_submit();
+            }
             p_set_rt rt; memcpy(&rt, a, sizeof rt);
             for (int i = 0; i < rt.n && i < 8; i++) if (rt.color[i]) {
                 memcpy(&g_rt_color_copy[i], rt.color[i], sizeof g_rt_color_copy[i]);
@@ -1868,13 +2615,27 @@ void mtl_exec(const uint8_t *p) {
             }
             break;
         }
-        case OP_BIND_VATTR: { const p_bind_vattr *b = (const p_bind_vattr *)a; if (b->n > 0 && b->first >= 0 && b->first + b->n <= 32) { memcpy(&g_st.attr[b->first], b->st, (size_t)b->n * sizeof b->st[0]); g_st.nattr = b->first + b->n; } break; }
-        case OP_BIND_VSTREAM: { const p_bind_vstream *b = (const p_bind_vstream *)a; if (b->n > 0 && b->first >= 0 && b->first + b->n <= 16) { memcpy(&g_st.stream[b->first], b->st, (size_t)b->n * sizeof b->st[0]); g_st.nstream = b->first + b->n; } break; }
+        case OP_BIND_VATTR: { const p_bind_vattr *b = (const p_bind_vattr *)a; if (b->n > 0 && b->first >= 0 && b->first + b->n <= 32) { memcpy(&g_st.attr[b->first], b->st, (size_t)b->n * sizeof b->st[0]); g_st.nattr = b->first + b->n; g_state_dirty = 1; } break; }
+        case OP_BIND_VSTREAM: { const p_bind_vstream *b = (const p_bind_vstream *)a; if (b->n > 0 && b->first >= 0 && b->first + b->n <= 16) { memcpy(&g_st.stream[b->first], b->st, (size_t)b->n * sizeof b->st[0]); g_st.nstream = b->first + b->n; g_state_dirty = 1; } break; }
         case OP_BIND_VBUF: { p_bind_vbuf tmp; const p_bind_vbuf *b = vbuf_rec(h.op, a, &tmp); if (b->n > 0 && b->first >= 0 && b->first + b->n <= 16) { memcpy(&g_st.vbuf[b->first], b->r, (size_t)b->n * sizeof b->r[0]); g_vbuf_addr = b->r[0].address; g_vbuf_size = b->r[0].size; } break; }
         case OP_BIND_VBUF1: { p_bind_vbuf tmp; const p_bind_vbuf *b = vbuf_rec(h.op, a, &tmp); if (b->n > 0 && b->first >= 0 && b->first + b->n <= 16) { memcpy(&g_st.vbuf[b->first], b->r, (size_t)b->n * sizeof b->r[0]); g_vbuf_addr = b->r[0].address; g_vbuf_size = b->r[0].size; } break; }
         case OP_BIND_UBO: case OP_BIND_UBO_SMALL: { p_bind_buf tmp; const p_bind_buf *b = bind_buf_rec(h.op, a, &tmp); if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) { g_st.ubo[b->stage][b->index] = *b; g_st.ubo_set[b->stage] |= (uint16_t)(1u << b->index); } break; }
         case OP_BIND_SSBO: { const p_bind_buf *b = (const p_bind_buf *)a; if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) g_st.ssbo[b->stage][b->index] = *b; break; }
-        case OP_BIND_TEX: case OP_BIND_TEX1: { p_bind_handles tmp; const p_bind_handles *b = bind_rec(h.op, a, &tmp); if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n > 0 && b->first + b->n <= 256) memcpy(&g_st.tex[b->stage][b->first], b->h, (size_t)b->n * 8); break; }
+        case OP_BIND_TEX: case OP_BIND_TEX1: {
+            p_bind_handles tmp;
+            const p_bind_handles *b = bind_rec(h.op, a, &tmp);
+            if (b->stage < 0 || b->stage >= 6 || b->first < 0 || b->first >= 256 ||
+                b->n <= 0 || b->n > 32 || b->n > 256 - b->first) break;
+            size_t bytes = (size_t)b->n * sizeof b->h[0];
+            const void *handles = b->h;
+            // Command lists can be reused after the engine changes the handles.
+            if (b->defer && b->src && b->src <= UINT64_MAX - bytes && nvn_host_readable(b->src, bytes)) {
+                if (compute_write_overlaps(b->src, bytes)) sub_flush();
+                handles = (const void *)(uintptr_t)b->src;
+            }
+            memcpy(&g_st.tex[b->stage][b->first], handles, bytes);
+            break;
+        }
         case OP_BIND_SAMP: { const p_bind_handles *b = (const p_bind_handles *)a; if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n > 0 && b->first + b->n <= 128) memcpy(&g_st.samp[b->stage][b->first], b->h, (size_t)b->n * 8); break; }
         case OP_BIND_IMG: { const p_bind_handles *b = (const p_bind_handles *)a; if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n > 0 && b->first + b->n <= 32) memcpy(&g_st.img[b->stage][b->first], b->h, (size_t)b->n * 8); break; }
         case OP_VIEWPORTS: { const p_viewports *b = (const p_viewports *)a; for (int i = 0; i < b->n && b->first + i < 16; i++) memcpy(g_st.vp[b->first + i], b->v[i], 16); g_st.has_vp = b->n > 0; break; }
@@ -1886,26 +2647,26 @@ void mtl_exec(const uint8_t *p) {
             memcpy(&g_st.vp_sw[b->first], b->sw, 4 * (size_t)b->n);
             break;
         }
-        case OP_LINE_WIDTH: g_st.line_width = ((const p_line_width *)a)->w; break;
+        case OP_LINE_WIDTH: g_st.line_width = ((const p_line_width *)a)->w; g_state_dirty = 1; break;
         case OP_SCISSOR: { const p_scissor *b = (const p_scissor *)a; g_st.sc_x = b->x; g_st.sc_y = b->y; g_st.sc_w = b->w; g_st.sc_h = b->h; g_st.has_scissor = 1; break; }
         case OP_DEPTH_RANGE: { const p_depth_range *b = (const p_depth_range *)a; g_st.dr[0] = b->n; g_st.dr[1] = b->f; break; }
-        case OP_DEPTH_CLAMP: g_st.depth_clamp = ((const p_depth_clamp *)a)->on; break;
-        case OP_PATCH_SIZE: g_st.patch_size = ((const p_patch_size *)a)->n; break;
-        case OP_RAST_DISCARD: g_st.rast_discard = ((const p_rast_discard *)a)->on; break;
+        case OP_DEPTH_CLAMP: g_st.depth_clamp = ((const p_depth_clamp *)a)->on; g_state_dirty = 1; break;
+        case OP_PATCH_SIZE: g_st.patch_size = ((const p_patch_size *)a)->n; g_state_dirty = 1; break;
+        case OP_RAST_DISCARD: g_st.rast_discard = ((const p_rast_discard *)a)->on; g_state_dirty = 1; break;
         case OP_STENCIL: {
             const p_stencil *b = (const p_stencil *)a;
             for (int f = 0; f < 2; f++) if (b->face & (1 << f)) {
-                if (b->which == 0) g_st.st_vmask[f] = (uint32_t)b->value_mask;
-                else if (b->which == 1) g_st.st_wmask[f] = (uint32_t)b->mask;
+                if (b->which == 0) { g_st.st_vmask[f] = (uint32_t)b->value_mask; g_state_dirty = 1; }
+                else if (b->which == 1) { g_st.st_wmask[f] = (uint32_t)b->mask; g_state_dirty = 1; }
                 else g_st.st_ref[f] = (uint32_t)b->ref;
             }
             break;
         }
-        case OP_PRIM_RESTART: g_st.restart = *(const p_prim_restart *)a; break;
-        case OP_POLY_OFFSET: { const p_poly_offset *b = (const p_poly_offset *)a; g_st.po = *b; g_st.has_po = 1; break; }
-        case OP_BLEND_COLOR: memcpy(g_st.blend_color, ((const p_blend_color *)a)->rgba, 16); break;
-        case OP_ALPHA_REF: g_st.alpha_ref = ((const p_alpha_ref *)a)->ref; break;
-        case OP_PUSH_CONST: { const p_push_const *b = (const p_push_const *)a; if (b->size <= DMSH_PUSH_SIZE * DMSH_PUSH_BLOCKS && b->offset + b->size <= DMSH_PUSH_SIZE * DMSH_PUSH_BLOCKS) memcpy(g_st.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); break; }
+        case OP_PRIM_RESTART: g_st.restart = *(const p_prim_restart *)a; g_state_dirty = 1; break;
+        case OP_POLY_OFFSET: { const p_poly_offset *b = (const p_poly_offset *)a; g_st.po = *b; g_st.has_po = 1; g_state_dirty = 1; break; }
+        case OP_BLEND_COLOR: memcpy(g_st.blend_color, ((const p_blend_color *)a)->rgba, 16); g_state_dirty = 1; break;
+        case OP_ALPHA_REF: g_st.alpha_ref = ((const p_alpha_ref *)a)->ref; g_state_dirty = 1; break;
+        case OP_PUSH_CONST: { const p_push_const *b = (const p_push_const *)a; if (b->size <= DMSH_PUSH_SIZE * DMSH_PUSH_BLOCKS && b->offset + b->size <= DMSH_PUSH_SIZE * DMSH_PUSH_BLOCKS) { memcpy(g_st.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); if (!b->compute) g_push_dirty = 1; } break; }
         case OP_BIND_STATE: {
             const p_bind_state *b = (const p_bind_state *)a;
             switch (b->kind) {
@@ -1916,6 +2677,7 @@ void mtl_exec(const uint8_t *p) {
             case 4: if (h.size - 8 >= 4 + sizeof(poly_st)) memcpy(&g_st.poly, b->bytes, sizeof g_st.poly); break;
             case 5: if (h.size - 8 >= 4 + sizeof(ds_st)) memcpy(&g_st.ds, b->bytes, sizeof g_st.ds); break;
             }
+            g_state_dirty = 1;
             break;
         }
         case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_logical_fence + 1; s->fenced = 1; break; }
@@ -1977,6 +2739,10 @@ void mtl_exec(const uint8_t *p) {
             float depth = c->depth;
             if (!(depth >= 0.0f)) depth = 0.0f;
             else if (depth > 1.0f) depth = 1.0f;
+            if (g_draw_at_enabled && g_draw_at == g_present_count)
+                LOG("[nvn/vk] clear-ds serial %llx ent %d img %p layers %u fmt %#x depth %.9g dmask %u smask %#x base_layer %u layers %u mip %u rect %lld,%lld %lldx%lld scissor %d texdepth %u",
+                    (unsigned long long)g_rt.depth->serial, e->index, (void*)e->img, e->layers, g_rt.depth->d.format, depth, c->depth_mask, stencil_mask,
+                    base_layer, layer_count, mip, (long long)x0, (long long)y0, (long long)(x1 - x0), (long long)(y1 - y0), g_st.has_scissor, g_rt.depth->d.depth);
             VkClearDepthStencilValue v = {depth, (uint32_t)c->stencil & 0xff};
             VkImageSubresourceRange range = {clear_aspects, mip, 1, base_layer, layer_count};
             int is_3d = g_rt.depth->d.target == NVN_TEXTURE_TARGET_3D;

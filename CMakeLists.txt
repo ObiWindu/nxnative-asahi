@@ -160,6 +160,7 @@ add_library(nxnative_nvn STATIC
   dm/gfx/nvn/nvn_capture.c
   dm/gfx/tex/nvn_deswizzle.c
   src/graphics/nvn/nvn_vk.c
+  src/graphics/nvn/nx_sampler.c
   src/graphics/nvn/nvn_thunks_linux.S
   src/graphics/nvn/nvn_entry_linux.S
 )

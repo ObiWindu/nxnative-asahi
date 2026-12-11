@@ -23,10 +23,12 @@ enum {
     SPV_OP_TYPE_INT = 21, SPV_OP_TYPE_FLOAT = 22, SPV_OP_TYPE_VECTOR = 23,
     SPV_OP_TYPE_POINTER = 32, SPV_OP_CONSTANT = 43, SPV_OP_FUNCTION = 54,
     SPV_OP_FUNCTION_END = 56, SPV_OP_VARIABLE = 59, SPV_OP_LOAD = 61,
-    SPV_OP_STORE = 62, SPV_OP_ACCESS_CHAIN = 65, SPV_OP_FMUL = 133,
+    SPV_OP_STORE = 62, SPV_OP_ACCESS_CHAIN = 65,     SPV_OP_FMUL = 133,
     SPV_OP_FADD = 129, SPV_OP_EMIT_VERTEX = 218, SPV_OP_EMIT_STREAM_VERTEX = 220,
     SPV_OP_RETURN = 253, SPV_OP_DECORATE = 71,
     SPV_OP_MEMBER_DECORATE = 72,
+    SPV_OP_TYPE_BOOL = 20, SPV_OP_SELECT = 169,
+    SPV_OP_FORD_LESS_THAN = 184, SPV_OP_FORD_GREATER_THAN = 186,
     SPV_DEC_BLOCK = 2, SPV_DEC_BUILTIN = 11,
     SPV_STORAGE_OUTPUT = 3
 };
@@ -52,7 +54,7 @@ static void op(words *b, uint32_t opcode, const uint32_t *args, size_t n) {
 // A parsed type/constant lookup result.
 typedef struct {
     uint32_t struct_id, member, vec4_type, float_type, var_id, var_ptr_type;
-    uint32_t ptr_vec4, ptr_float, uint_type, c0, c2, c3, c_half;
+    uint32_t ptr_vec4, ptr_float, uint_type, c0, c2, c3, c_half, bool_type, c_zero;
     uint32_t entry;
     int standalone;
     uint32_t exec_model;   // Vertex, TessellationEvaluation or Geometry
@@ -175,17 +177,26 @@ static int scan(const uint32_t *w, size_t n, found *f) {
     f->c2 = find_constant(w, n, f->uint_type, 2);
     f->c3 = find_constant(w, n, f->uint_type, 3);
     f->c_half = find_constant(w, n, f->float_type, 0x3f000000u);
+    f->c_zero = find_constant(w, n, f->float_type, 0);
+    for (size_t i = 5; i < n;) {
+        uint32_t wc = w[i] >> 16, o = w[i] & 0xffff;
+        if (!wc || i + wc > n) break;
+        if (o == SPV_OP_TYPE_BOOL && wc >= 2) { f->bool_type = w[i + 1]; break; }
+        i += wc;
+    }
     return 0;
 }
 
 typedef struct { uint32_t pz, z; } pos_rewrite;
 
-// Emit z' = z/2 + w/2 into the position output. Returns the pointer and the
+// Emit z' = z/2 + w/2 (convert) clamped to [0, w] (clamp: lo and hi follow
+// the sign of w) into the position output. Returns the pointer and the
 // original z so a geometry stage can restore them after EmitVertex.
 static void emit_position_rewrite(words *out, const found *f, uint32_t *next,
                                   uint32_t ptr_vec4, uint32_t ptr_float, uint32_t float_type,
                                   uint32_t c0, uint32_t c2, uint32_t c3, uint32_t c_half,
-                                  pos_rewrite *r) {
+                                  uint32_t bool_type, uint32_t c_zero,
+                                  int convert, int clamp, pos_rewrite *r) {
     uint32_t pvec = 0, pz, pw, z, wv, zh, wh, zn;
     uint32_t a[8];
     if (!f->standalone) {
@@ -205,21 +216,26 @@ static void emit_position_rewrite(words *out, const found *f, uint32_t *next,
     wv = (*next)++;
     a[0] = float_type; a[1] = wv; a[2] = pw;
     op(out, SPV_OP_LOAD, a, 3);
-    zh = (*next)++;
-    a[0] = float_type; a[1] = zh; a[2] = z; a[3] = c_half;
-    op(out, SPV_OP_FMUL, a, 4);
-    wh = (*next)++;
-    a[0] = float_type; a[1] = wh; a[2] = wv; a[3] = c_half;
-    op(out, SPV_OP_FMUL, a, 4);
-    zn = (*next)++;
-    a[0] = float_type; a[1] = zn; a[2] = zh; a[3] = wh;
-    op(out, SPV_OP_FADD, a, 4);
+    if (convert) {
+        zh = (*next)++;
+        a[0] = float_type; a[1] = zh; a[2] = z; a[3] = c_half;
+        op(out, SPV_OP_FMUL, a, 4);
+        wh = (*next)++;
+        a[0] = float_type; a[1] = wh; a[2] = wv; a[3] = c_half;
+        op(out, SPV_OP_FMUL, a, 4);
+        zn = (*next)++;
+        a[0] = float_type; a[1] = zn; a[2] = zh; a[3] = wh;
+        op(out, SPV_OP_FADD, a, 4);
+    } else {
+        zn = z;
+    }
+    (void)clamp; (void)bool_type; (void)c_zero;
     a[0] = pz; a[1] = zn;
     op(out, SPV_OP_STORE, a, 2);
     r->pz = pz; r->z = z;
 }
 
-int nvn_spv_depth_gl(nvn_shader *s) {
+static int depth_rewrite(nvn_shader *s, int convert, int clamp) {
     if (!s || !s->spv || s->spv_words < 6) return -1;
     const uint32_t *w = s->spv; size_t n = s->spv_words;
     if (w[0] != 0x07230203u) return -1;
@@ -228,16 +244,20 @@ int nvn_spv_depth_gl(nvn_shader *s) {
     uint32_t next = w[3];
     uint32_t ptr_vec4 = f.ptr_vec4, ptr_float = f.ptr_float;
     uint32_t c0 = f.c0, c2 = f.c2, c3 = f.c3, chalf = f.c_half;
+    uint32_t bool_type = f.bool_type, czero = f.c_zero;
     int need_ptr_vec4 = 0, need_ptr_float = 0;
     if (!ptr_vec4) { ptr_vec4 = next++; need_ptr_vec4 = 1; }
     if (!ptr_float) { ptr_float = next++; need_ptr_float = 1; }
     if (!c0) { c0 = next++; }
     if (!c2) { c2 = next++; }
     if (!c3) { c3 = next++; }
-    if (!chalf) { chalf = next++; }
+    if (!chalf && (convert || clamp)) { chalf = next++; }
+    if (!bool_type && clamp) { bool_type = next++; }
+    if (!czero && clamp) { czero = next++; }
     uint32_t uint_type = f.uint_type ? f.uint_type : next++;
     uint32_t float_type = f.float_type ? f.float_type : next++;
     int need_uint = !f.uint_type, need_float = !f.float_type;
+    int need_bool = clamp && !f.bool_type;
 
     words out = {0};
     if (push(&out, w, 5) != 0) return -1;
@@ -250,10 +270,12 @@ int nvn_spv_depth_gl(nvn_shader *s) {
             uint32_t a[5];
             if (need_uint) { a[0] = uint_type; a[1] = 32; a[2] = 0; op(&out, SPV_OP_TYPE_INT, a, 3); }
             if (need_float) { a[0] = float_type; a[1] = 32; op(&out, SPV_OP_TYPE_FLOAT, a, 2); }
+            if (need_bool) { a[0] = bool_type; op(&out, SPV_OP_TYPE_BOOL, a, 1); }
             if (!f.c0) { a[0] = uint_type; a[1] = c0; a[2] = 0; op(&out, SPV_OP_CONSTANT, a, 3); }
             if (!f.c2) { a[0] = uint_type; a[1] = c2; a[2] = 2; op(&out, SPV_OP_CONSTANT, a, 3); }
             if (!f.c3) { a[0] = uint_type; a[1] = c3; a[2] = 3; op(&out, SPV_OP_CONSTANT, a, 3); }
-            if (!f.c_half) { a[0] = float_type; a[1] = chalf; a[2] = 0x3f000000u; op(&out, SPV_OP_CONSTANT, a, 3); }
+            if (!f.c_half && chalf) { a[0] = float_type; a[1] = chalf; a[2] = 0x3f000000u; op(&out, SPV_OP_CONSTANT, a, 3); }
+            if (!f.c_zero && czero) { a[0] = float_type; a[1] = czero; a[2] = 0; op(&out, SPV_OP_CONSTANT, a, 3); }
             if (need_ptr_vec4) { a[0] = ptr_vec4; a[1] = SPV_STORAGE_OUTPUT; a[2] = f.vec4_type; op(&out, SPV_OP_TYPE_POINTER, a, 3); }
             if (need_ptr_float) { a[0] = ptr_float; a[1] = SPV_STORAGE_OUTPUT; a[2] = float_type; op(&out, SPV_OP_TYPE_POINTER, a, 3); }
         }
@@ -264,7 +286,7 @@ int nvn_spv_depth_gl(nvn_shader *s) {
                                  : (o == SPV_OP_RETURN));
         if (rewrite_here) {
             pos_rewrite r;
-            emit_position_rewrite(&out, &f, &next, ptr_vec4, ptr_float, float_type, c0, c2, c3, chalf, &r);
+            emit_position_rewrite(&out, &f, &next, ptr_vec4, ptr_float, float_type, c0, c2, c3, chalf, bool_type, czero, convert, clamp, &r);
             injected = 1;
             if (f.exec_model == 3) {
                 // The position is consumed by EmitVertex, not at return. Put
@@ -287,3 +309,10 @@ int nvn_spv_depth_gl(nvn_shader *s) {
     s->spv_words = out.n;
     return 0;
 }
+
+int nvn_spv_depth_gl(nvn_shader *s) { return depth_rewrite(s, 1, 0); }
+
+// The depth_gl conversion (when convert) plus a per-vertex clamp of the
+// result to [0, w] (ordered by w's sign): NVN's depth-clamp mode, whose
+// Vulkan-native equivalent clamps whole fragments to depth 0 on this driver.
+int nvn_spv_depth_gl_clamp(nvn_shader *s, int convert) { return depth_rewrite(s, convert, 1); }

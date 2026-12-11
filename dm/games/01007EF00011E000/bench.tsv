@@ -3,3 +3,4 @@
 zora-pan	20:A*4/4,55:RRight~5,62:LUp~4,68:RLeft~5,75:LUp~3,80:RRight~3	45	55	a save in Zora's Domain: standing 10 s, then the camera turns right, Link walks, the camera turns left, he walks again, the camera turns right
 zora-stand	20:A*4/4	45	55	the same save, standing still
 probe	20:A*4/4	25	45	title screen to the save's scene, standing still: for finding the load time (screenshots)
+resurrection-controls	6:B,8:B,10:Up*4/0.4,14:A,18:A,22:A,26:A,32:B,44:LUp~4,51:RRight~4,58:LDown~3	42	23	continue from the first controllable autosave in the Shrine of Resurrection on Switch 1.5.0 with both DLCs, then move and turn the camera

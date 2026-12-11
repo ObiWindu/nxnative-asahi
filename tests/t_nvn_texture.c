@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 extern void *dm_nvn_test_lookup(const char *name);
+extern void mtl_stats(uint64_t *passes, uint64_t *draws);
 void mtl_read_texels(const void *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img);
 #define NVNF(name) ((NVNT_##name)dm_nvn_test_lookup(#name))
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); g_fail++; } else { printf("ok: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -152,13 +153,21 @@ int main(void) {
     NVNF(nvnCommandBufferSetTexturePool)(&cb, &tpool);
     NVNF(nvnCommandBufferSetSamplerPool)(&cb, &spool);
     NVNF(nvnCommandBufferBeginRecording)(&cb);
-    const NVNtexture *color[1] = {&tex};
-    NVNF(nvnCommandBufferSetRenderTargets)(&cb, 1, color, NULL, NULL, NULL);
+    const NVNtexture *color[2] = {&tex, &tex};
+    NVNchannelMaskState color_mask;
+    NVNF(nvnChannelMaskStateSetDefaults)(&color_mask);
+    NVNF(nvnChannelMaskStateSetChannelMask)(&color_mask, 1, 0, 0, 0, 0);
+    NVNF(nvnCommandBufferBindChannelMaskState)(&cb, &color_mask);
+    NVNF(nvnCommandBufferSetRenderTargets)(&cb, 2, color, NULL, NULL, NULL);
     float blue[4] = {0, 0, 1, 1};
     NVNF(nvnCommandBufferClearColor)(&cb, 0, blue, 0xf);
     NVNF(nvnCommandBufferBindProgram)(&cb, &prog, 3);
     NVNF(nvnCommandBufferBindUniformBuffer)(&cb, NVN_SHADER_STAGE_FRAGMENT, 1, (NVNbufferAddress)(uintptr_t)tint, 32);
-    for (int i = 0; i < ARRAY_TEX_COUNT; i++)
+    typedef void (*bind_deferred_fn)(NVNcommandBuffer *, NVNshaderStage, int, int, const NVNtextureHandle *);
+    bind_deferred_fn bind_deferred = (bind_deferred_fn)dm_nvn_test_lookup("nvnCommandBufferBindTexturesDeferred");
+    NVNtextureHandle deferred = (NVNtextureHandle)(17 | (1 << 20));
+    bind_deferred(&cb, NVN_SHADER_STAGE_FRAGMENT, 0, 1, &deferred);
+    for (int i = 1; i < ARRAY_TEX_COUNT; i++)
         NVNF(nvnCommandBufferBindTexture)(&cb, NVN_SHADER_STAGE_FRAGMENT, i, (NVNtextureHandle)((i + 1) | (1 << 20)));
     NVNvertexAttribState va;
     NVNF(nvnVertexAttribStateSetDefaults)(&va);
@@ -177,6 +186,7 @@ int main(void) {
     NVNF(nvnCommandBufferBindUniformBuffer)(&cb, NVN_SHADER_STAGE_FRAGMENT, 1, (NVNbufferAddress)(uintptr_t)second_tint, 32);
     NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
     NVNcommandHandle h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    deferred = (NVNtextureHandle)(1 | (1 << 20));
     NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
     NVNF(nvnQueueFinish)(&q);
 
@@ -191,6 +201,199 @@ int main(void) {
           "the first draw samples both array textures with blue tint: %u %u %u", left[0], left[1], left[2]);
     CHECK(right[0] > 170 && right[0] < 210 && right[1] > 40 && right[1] < 100 && right[2] < 20,
           "the second draw uses its own uniform offset and red tint: %u %u %u", right[0], right[1], right[2]);
+    // Rendering into a sampled target uses one snapshot until the next
+    // barrier. The shader halves blue each time it gets fresh source pixels.
+    NVNF(nvnTexturePoolRegisterTexture)(&tpool, 18, &tex, NULL);
+    memset(tint, 0, 4 * sizeof *tint);
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferSetTexturePool)(&cb, &tpool);
+    NVNF(nvnCommandBufferSetSamplerPool)(&cb, &spool);
+    NVNF(nvnCommandBufferSetRenderTargets)(&cb, 1, color, NULL, NULL, NULL);
+    NVNF(nvnCommandBufferSetScissor)(&cb, 0, 0, 64, 64);
+    NVNF(nvnCommandBufferClearColor)(&cb, 0, blue, 0xf);
+    NVNF(nvnCommandBufferBindUniformBuffer)(&cb, NVN_SHADER_STAGE_FRAGMENT, 1, (NVNbufferAddress)(uintptr_t)tint, 32);
+    NVNtextureHandle feedback = (NVNtextureHandle)(18 | (1 << 20));
+    NVNF(nvnCommandBufferBindTexture)(&cb, NVN_SHADER_STAGE_FRAGMENT, 0, feedback);
+    NVNF(nvnCommandBufferBindTexture)(&cb, NVN_SHADER_STAGE_FRAGMENT, 16, feedback);
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNF(nvnCommandBufferBarrier)(&cb, NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNcommandHandle feedback_h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    uint64_t feedback_before, feedback_after;
+    mtl_stats(&feedback_before, NULL);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &feedback_h);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_stats(&feedback_after, NULL);
+    mtl_read_texels(&tex, 0, 0, &all, px, 64 * 4, 64 * 4);
+    const uint8_t *center = px + (32 * 64 + 32) * 4;
+    CHECK(center[0] == 0 && center[1] == 0 && center[2] == 64 && center[3] == 255,
+          "feedback reads the cleared color and refreshes only at the barrier: %u %u %u %u",
+          center[0], center[1], center[2], center[3]);
+    CHECK(feedback_after == feedback_before + 2, "same-barrier feedback draws share a render pass");
+
+    const char *split_source =
+        "#version 450\n"
+        "layout(set=0,binding=1) uniform texture2DArray img;\n"
+        "layout(set=0,binding=2) uniform sampler smp;\n"
+        "layout(location=0) out vec4 color;\n"
+        "void main(){ color=texture(sampler2DArray(img,smp),vec3(0.5,0.5,0.0)); }\n";
+    const char *split_key = "0f825ad6733bf669";
+    uint8_t *split_spv = NULL;
+    size_t split_size = 0;
+    if (compile_shader(lib, split_source, 1, "split.frag", &split_spv, &split_size)) return 1;
+    snprintf(path, sizeof path, "%s/%s_b.spv", dir, split_key);
+    if (put(path, split_spv, split_size)) return 1;
+    free(split_spv);
+    snprintf(path, sizeof path, "%s/%s_b.json", dir, split_key);
+    const char *split_json = "{\"stage\":\"ps\",\"entry\":\"main\",\"bindings\":["
+        "{\"arg_id\":1,\"kind\":\"tex\",\"reg\":0},"
+        "{\"arg_id\":2,\"kind\":\"samp_tex\",\"reg\":1}],\"raster\":{\"colors\":[0]}}";
+    if (put(path, split_json, strlen(split_json))) return 1;
+    static uint8_t split_ctl[0x880] = {4};
+    NVNprogram split_prog;
+    NVNshaderData split_sd[2] = {{0, ctl_vs}, {0, split_ctl}};
+    CHECK(NVNF(nvnProgramInitialize)(&split_prog, &dev) == 1, "split descriptor program initializes");
+    CHECK(NVNF(nvnProgramSetShaders)(&split_prog, 2, split_sd) == 1, "split descriptor program loads");
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferClearColor)(&cb, 0, blue, 0xf);
+    NVNF(nvnCommandBufferBindProgram)(&cb, &split_prog, 3);
+    // Slot 1 supplies the sampler. Its texture ID has never been registered.
+    NVNF(nvnCommandBufferBindTexture)(&cb, NVN_SHADER_STAGE_FRAGMENT, 0, 1);
+    NVNF(nvnCommandBufferBindTexture)(&cb, NVN_SHADER_STAGE_FRAGMENT, 1, 31 | (1 << 20));
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNcommandHandle split_h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &split_h);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_read_texels(&tex, 0, 0, &all, px, 64 * 4, 64 * 4);
+    CHECK(center[0] == 255 && center[1] == 0 && center[2] == 0 && center[3] == 255,
+          "a split sampler uses only its own handle component: %u %u %u %u",
+          center[0], center[1], center[2], center[3]);
+
+    // A compute-style block encoder writes 64-bit BC4 blocks as RGBA16UI
+    // texels through a 2D view of one slice of a 3D texture.
+    const char *blocks_source =
+        "#version 450\n"
+        "layout(location=0) out uvec4 block;\n"
+        "void main(){ block=uvec4(0x2222,0x4444,0x6666,0x8888); }\n";
+    const char *blocks_key = "4764cc257d24a328";
+    uint8_t *blocks_spv = NULL;
+    size_t blocks_size = 0;
+    if (compile_shader(lib, blocks_source, 1, "blocks.frag", &blocks_spv, &blocks_size)) return 1;
+    snprintf(path, sizeof path, "%s/%s_b.spv", dir, blocks_key);
+    if (put(path, blocks_spv, blocks_size)) return 1;
+    free(blocks_spv);
+    snprintf(path, sizeof path, "%s/%s_b.json", dir, blocks_key);
+    const char *blocks_json = "{\"stage\":\"ps\",\"entry\":\"main\",\"bindings\":[],\"raster\":{\"colors\":[0]}}\n";
+    if (put(path, blocks_json, strlen(blocks_json))) return 1;
+
+    NVNtexture volume = {0};
+    NVNF(nvnTextureBuilderSetDefaults)(&tb);
+    NVNF(nvnTextureBuilderSetDevice)(&tb, &dev);
+    NVNF(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_3D);
+    NVNF(nvnTextureBuilderSetSize3D)(&tb, 8, 8, 2);
+    NVNF(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGTC1_UNORM);
+    NVNF(nvnTextureBuilderSetStorage)(&tb, &pool, 0x90000);
+    CHECK(NVNF(nvnTextureInitialize)(&volume, &tb) == 1, "BC4 volume initializes");
+    NVNtextureView block_view;
+    NVNF(nvnTextureViewSetDefaults)(&block_view);
+    NVNF(nvnTextureViewSetFormat)(&block_view, NVN_FORMAT_RGBA16UI);
+    NVNF(nvnTextureViewSetTarget)(&block_view, NVN_TEXTURE_TARGET_2D);
+    NVNF(nvnTextureViewSetLevels)(&block_view, 0, 1);
+    NVNF(nvnTextureViewSetLayers)(&block_view, 1, 1);
+
+    static uint8_t ctl_blocks[0x880] = {2};
+    NVNprogram blocks_prog;
+    NVNshaderData blocks_sd[2] = {{0, ctl_vs}, {0, ctl_blocks}};
+    CHECK(NVNF(nvnProgramInitialize)(&blocks_prog, &dev) == 1, "block encoder program initializes");
+    CHECK(NVNF(nvnProgramSetShaders)(&blocks_prog, 2, blocks_sd) == 1, "block encoder loads both stages");
+    const float full_triangle[] = {-1, -1, 3, -1, -1, 3};
+    float *generated_vertices = (float *)(storage + 0x9000);
+    memset(generated_vertices, 0, sizeof full_triangle);
+    const char *vertex_writer_source =
+        "#version 450\nlayout(local_size_x=1) in;\n"
+        "layout(set=0,binding=1,std430) buffer Vertices { float v[]; };\n"
+        "void main(){ v[0]=-1; v[1]=-1; v[2]=3; v[3]=-1; v[4]=-1; v[5]=3; }\n";
+    static uint8_t vertex_writer_ctl[0x880] = {3};
+    char vertex_writer_key[17] = "f38e17e3ce81e218";
+    uint8_t *vertex_writer_spv = NULL;
+    size_t vertex_writer_size = 0;
+    if (compile_shader(lib, vertex_writer_source, 2, "vertices.comp", &vertex_writer_spv, &vertex_writer_size)) return 1;
+    snprintf(path, sizeof path, "%s/%s_b.spv", dir, vertex_writer_key);
+    if (put(path, vertex_writer_spv, vertex_writer_size)) return 1;
+    free(vertex_writer_spv);
+    snprintf(path, sizeof path, "%s/%s_b.json", dir, vertex_writer_key);
+    const char *vertex_writer_json =
+        "{\"stage\":\"cs\",\"entry\":\"main\",\"bindings\":[{\"arg_id\":1,\"kind\":\"sbuf\",\"reg\":0,\"rw\":true}]}\n";
+    if (put(path, vertex_writer_json, strlen(vertex_writer_json))) return 1;
+    NVNprogram vertex_writer;
+    NVNshaderData vertex_writer_data = {0, vertex_writer_ctl};
+    CHECK(NVNF(nvnProgramInitialize)(&vertex_writer, &dev) == 1, "vertex producer initializes");
+    CHECK(NVNF(nvnProgramSetShaders)(&vertex_writer, 1, &vertex_writer_data) == 1, "vertex producer loads");
+    NVNcommandBuffer block_cb;
+    CHECK(NVNF(nvnCommandBufferInitialize)(&block_cb, &dev) == 1, "block encoder command buffer initializes");
+    NVNF(nvnCommandBufferAddCommandMemory)(&block_cb, &pool, 0x70000, 0x10000);
+    NVNF(nvnCommandBufferBeginRecording)(&block_cb);
+    NVNF(nvnCommandBufferBindProgram)(&block_cb, &vertex_writer, NVN_SHADER_STAGE_COMPUTE_BIT);
+    NVNF(nvnCommandBufferBindStorageBuffer)(&block_cb, NVN_SHADER_STAGE_COMPUTE, 0,
+                                            (NVNbufferAddress)(uintptr_t)generated_vertices, sizeof full_triangle);
+    NVNF(nvnCommandBufferDispatchCompute)(&block_cb, 1, 1, 1);
+    const NVNtexture *volume_color[] = {&volume};
+    const NVNtextureView *volume_view[] = {&block_view};
+    NVNF(nvnCommandBufferSetRenderTargets)(&block_cb, 1, volume_color, volume_view, NULL, NULL);
+    NVNF(nvnCommandBufferBindProgram)(&block_cb, &blocks_prog, 3);
+    NVNF(nvnCommandBufferBindVertexAttribState)(&block_cb, 1, &va);
+    NVNF(nvnCommandBufferBindVertexStreamState)(&block_cb, 1, &vs);
+    NVNF(nvnCommandBufferBindVertexBuffer)(&block_cb, 0, (NVNbufferAddress)(uintptr_t)(storage + 0x9000), sizeof full_triangle);
+    NVNF(nvnCommandBufferSetViewport)(&block_cb, 0, 0, 2, 2);
+    NVNF(nvnCommandBufferSetScissor)(&block_cb, 0, 0, 2, 2);
+    NVNF(nvnCommandBufferDrawArrays)(&block_cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNF(nvnCommandBufferBarrier)(&block_cb, NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+    NVNF(nvnCommandBufferDrawArrays)(&block_cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNcommandHandle block_h = NVNF(nvnCommandBufferEndRecording)(&block_cb);
+    uint64_t passes_before, passes_after;
+    mtl_stats(&passes_before, NULL);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &block_h);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_stats(&passes_after, NULL);
+    CHECK(passes_after == passes_before + 2, "an NVN memory barrier splits the open Vulkan render pass");
+    CHECK(memcmp(generated_vertices, full_triangle, sizeof full_triangle) == 0,
+          "queue completion publishes generated vertices to guest memory");
+    NVNcopyRegion written_slice = {0, 0, 1, 8, 8, 1};
+    uint16_t written_blocks[4][4] = {0};
+    const uint16_t expected_block[] = {0x2222, 0x4444, 0x6666, 0x8888};
+    NVNF(nvnTextureReadTexels)(&volume, NULL, &written_slice, written_blocks);
+    int blocks_ok = 1;
+    for (int i = 0; i < 4; i++) blocks_ok &= memcmp(written_blocks[i], expected_block, sizeof expected_block) == 0;
+    CHECK(blocks_ok, "the integer attachment writes every block in the selected compressed slice (%#x)", written_blocks[0][0]);
+
+    // The compute output starts inside an active texture's address bucket.
+    // Its bytes must reach guest memory before the first sampled upload.
+    NVNtexture compute_alias = {0};
+    const uint64_t alias_offset = 0xa0000;
+    NVNF(nvnTextureBuilderSetStorage)(&stb, &pool, alias_offset);
+    CHECK(NVNF(nvnTextureInitialize)(&compute_alias, &stb) == 1, "compute output texture initializes");
+    NVNF(nvnTexturePoolRegisterTexture)(&tpool, 19, &compute_alias, NULL);
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferBindProgram)(&cb, &vertex_writer, NVN_SHADER_STAGE_COMPUTE_BIT);
+    NVNF(nvnCommandBufferBindStorageBuffer)(&cb, NVN_SHADER_STAGE_COMPUTE, 0,
+                                          (NVNbufferAddress)(uintptr_t)(storage + alias_offset), sizeof full_triangle);
+    NVNF(nvnCommandBufferDispatchCompute)(&cb, 1, 1, 1);
+    NVNF(nvnCommandBufferSetRenderTargets)(&cb, 1, color, NULL, NULL, NULL);
+    NVNF(nvnCommandBufferSetScissor)(&cb, 0, 0, 64, 64);
+    NVNF(nvnCommandBufferSetViewport)(&cb, 0, 0, 64, 64);
+    NVNF(nvnCommandBufferClearColor)(&cb, 0, blue, 0xf);
+    NVNF(nvnCommandBufferBindProgram)(&cb, &split_prog, 3);
+    NVNF(nvnCommandBufferBindTexture)(&cb, NVN_SHADER_STAGE_FRAGMENT, 0, 19);
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNcommandHandle alias_h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &alias_h);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_read_texels(&tex, 0, 0, &all, px, 64 * 4, 64 * 4);
+    CHECK(center[0] == 0 && center[1] == 0 && center[2] == 128 && center[3] == 191,
+          "texture sampling observes the compute write through its storage alias: %u %u %u %u",
+          center[0], center[1], center[2], center[3]);
+
     printf("\n%s (%d failure%s)\n", g_fail ? "NVN TEXTURE TEST FAILED" : "NVN TEXTURE TEST PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

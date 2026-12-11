@@ -4,6 +4,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 
 ## Guest layout
 
+### Write faults on tracked memory under Linux
+
+- **Symptom:** a store to a graphics pool protected by the dirty-page tracker terminates the guest with `CRASH sig=11`.
+- **Cause:** the Linux crash handler passed zero as the write flag to every fault hook. In Zelda 1.5.0, `str wzr, [x20, #12456]` at `main+0x1086178` hit the protected page and the tracker declined the fault.
+- **Fix:** walk Linux AArch64's signal-frame extension records and pass the write bit from ESR for EL0 data aborts. The tracker can then invalidate the staged content and allow the store to retry.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
 ### The Mac's alias region is the Switch's 64 GB
 
 - **Symptom:** on the Mac, a game crashes once its address regions pass the profile's alias region: at launch (Trails in the Sky 1st Chapter: `sig=11 addr=0x1` at `sdk+0x15576c`, after an 11.27 GB region at alias +1.00 GB) or a little later (Just Dance: a null allocation past 4.375 GB after about 40 s, then a crash at `main+0x639ab0`), though the build's address region check reports a larger reach. A provisional profile's red line `past the profile's … alias region, the iPhone layout` says the same. Tears of the Kingdom's long-session memory-shortage Blood Moon (`[game] MSF / R / Rf` after about 87 minutes at +2.25 of 2.38 GB, issue #639) may be this too: not confirmed by a long session, and a mark near the top alone [is not exhaustion](#an-alias-high-water-mark-near-the-top-is-not-exhaustion).
@@ -585,6 +592,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Result on Ocarina of Time,** 5 minutes on an M4 Pro Mac, where the dirty bytes are what the files would hold on an iPad: 7.80 GB without punching, 5.98 GB with the sweep (1.84 GB given back as holes; the alias region's dirty pages 4.56 → 2.87 GB). Punching at once gave 6.32 GB, with 87 GB punched in 3 minutes. Frame time and CPU were the same with the sweep (p50 about 21 ms, GPU-bound). The game's own zeroing leaves about 770 MB of dirty heap pages that read all 0. Punching those would need the write tracker's help (a write between the check and the punch would be lost), so it is not done.
 - **Open, a GPU hang reported elsewhere:** S2Arm, another project running Switch games on Apple hardware, saw Metal report `kIOGPUCommandBufferCallbackErrorHang` in 6 of 6 runs of Ocarina of Time on an M1 Pro (16 GB, macOS 27.0.1) when it punched its guest files during play, either each unmapped range in one call or 16 KB at a time from a background thread ([S2Arm #258](https://github.com/jhaizhou-ops/S2Arm/issues/258), [#305](https://github.com/jhaizhou-ops/S2Arm/pull/305)). The punching thread sat in `fcntl(F_PUNCHHOLE)` while Metal's submission thread waited in `IOGPUCommandQueueSubmitCommandBuffers`, and a 1-s pause after each large unmap made it go away; it now never punches. Not reproduced here (M4 Pro, 48 GB, macOS 27.2, Ocarina of Time idle on the Kokiri Forest deck save, 8 minutes a run). A probe wrote, fsynced and punched 16 MB of alias-region pages the game had not mapped, in the files it uses, every cycle: 36.5 GB in 2.39 million 16 KB punches in one run and 49 GB in 140,000 whole-run punches in another, with no command buffer error. Four runs with the sweep itself had none either, though the game gave memory back only while loading. Under the map lock the probe's 16 KB punches took up to 784 ms a cycle and whole runs up to 53 ms; the sweep punches runs (16–80 ms a sweep, once 162 ms for one 0.7 MB punch). Frames over 1 s came with and without punching. What may differ: the machine and the OS, and that S2Arm's hanging versions punched ranges the moment they were unmapped, where the sweep punches only pages given back a whole interval earlier (the heap's are punched at once). Not run on an iPad or an M1-class Mac; `DM_GUEST_FILE_PUNCH=0` turns punching off.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) on an iPad Pro (M5, iOS 27, 12.5 GB of guest files). The stop rule and the sweep have not run on an iPad yet. The GPU hang above was reported by S2Arm.
+
+### Vulkan pool lookups miss the last successful range
+
+- **Symptom:** Repeated lookups in the same NVN pool acquire the pool-table lock and search the table every time.
+- **Cause:** The successful lookup returns before populating the cache. A pointer to the table entry would become invalid when pool insertion, removal or growth moves entries.
+- **Fix:** Cache the range by value with the pool-table generation. Publish each table change before another thread can use a cached hit for the updated table. Reject address ranges whose end wraps.
+- **Check:** `nvn_readback` finds a cached pool after table growth and insertion, then checks that removal and an overflowing lookup cannot return it.
+- **Found on:** the Vulkan replay review for [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
 
 ### Memory pools nothing gave an address to stay out of the raw pool table
 

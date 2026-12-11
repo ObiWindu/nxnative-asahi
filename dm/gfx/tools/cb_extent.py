@@ -13,13 +13,139 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from c1_guard import Interval, definitions_of, known, memo_answer, memo_map, outputs, read_bytes, text_of   # noqa: E402  (memo_map: DMSH_TABLE_MEMO, see c1_guard.py)
+from c1_guard import (ASSIGNMENT, CASTS, UNBOUNDED, Interval, definitions_of, known,  # noqa: E402
+                      memo_answer, memo_map, outputs, read_bytes, text_of)
 import dmsh_abi as abi   # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
 import shader_lib   # noqa: E402
 
 MAX = 65536
 
+
+
+# A generated do/while countdown whose carried value is copied to a local
+# before every iteration. Only accept this exact shape and only when every
+# declaration and write of all four names belongs to identical copies of the
+# loop. Unknown mutation, shadowing, pointer escapes and unusual arithmetic
+# leave the value unbounded; this table must never understate a shader read.
+_COUNTDOWN = re.compile(
+    r"\bint\s+(?P<counter>_\d+)\s*=\s*(?P<start>\d{1,10})\s*;\s*"
+    r"bool\s+(?P<cond>_\d+)\s*;\s*int\s+(?P<current>_\d+)\s*;\s*"
+    r"do\s*\{\s*(?P=current)\s*=\s*(?P=counter)\s*;"
+)
+
+
+def countdown_definitions(source):
+    """Proven ranges for the copied iteration variable of simple descending loops."""
+    if ('"' in source or "'" in source or '/*' in source or '//' in source or
+            re.search(r'^\s*#\s*(?!include\b)', source, re.M)):
+        return {}  # Do not parse comments or string literals as code.
+    candidates = {}
+    for match in _COUNTDOWN.finditer(source):
+        counter, start_text, cond, cur = match.groups()
+        start = int(start_text)
+        if len({counter, cond, cur}) != 3:
+            continue
+        # Match the loop's outer braces, including any nested if statements.
+        pos, depth = match.end(), 1
+        while pos < len(source) and depth:
+            if source[pos] == '{': depth += 1
+            elif source[pos] == '}': depth -= 1
+            pos += 1
+        if depth:
+            continue
+        tail = source[match.end():pos - 1]
+        tail_pattern = (r"\b" + re.escape(cond) + r"\s*=\s*" + re.escape(cur) +
+                        r"\s*<=\s*(\d{1,10})\s*;\s*int\s+(_\d+)\s*=\s*" + re.escape(cur) +
+                        r"\s*\+\s*\(\s*-1\s*\)\s*;\s*" + re.escape(counter) + r"\s*=\s*\2\s*;\s*$")
+        end = re.search(tail_pattern, tail)
+        if not end or not re.match(r"\s*while\s*\(\s*!\s*" + re.escape(cond) + r"\s*\)\s*;", source[pos:]):
+            continue
+        # All three tail statements must execute together unless the loop
+        # exits early. A bare if or continue could skip the exit update.
+        body = tail[:end.start()].rstrip()
+        if (body and body[-1] not in ';}') or re.search(r"\b(?:continue|goto)\b", body):
+            continue
+        floor, step = int(end.group(1)), end.group(2)
+        if len({counter, cond, cur, step}) != 4 or not (1 <= floor <= start <= (1 << 30)):
+            continue
+        key = (counter, cond, cur, step, floor, start)
+        candidates[key] = candidates.get(key, 0) + 1
+
+    writes = {}
+    for m in ASSIGNMENT.finditer(source):
+        name = m.group(1) or m.group(2) or m.group(3)
+        writes[name] = writes.get(name, 0) + 1
+    names = {}
+    for counter, cond, cur, step, _, _ in candidates:
+        for name in (counter, cond, cur, step):
+            names[name] = names.get(name, 0) + 1
+    result = {}
+    for (counter, cond, cur, step, floor, start), count in candidates.items():
+        if any(names[n] != 1 for n in (counter, cond, cur, step)): continue
+        if any(writes.get(n, 0) != expected * count for n, expected in
+               ((counter, 2), (cond, 1), (cur, 1), (step, 1))): continue
+        # Reject shadowing by any type (including floats, user types, and
+        # pointer/reference declarations), not only the countdown's type.
+        if any(len(re.findall(r"\b[A-Za-z_]\w*(?:\s+|\s*[*&]\s*)" + re.escape(n) + r"\b", source)) != count
+               for n in (counter, cond, cur, step)): continue
+        # The carried counter, exit flag and step may occur only in the
+        # recognized declarations, assignments and loop condition.
+        if any(len(re.findall(r"\b" + re.escape(n) + r"\b", source)) != expected * count
+               for n, expected in ((counter, 3), (cond, 3), (step, 2))): continue
+        # Accept only direct reads in scalar arithmetic declarations, plus
+        # the loop's three exact control statements. This rejects reference
+        # aliases, calls, macros and unfamiliar syntax instead of trying to
+        # enumerate every way a local could be mutated indirectly.
+        escaped_cur, escaped_counter, escaped_cond = map(re.escape, (cur, counter, cond))
+        pure_expr = r"(?:(?:int|uint|float)\b|[_0-9\s()+\-*/%&|^<>])+"
+        allowed = (
+            r"\s*int\s+" + escaped_cur + r"\s*;\s*",
+            r"\s*" + escaped_cur + r"\s*=\s*" + escaped_counter + r"\s*;\s*",
+            r"\s*" + escaped_cond + r"\s*=\s*" + escaped_cur + r"\s*<=\s*" + str(floor) + r"\s*;\s*",
+            r"\s*(?:int|uint|float)\s+_\d+\s*=\s*" + pure_expr + r";\s*",
+        )
+        if any(not any(re.fullmatch(pattern, line) for pattern in allowed)
+               for line in source.splitlines() if re.search(r"\b" + escaped_cur + r"\b", line)):
+            continue
+        result[cur] = ('int', f'clamp(0, {floor}, {start})')
+    return result
+
+class CheckedInterval(Interval):
+    """Decline arithmetic whose signed 32-bit result might overflow."""
+
+    @staticmethod
+    def checked_cast(kind, interval):
+        bits = {'short': 16, 'int': 32, 'long': 64}[kind.lstrip('u')]
+        unsigned = kind.startswith('u')
+        minimum = 0 if unsigned else -(1 << (bits - 1))
+        maximum = (1 << (bits if unsigned else bits - 1)) - 1
+        lo, hi = interval
+        if known(lo, hi) and minimum <= lo <= hi <= maximum:
+            return interval
+        return (minimum, maximum)
+
+    def variable(self, name):
+        value = super().variable(name)
+        kind, _ = self.definitions.get(name, (None, None))
+        return self.checked_cast(kind, value) if kind in CASTS else value
+
+    @staticmethod
+    def call(name, args):
+        if name in CASTS and len(args) == 1:
+            return CheckedInterval.checked_cast(name, args[0])
+        return Interval.call(name, args)
+
+    @staticmethod
+    def combine(op, a, b):
+        if op in ('<<', '>>') and (b[0] is None or b[1] is None or b[0] < 0 or b[1] >= 32):
+            return UNBOUNDED
+        if op == '<<' and (a[0] is None or a[0] < 0):
+            return UNBOUNDED
+        low, high = Interval.combine(op, a, b)
+        if op in ('+', '-', '*', '<<') and known(low, high) and (low < -(1 << 31) or high >= (1 << 31)):
+            return UNBOUNDED
+        return low, high
 
 def extents(source, bindings):
     """{reg: bytes} for the cbuf bindings whose every read is a proven index into _m0"""
@@ -33,8 +159,10 @@ def extents(source, bindings):
         if uses != len(reads) + declared: continue
         high = -1
         for index in set(reads):
-            if definitions is None: definitions = definitions_of(source)
-            low, top = Interval(definitions).expression(index)
+            if definitions is None:
+                definitions = definitions_of(source)
+                definitions.update(countdown_definitions(source))
+            low, top = CheckedInterval(definitions).expression(index)
             if not known(low, top) or low < 0: high = None; break
             high = max(high, top)
         if high is None or 16 * (high + 1) >= MAX: continue

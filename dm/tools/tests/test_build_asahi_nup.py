@@ -15,6 +15,7 @@ sys.path.insert(0, str(REPO / 'dm/tools/tests'))
 sys.path.insert(0, str(REPO / 'dm/games'))
 import test_nsp_nup as fixture
 import profile_guess
+import game as gamemod
 
 spec = importlib.util.spec_from_file_location('build_asahi_from_nsp', REPO / 'scripts/build_asahi_from_nsp.py')
 assert spec is not None and spec.loader is not None
@@ -31,6 +32,10 @@ class NupBuild(unittest.TestCase):
             fixture.write_nup(nup, [(0, fixture.TID, 0, fixture.version(marker='old'), fixture.META),
                                     (1, fixture.TID, fixture.VER, fixture.version(main=b'new code', marker='new'), b'')])
             work = root / 'work'
+            profile = root / f'{fixture.TID:016X}'; profile.mkdir()
+            (profile / 'game.tsv').write_text((gamemod.by_title(fixture.TID).dir / 'game.tsv').read_text())
+            (profile / 'cb_extent.tsv').write_text('# synthetic extents\n')
+            selected_profile = gamemod.Game(profile)
             library = work / 'shader/cache' / f'b-{nsp.chain_of(REPO)}.img'
             library.parent.mkdir(parents=True)
             nsp.shader_lib.write({'0123456789abcdef_b.spv': b'synthetic SPIR-V'}, str(library))
@@ -50,7 +55,8 @@ class NupBuild(unittest.TestCase):
                         'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''),
                         'oodle_packs': (False, ''), 'ue_legacy': (False, '')}
 
-            with mock.patch.object(nsp, 'rewrite', side_effect=rewrite), \
+            with mock.patch.object(gamemod, 'by_title', return_value=selected_profile), \
+                 mock.patch.object(nsp, 'rewrite', side_effect=rewrite), \
                  mock.patch.object(nsp, 'chain_header'), \
                  mock.patch.object(nsp, 'build_mismatch', return_value=[]), \
                  mock.patch.object(nsp, 'extract_aoc', return_value=None), \
@@ -68,6 +74,7 @@ class NupBuild(unittest.TestCase):
             self.assertTrue((game / 'save').is_dir())
             self.assertTrue((work / 'run.sh').is_file())
             self.assertEqual((game / 'shaders' / library.name).resolve(strict=True), library)
+            self.assertEqual((game / 'shaders' / 'cb_extent.tsv').resolve(strict=True), profile / 'cb_extent.tsv')
             self.assertIn(f'NX_NVN_SHADER_CACHE={library}', (work / 'run.sh').read_text())
             self.assertFalse((work / 'shaders').exists())
 

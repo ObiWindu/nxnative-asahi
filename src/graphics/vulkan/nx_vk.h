@@ -40,6 +40,7 @@ typedef struct {
     VkSemaphore acquired;
     VkFence copied;
     uint64_t ticket;
+    VkImageView expo_view;   // exposure-present source view (destroyed at slot reuse)
 } NxVkPresentSlot;
 
 typedef struct {
@@ -71,6 +72,24 @@ typedef struct {
     NxVkPresentSlot present_slots[2];
     uint64_t present_ticket;
     int swap_dirty;
+    VkImageUsageFlags swap_usage;
+    // Exposure present (shader blit at present_exposure != 1.0; see nx_vk.c).
+    float present_exposure;
+    VkPipeline expo_pipe;
+    VkPipelineLayout expo_layout;
+    VkRenderPass expo_rp;
+    VkDescriptorPool expo_pool;
+    VkDescriptorSet expo_sets[2];
+    VkSampler expo_sampler;
+    VkFramebuffer expo_fbs[8];
+    VkImageView expo_swap_views[8];
+    VkSwapchainKHR expo_swapchain;
+    VkFormat expo_format;
+    int expo_failed;
+    VkBuffer expo_dump_buf;
+    VkDeviceMemory expo_dump_mem;
+    void *expo_dump_map;
+    char expo_dump_path[600];
 } NxVk;
 
 typedef struct {
@@ -116,8 +135,9 @@ int nx_vk_wait_idle(NxVk *vk);
 // image is left in `src_layout`. A returned copy ticket protects the source
 // image until the blit completes. Returns 0 on success, 1 when presentation
 // is unavailable, or -1 on a Vulkan failure.
-int nx_vk_present_image(NxVk *vk, VkImage src, VkImageLayout src_layout, uint32_t width, uint32_t height,
+int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayout src_layout, uint32_t width, uint32_t height,
                         const int crop[4], int flip_y, uint64_t *copy_ticket);
+void nx_vk_set_present_exposure(NxVk *vk, float exposure);
 int nx_vk_present_wait(NxVk *vk, uint64_t ticket);
 int nx_vk_has_surface(const NxVk *vk);
 

@@ -283,6 +283,48 @@ int main(void) {
     CHECK(mid[2] > 200 && mid[0] < 40,
           "depthMask=0 preserves the prior depth attachment value: %u %u %u", mid[0], mid[1], mid[2]);
 
+    // Setting offset values must not enable the bias. Toggle the fill enable
+    // between two equal-depth draws in the same pass, exercising pipeline
+    // selection as well as the rasterization state.
+    NVNpolygonState poly;
+    NVNF(nvnPolygonStateSetDefaults)(&poly);
+    NVNdepthStencilState bias_ds;
+    NVNF(nvnDepthStencilStateSetDefaults)(&bias_ds);
+    NVNF(nvnDepthStencilStateSetDepthTestEnable)(&bias_ds, 1);
+    NVNF(nvnDepthStencilStateSetDepthWriteEnable)(&bias_ds, 0);
+    NVNF(nvnDepthStencilStateSetDepthFunc)(&bias_ds, NVN_DEPTH_FUNC_EQUAL);
+    NVNcommandBuffer cb_bias;
+    CHECK(NVNF(nvnCommandBufferInitialize)(&cb_bias, &dev) == 1, "polygon offset command buffer initializes");
+    NVNF(nvnCommandBufferAddCommandMemory)(&cb_bias, &pool, 0x48000, 0x10000);
+    NVNF(nvnCommandBufferBeginRecording)(&cb_bias);
+    NVNF(nvnCommandBufferSetRenderTargets)(&cb_bias, 1, depth_color, NULL, &depth_tex, NULL);
+    NVNF(nvnCommandBufferSetScissor)(&cb_bias, 0, 0, 64, 64);
+    NVNF(nvnCommandBufferClearColor)(&cb_bias, 0, blue, 0xf);
+    NVNF(nvnCommandBufferClearDepthStencil)(&cb_bias, 0.25f, 1, 0, 0);
+    NVNF(nvnCommandBufferBindDepthStencilState)(&cb_bias, &bias_ds);
+    NVNF(nvnCommandBufferBindProgram)(&cb_bias, &prog, 3);
+    NVNF(nvnCommandBufferBindVertexAttribState)(&cb_bias, 1, &va);
+    NVNF(nvnCommandBufferBindVertexStreamState)(&cb_bias, 1, &vs);
+    NVNF(nvnCommandBufferBindVertexBuffer)(&cb_bias, 0, (NVNbufferAddress)(uintptr_t)(storage + 0x8000), 24);
+    NVNF(nvnCommandBufferSetPolygonOffsetClamp)(&cb_bias, 0.0f, -1024.0f, 0.0f);
+    NVNF(nvnCommandBufferBindPolygonState)(&cb_bias, &poly);
+    NVNF(nvnCommandBufferSetScissor)(&cb_bias, 0, 0, 32, 64);
+    NVNF(nvnCommandBufferDrawArrays)(&cb_bias, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNF(nvnPolygonStateSetPolygonOffsetEnables)(&poly, NVN_POLYGON_OFFSET_ENABLE_FILL);
+    NVNF(nvnCommandBufferBindPolygonState)(&cb_bias, &poly);
+    NVNF(nvnCommandBufferSetScissor)(&cb_bias, 32, 0, 32, 64);
+    NVNF(nvnCommandBufferDrawArrays)(&cb_bias, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNF(nvnCommandBufferSetScissor)(&cb_bias, 0, 0, 64, 64);
+    NVNcommandHandle hbias = NVNF(nvnCommandBufferEndRecording)(&cb_bias);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &hbias);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_read_texels(&tex, 0, 0, &all, px, 64 * 4, 64 * 4);
+    const uint8_t *unbiased = px + (32 * 64 + 28) * 4;
+    const uint8_t *biased = px + (32 * 64 + 36) * 4;
+    CHECK(unbiased[0] >= 55 && unbiased[0] <= 72 && unbiased[2] < 20 && biased[2] > 200 && biased[0] < 40,
+          "polygon offset applies only when fill is enabled: disabled %u %u %u, enabled %u %u %u",
+          unbiased[0], unbiased[1], unbiased[2], biased[0], biased[1], biased[2]);
+
     // A stencil write mask clears only the bits it names. Use an S8 attachment
     // so the test can read the plane back; partial-bit clears are drawn as the
     // clear triangle with a REPLACE stencil op through the mask.
@@ -328,6 +370,43 @@ int main(void) {
     CHECK(spx[32 * 64 + 32] == 0xf0 && spx[0] == 0xff,
           "scissored partial stencil clear clears its bits inside the rectangle only: centre %#x corner %#x",
           spx[32 * 64 + 32], spx[0]);
+    // Front and back stencil references are independent dynamic state. Draw
+    // two oppositely wound triangles twice, changing only the back reference
+    // between draws; the second draw must not reuse the previous back value.
+    float *faces = (float *)(storage + 0xa0000);
+    const float xy[] = {-0.9f,-0.8f, -0.1f,-0.8f, -0.5f,0.8f,
+                         0.1f,-0.8f,  0.5f,0.8f,  0.9f,-0.8f};
+    memcpy(faces, xy, sizeof xy);
+    NVNcommandBuffer cb_faces;
+    CHECK(NVNF(nvnCommandBufferInitialize)(&cb_faces, &dev) == 1, "two-sided stencil command buffer initializes");
+    NVNF(nvnCommandBufferAddCommandMemory)(&cb_faces, &pool, 0xb0000, 0x10000);
+    NVNF(nvnCommandBufferBeginRecording)(&cb_faces);
+    NVNF(nvnCommandBufferSetRenderTargets)(&cb_faces, 1, stencil_color, NULL, &stencil_tex, NULL);
+    NVNF(nvnCommandBufferSetScissor)(&cb_faces, 0, 0, 64, 64);
+    NVNF(nvnCommandBufferClearDepthStencil)(&cb_faces, 1.0f, 0, 0, 0xff);
+    NVNF(nvnCommandBufferBindProgram)(&cb_faces, &prog, 3);
+    NVNF(nvnCommandBufferBindVertexAttribState)(&cb_faces, 1, &va);
+    NVNF(nvnCommandBufferBindVertexStreamState)(&cb_faces, 1, &vs);
+    NVNF(nvnCommandBufferBindVertexBuffer)(&cb_faces, 0, (NVNbufferAddress)(uintptr_t)faces, sizeof xy);
+    NVNdepthStencilState face_ds;
+    NVNF(nvnDepthStencilStateSetDefaults)(&face_ds);
+    NVNF(nvnDepthStencilStateSetStencilTestEnable)(&face_ds, 1);
+    NVNF(nvnDepthStencilStateSetStencilFunc)(&face_ds, NVN_FACE_FRONT_AND_BACK, NVN_STENCIL_FUNC_ALWAYS);
+    NVNF(nvnDepthStencilStateSetStencilOp)(&face_ds, NVN_FACE_FRONT_AND_BACK, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_KEEP, NVN_STENCIL_OP_REPLACE);
+    NVNF(nvnCommandBufferBindDepthStencilState)(&cb_faces, &face_ds);
+    NVNF(nvnCommandBufferSetStencilMask)(&cb_faces, NVN_FACE_FRONT_AND_BACK, 0xff);
+    NVNF(nvnCommandBufferSetStencilRef)(&cb_faces, NVN_FACE_FRONT, 0x11);
+    NVNF(nvnCommandBufferSetStencilRef)(&cb_faces, NVN_FACE_BACK, 0x22);
+    NVNF(nvnCommandBufferDrawArrays)(&cb_faces, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 6);
+    NVNF(nvnCommandBufferSetStencilRef)(&cb_faces, NVN_FACE_BACK, 0x33);
+    NVNF(nvnCommandBufferDrawArrays)(&cb_faces, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 6);
+    NVNcommandHandle hfaces = NVNF(nvnCommandBufferEndRecording)(&cb_faces);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &hfaces);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_read_texels(&stencil_tex, 0, 0, &all, spx, 64, 64 * 64);
+    uint8_t left = spx[32 * 64 + 16], right = spx[32 * 64 + 48];
+    CHECK((left == 0x11 && right == 0x33) || (left == 0x33 && right == 0x11),
+          "opposite faces use independent and updated stencil references: left %#x right %#x", left, right);
     extern uint64_t mtl_present(const void *, double, const int *, uint64_t *);
     uint64_t copy = 0;
     uint64_t ticket = mtl_present(&tex, 1.0 / 60.0, NULL, &copy);

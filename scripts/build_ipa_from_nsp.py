@@ -2009,11 +2009,12 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api):
 
 # ---- A provisional profile after the rewrite: the heap check ----
 def atomic_text(path, text):
-    f = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, prefix=f'.{path.name}.', delete=False)
-    try:
-        with f: f.write(text)
-        os.replace(f.name, path)
-    finally: Path(f.name).unlink(missing_ok=True)
+    # Keep incomplete writes private while letting the finished file inherit
+    # the configured permissions for generated files in the game directory.
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=f'.{path.name}.') as staging:
+        candidate = Path(staging) / path.name
+        candidate.write_text(text, encoding='utf-8')
+        os.replace(candidate, path)
 
 
 def set_keys(g, changes, section, edit=None):

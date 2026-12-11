@@ -288,6 +288,19 @@ class DeriveProfile(Base):
             with self.assertRaisesRegex(OSError, 'interrupted replace'): self.derive(ver='v131072')
         self.assertEqual(p.read_bytes(), before)
 
+    def test_derived_profile_inherits_generated_file_permissions(self):
+        previous_umask = os.umask(0o027)
+        try:
+            self.derive()
+            p = self.pdir / 'game.tsv'
+            sibling = self.pdir / 'permissions-reference'
+            sibling.touch()
+            self.assertEqual(p.stat().st_mode, sibling.stat().st_mode)
+            nsp.set_keys(game.Game(self.pdir), {'mem_used': ('0x4800000', '')}, 'After the rewrite')
+            self.assertEqual(p.stat().st_mode, sibling.stat().st_mode)
+        finally:
+            os.umask(previous_umask)
+
     def test_set_keys_replace_failure_preserves_original(self):
         self.derive(); g = game.Game(self.pdir); before = g.table('game.tsv').read_bytes()
         with mock.patch.object(nsp.os, 'replace', side_effect=OSError('interrupted replace')):

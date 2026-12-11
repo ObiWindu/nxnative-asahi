@@ -7,11 +7,13 @@
 // (which names the NVN slot and kind the descriptor comes from).
 #include "nvn_spv.h"
 #include "nvn_json.h"
+#include "../../../dm/gfx/nvn/dmsh_chain.h"
+#include "../../../dm/gfx/nvn/dmsh_abi.h"
 #include "platform/linux/nx_platform.h"
 #include "romfs_image.h"
 
 #include <pthread.h>
-
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -353,6 +355,216 @@ static uint8_t *read_file(const char *dir, const char *name, size_t *n) {
     return p;
 }
 
+typedef struct {
+    uint64_t key;
+    uint32_t cb_bytes[16];
+    uint32_t s_ro_mask;
+} cb_ext_ent;
+
+static pthread_mutex_t g_cb_ext_mu = PTHREAD_MUTEX_INITIALIZER;
+static cb_ext_ent *g_cb_ext;
+static size_t g_cb_ext_cap;
+static char *g_cb_ext_dir;
+
+static uint8_t *read_disk_file(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t *p = malloc((size_t)sz + 1);
+    if (!p) { fclose(f); return NULL; }
+    if (fread(p, 1, (size_t)sz, f) != (size_t)sz) { free(p); fclose(f); return NULL; }
+    fclose(f);
+    p[sz] = 0;
+    *n = (size_t)sz;
+    return p;
+}
+
+static uint32_t cb_ext_hash(uint64_t key) {
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdull;
+    key ^= key >> 33;
+    return (uint32_t)key;
+}
+
+static int parse_inputs_tsv(const char *dir, char *game_id, size_t game_sz, char *inputs, size_t in_sz) {
+    game_id[0] = inputs[0] = 0;
+    size_t n = 0;
+    uint8_t *buf = read_file(dir, "inputs.tsv", &n);
+    if (!buf) return 0;
+    const char *p = (const char *)buf, *end = p + n;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (len > 5 && !strncmp(p, "game\t", 5)) {
+            size_t vlen = len - 5;
+            if (vlen >= game_sz) vlen = game_sz - 1;
+            memcpy(game_id, p + 5, vlen); game_id[vlen] = 0;
+        } else if (len > 7 && !strncmp(p, "inputs\t", 7)) {
+            size_t vlen = len - 7;
+            if (vlen >= in_sz) vlen = in_sz - 1;
+            memcpy(inputs, p + 7, vlen); inputs[vlen] = 0;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+    return inputs[0] != 0;
+}
+
+static int cb_ext_header_matches(const char *line, size_t len, const char *inputs_hex) {
+    char chain_tok[64];
+    int cl = snprintf(chain_tok, sizeof chain_tok, "# chain b-%s ", DMSH_CHAIN);
+    if (cl <= 0 || len < (size_t)cl || strncmp(line, chain_tok, (size_t)cl) != 0) return 0;
+    if (!inputs_hex[0]) return 1;
+    char in_tok[96];
+    int il = snprintf(in_tok, sizeof in_tok, "inputs %s", inputs_hex);
+    const char *found = strstr(line, in_tok);
+    if (!found || found >= line + len) return 0;
+    char next = found[il];
+    return next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == 0;
+}
+
+static void strip_component(char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') path[--len] = 0;
+    char *slash = strrchr(path, '/');
+    if (slash && slash > path) *slash = 0;
+    else path[0] = 0;
+}
+
+static uint8_t *locate_cb_extent(const char *dir, size_t *out_n) {
+    const char *env = getenv("NX_NVN_CB_EXTENT");
+    if (!env || !*env) env = getenv("DM_NVN_CB_EXTENT");
+    if (env && *env) return read_disk_file(env, out_n);
+
+    uint8_t *blob = read_file(dir, "cb_extent.tsv", out_n);
+    if (blob) return blob;
+
+    char game_id[64], inputs_hex[64];
+    parse_inputs_tsv(dir, game_id, sizeof game_id, inputs_hex, sizeof inputs_hex);
+
+    char cur[1200], cand[1400];
+    snprintf(cur, sizeof cur, "%s", dir);
+    for (int up = 1; up <= 3; up++) {
+        strip_component(cur);
+        if (!cur[0]) break;
+        snprintf(cand, sizeof cand, "%s/cb_extent.tsv", cur);
+        if ((blob = read_disk_file(cand, out_n))) return blob;
+        if (game_id[0]) {
+            snprintf(cand, sizeof cand, "%s/profile/%s/cb_extent.tsv", cur, game_id);
+            if ((blob = read_disk_file(cand, out_n))) return blob;
+        }
+    }
+    const char *shmap = getenv("DM_NVN_SHMAP");
+    if (shmap && *shmap) {
+        snprintf(cur, sizeof cur, "%s", shmap);
+        strip_component(cur);
+        if (cur[0]) {
+            snprintf(cand, sizeof cand, "%s/cb_extent.tsv", cur);
+            if ((blob = read_disk_file(cand, out_n))) return blob;
+        }
+    }
+    return NULL;
+}
+
+static void cb_ext_load(const char *dir) {
+    free(g_cb_ext); g_cb_ext = NULL; g_cb_ext_cap = 0;
+    size_t n = 0;
+    uint8_t *blob = locate_cb_extent(dir, &n);
+    if (!blob) return;
+
+    char game_id[64], inputs_hex[64];
+    parse_inputs_tsv(dir, game_id, sizeof game_id, inputs_hex, sizeof inputs_hex);
+    const char *p = (const char *)blob, *end = p + n;
+    const char *nl = memchr(p, '\n', n);
+    size_t hlen = nl ? (size_t)(nl - p) : n;
+    if (!cb_ext_header_matches(p, hlen, inputs_hex)) {
+        free(blob);
+        return;
+    }
+
+    size_t lines = 0;
+    for (size_t i = 0; i < n; i++) if (blob[i] == '\n') lines++;
+    size_t cap = 64;
+    while (cap < lines * 2 + 16) cap *= 2;
+    cb_ext_ent *tab = calloc(cap, sizeof *tab);
+    if (!tab) { free(blob); return; }
+
+    p = nl ? nl + 1 : end;
+    while (p < end) {
+        nl = memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        if (p < le && *p != '#') {
+            const char *tabc = memchr(p, '\t', (size_t)(le - p));
+            if (tabc && tabc > p) {
+                char hex[20];
+                size_t kl = (size_t)(tabc - p);
+                if (kl < sizeof hex) {
+                    memcpy(hex, p, kl); hex[kl] = 0;
+                    uint64_t key = strtoull(hex, NULL, 16);
+                    if (key) {
+                        cb_ext_ent ent = { .key = key };
+                        const char *q = tabc + 1;
+                        while (q < le) {
+                            while (q < le && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
+                            if (q >= le) break;
+                            if (*q == 's') {
+                                q++;
+                                char *nq = NULL;
+                                long r = strtol(q, &nq, 10);
+                                if (nq > q && r >= 0 && r < 32) ent.s_ro_mask |= 1u << (unsigned)r;
+                                q = nq ? nq : le;
+                            } else {
+                                char *colon = NULL, *nq = NULL;
+                                long r = strtol(q, &colon, 10);
+                                if (colon && colon < le && *colon == ':') {
+                                    long b = strtol(colon + 1, &nq, 10);
+                                    if (nq > colon + 1 && r >= 0 && r < 16 && b > 0)
+                                        ent.cb_bytes[r] = (uint32_t)b;
+                                    q = nq ? nq : le;
+                                } else {
+                                    while (q < le && *q != ' ' && *q != '\t') q++;
+                                }
+                            }
+                        }
+                        uint32_t idx = cb_ext_hash(key) & (uint32_t)(cap - 1);
+                        while (tab[idx].key && tab[idx].key != key) idx = (idx + 1) & (uint32_t)(cap - 1);
+                        tab[idx] = ent;
+                    }
+                }
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+    free(blob);
+    g_cb_ext = tab;
+    g_cb_ext_cap = cap;
+}
+
+static const cb_ext_ent *cb_ext_lookup(const char *dir, const char *key_hex) {
+    uint64_t key = strtoull(key_hex, NULL, 16);
+    if (!key) return NULL;
+    pthread_mutex_lock(&g_cb_ext_mu);
+    if (!g_cb_ext_dir || strcmp(g_cb_ext_dir, dir) != 0) {
+        free(g_cb_ext_dir);
+        g_cb_ext_dir = strdup(dir);
+        cb_ext_load(dir);
+    }
+    const cb_ext_ent *found = NULL;
+    if (g_cb_ext && g_cb_ext_cap) {
+        uint32_t mask = (uint32_t)(g_cb_ext_cap - 1);
+        uint32_t idx = cb_ext_hash(key) & mask;
+        while (g_cb_ext[idx].key) {
+            if (g_cb_ext[idx].key == key) { found = &g_cb_ext[idx]; break; }
+            idx = (idx + 1) & mask;
+        }
+    }
+    pthread_mutex_unlock(&g_cb_ext_mu);
+    return found;
+}
+
 static int shader_load_impl(const char *dir, const char *key, int geo, nvn_shader *out) {
     memset(out, 0, sizeof *out);
     snprintf(out->key, sizeof out->key, "%s", key);
@@ -454,7 +666,7 @@ static int shader_load_impl(const char *dir, const char *key, int geo, nvn_shade
                     r->sreg = (sr && sr->type == NJ_STRING && !strcmp(nj_str(sr, ""), "c2")) ? 2 :
                               (sr && sr->type == NJ_STRING && !strcmp(nj_str(sr, ""), "id")) ? -2 : nj_int(sr, -1);
                     r->tbx = nj_int(nj_get(b, "tbx"), 0);
-                    r->rw = nj_int(nj_get(b, "rw"), 0);
+                    r->rw = nj_int(nj_get(b, "rw"), 1);  // older caches may omit write metadata
                     r->raw_id = nj_int(nj_get(b, "raw_id"), 0);
                     r->fixed = nj_int(nj_get(b, "fixed"), 0);
                     out->nrb++;
@@ -510,6 +722,16 @@ static int shader_load_impl(const char *dir, const char *key, int geo, nvn_shade
         if (out->desc[i].refl < 0)
             for (int j = 0; j < out->nrb; j++)
                 if (out->rb[j].arg_id == (int)out->desc[i].binding) { out->desc[i].refl = j; break; }
+    }
+    const cb_ext_ent *ext = cb_ext_lookup(dir, key);
+    if (ext) {
+        for (int i = 0; i < out->nrb; i++) {
+            nvn_refl_bind *r = &out->rb[i];
+            if (!strcmp(r->kind, DMSH_KIND_CBUF) && r->reg >= 0 && r->reg < 16 && ext->cb_bytes[r->reg] > 0)
+                r->cb_extent = (int)ext->cb_bytes[r->reg];
+            else if (!strcmp(r->kind, DMSH_KIND_SBUF) && r->reg >= 0 && r->reg < 32 && (ext->s_ro_mask & (1u << r->reg)))
+                r->rw = 0;
+        }
     }
     return 0;
 }

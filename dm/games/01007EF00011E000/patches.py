@@ -34,14 +34,15 @@ CUTS = {
 # 1 at main+0xc609d8, set and cleared by game scenes) wins in the VFR:
 # a stub there publishes it at state +0x24 so the host holds frames that long, and the setter stub leaves the framework's interval to the game while it is set. x16 / x17 are free
 # at both entries
-def frame_step(ctx):
+def pacing_stubs(ctx, setter, setter_prologue, update, update_prologue, vfr):
     here, emit, fs_site, fs_put, FS_STATE_OFF = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state
-    fs_site(0x11269b8, 'fd7bbea9'); fs_site(0x151d3d0, 'fd7bbea9')
+    fs_site(setter, struct.pack('<I', setter_prologue).hex())
+    fs_site(update, struct.pack('<I', update_prologue).hex())
     start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
     for w in (0xb9400211,   # ldr w17,[x16]          target fps (0 = off)
               0x34000191):  # cbz w17,orig (+12)
         emit(w)
-    emit(ADRP(17, here(), 0x1e93890)); emit(LDRX(17, 17, 0x890 // 8))   # the VFR
+    emit(ADRP(17, here(), vfr)); emit(LDRX(17, 17, (vfr & 0xfff) // 8))
     for w in (0xb4000131,   # cbz x17,orig (+9)
               0x3940a631,   # ldrb w17,[x17,#0x29]   the VFR's override
               0x350000f1,   # cbnz w17,orig (+7)     the framework keeps the game's interval
@@ -51,21 +52,34 @@ def frame_step(ctx):
               0xf9401a11,   # ldr x17,[x16,#0x30]
               0x8b214231,   # add x17,x17,w1,uxtw
               0xf9001a11,   # str x17,[x16,#0x30]    vsyncs stepped
-              0xa9be7bfd):  # orig: stp x29,x30,[sp,#-0x20]!
+              setter_prologue):
         emit(w)
-    emit(B(here(), 0x11269bc))
-    fs_put(0x11269b8, [B(0x11269b8, start)], 'setWaitVsyncInterval: the host\'s step unless the VFR override is set (state page target fps; 0 = the game\'s interval)')
+    emit(B(here(), setter + 4))
+    fs_put(setter, [B(setter, start)], "setWaitVsyncInterval: the host's step unless the VFR override is set (state page target fps; 0 = the game's interval)")
     start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
     for w in (0xb9400211,   # ldr w17,[x16]          target fps (0 = off)
               0x340000b1,   # cbz w17,orig (+5)
               0x3940a411,   # ldrb w17,[x0,#0x29]    the VFR's override
               0x34000051,   # cbz w17,pub (+2)       none: 0
               0xb9402c11,   # ldr w17,[x0,#0x2c]
-              0xb9002611,   # pub: str w17,[x16,#0x24]  the game's own step: the host holds frames that long
-              0xa9be7bfd):  # orig: stp x29,x30,[sp,#-0x20]!
+              0xb9002611,   # pub: str w17,[x16,#0x24]  the game's own step
+              update_prologue):
         emit(w)
-    emit(B(here(), 0x151d3d4))
-    fs_put(0x151d3d0, [B(0x151d3d0, start)], 'VFR::updateInterval: its own override published for the host (state page target fps; 0 = original)')
+    emit(B(here(), update + 4))
+    fs_put(update, [B(update, start)], "VFR::updateInterval: its own override published for the host (state page target fps; 0 = original)")
+
+
+def frame_step_150(ctx):
+    # The framework calls vtable +0x128 once per frame (main+0xdcaa40).
+    # Its +0x130 getter feeds the same interval to VFR::updateInterval
+    # (main+0x89b7ec and main+0xf3f12c). The VFR's override and ratio fields
+    # have the same layout as 1.9.0. Both entry sites leave x16 and x17 scratch.
+    pacing_stubs(ctx, 0xdcad20, 0xa9be4ff4, 0x11c10fc, 0x2951a408, 0x2650640)
+
+
+def frame_step(ctx):
+    pacing_stubs(ctx, 0x11269b8, 0xa9be7bfd, 0x151d3d0, 0xa9be7bfd, 0x1e93890)
+    here, emit, fs_site, fs_put, FS_STATE_OFF = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state
     # Held buttons: sead::ControllerBase::updateDerivativeParams_ (main+0xeb0ef0) adds s8 to each held button's count, a constant 1.0 (main+0xeb0f78..88), and raises the repeat bit
     # when fmod(count - delay, pulse) < s8: delays and pulses are counted in frames, so at 60 fps menus repeated twice as fast as at 30 (MacNativeGames 866beb9). s8 is now the VFR's
     # ratio (+0x3c: interval / base interval 2), 0.5 at a one-vsync step, 1.0 at two as shipped; the constant stays when there is no VFR yet or the ratio is not positive.
@@ -472,11 +486,17 @@ def frame_step(ctx):
     fs_put(0xf75ba4, [B(0xf75ba4, start) | 0x80000000], 'screen copy into a 16:9 picture (camera photo): the screen\'s middle 16:9 band, not the whole taller screen squashed into it')
 
 
-FRAME_STEP = {'cd57b23fa4bbad65803d9788c01821ee': frame_step}
+FRAME_STEP = {
+    '16a91992bba71201e98756f3bc8f5d2f': frame_step_150,
+    'cd57b23fa4bbad65803d9788c01821ee': frame_step,
+}
 
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
+    {'what': '1.5.0 frame pacing (sead and ksys::VFR)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': 'the framework and VFR use different entry sites on the older build',
+     'checked': 'both sites disassembled on Switch 1.5.0; the framework setter and VFR global observed in the Asahi guest'},
     {'what': 'interval controller: the lower bound and the GPU-time path', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'why': "sead::GameFrameworkNx's interval controller in this build; Tears of the Kingdom shares sead but not this code"},
     {'what': '60 fps frame step and render scale (ksys::VFR)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',

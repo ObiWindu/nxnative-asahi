@@ -369,6 +369,12 @@ def main(argv=None):
         link = gl / shader_source.name
         if shader_source.exists() and not link.exists():
             os.symlink(shader_source.resolve(), link)
+        cb_ext = g.dir / 'cb_extent.tsv'
+        cb_link = gl / 'cb_extent.tsv'
+        if cb_link.is_symlink() or cb_link.exists():
+            cb_link.unlink()
+        if cb_ext.is_file():
+            os.symlink(cb_ext.resolve(), cb_link)
     al = game_dir / 'aoc'
     if al.exists() or al.is_symlink(): al.unlink()
     if aoc:

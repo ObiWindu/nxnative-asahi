@@ -20,13 +20,21 @@ typedef struct {
     int rw;                     // storage buffer written by the shader
     int raw_id;                 // a sampler ID word, not a handle
     int fixed;                  // cbuf bytes read at fixed offsets
+    int cb_extent;              // max cbuf bytes proven read (0 = unbounded)
 } nvn_refl_bind;
+
+enum {
+    NVDK_UNKNOWN = 0, NVDK_SUPPORT, NVDK_C1, NVDK_DRVCB, NVDK_CBUF, NVDK_SBUF,
+    NVDK_CBSIZE, NVDK_SBLEN, NVDK_ZERO2K, NVDK_TBUF, NVDK_IMG_UBO, NVDK_TBUF_UBO,
+    NVDK_TEX_UBO, NVDK_SAMP_UBO, NVDK_TEX, NVDK_SAMP_TEX, NVDK_SAMP, NVDK_IMG, NVDK_SAMP_ID
+};
 
 typedef struct {
     uint32_t binding, set;
     VkDescriptorType type;
     uint32_t count;             // 1 for non-arrays, 0 for runtime arrays
     int refl;                   // index into rb[], -1 when the JSON has no entry
+    uint8_t kind_id;            // resolved NVDK_* kind for draw hot loop
     VkImageViewType view_type;   // expected 2D image shape, or VK_IMAGE_VIEW_TYPE_MAX_ENUM
     char name[40];              // the SPIR-V variable name (route B names it after its MSL argument)
 } nvn_desc_bind;
@@ -43,6 +51,8 @@ typedef struct {
     int nrb;
     uint8_t *c1;
     size_t c1_len;
+    VkBuffer c1_buf;
+    VkDeviceSize c1_off, c1_size;
     struct { int location; char type[16]; } vin[16];
     int nvin;
     int pos_attr, discard, color_mask;

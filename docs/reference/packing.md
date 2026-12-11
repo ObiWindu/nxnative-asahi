@@ -9,6 +9,14 @@
 - **Fix:** The launcher lets the host select modules from the profile's main build ID. The packager links the gate tables, cheat write maps and NRO manifest alongside the patched modules. Re-preparing an existing package adds its runtime tables.
 - **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md#asahi-linux-status).
 
+### A shared Asahi build cannot read its generated game profile
+
+- **Symptom:** CMake reports `No game profile at …/game.tsv` when a second local account rebuilds a prepared game, even though the file exists.
+- **Cause:** The atomic write installed a temporary file with owner-only permissions. This masked the read access inherited from the game's shared build directory.
+- **Fix:** Stage the profile in a private directory on the same filesystem. Create the staged file with ordinary output permissions so the directory defaults apply, then move it into place atomically.
+- **Check:** `test_nsp_incremental.py` checks the mode after the derived profile is created and after it is updated.
+- **Found on:** [Breath of the Wild on Asahi Linux](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
 ### Asahi reads shader libraries directly from images
 
 - **Symptom:** Preparing a game stores a second copy of its shader library and spends time unpacking thousands of files.

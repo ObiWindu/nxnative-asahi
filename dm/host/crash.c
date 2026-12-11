@@ -4,7 +4,6 @@
 #define DM_UC_LR(uc) ((uc)->uc_mcontext.regs[30])
 #define DM_UC_SP(uc) ((uc)->uc_mcontext.sp)
 #define DM_UC_FP(uc) ((uc)->uc_mcontext.regs[29])
-#define DM_UC_ESR(uc) 0
 #else
 #define DM_UC_X(uc, i) ((uc)->uc_mcontext->__ss.__x[(i)])
 #define DM_UC_PC(uc) ((uc)->uc_mcontext->__ss.__pc)
@@ -25,6 +24,32 @@
 #include <mach/mach.h>
 #include <stdatomic.h>
 #include <time.h>
+
+#ifdef __linux__
+#include <asm/sigcontext.h>
+
+// Linux AArch64 supplies ESR in an extension record on the signal frame.
+// Only a data abort from EL0 interprets ESR bit 6 as the access direction.
+static int fault_is_write(const ucontext_t *uc) {
+    const unsigned char *records = uc->uc_mcontext.__reserved;
+    size_t remaining = sizeof uc->uc_mcontext.__reserved;
+    while (remaining >= sizeof(struct _aarch64_ctx)) {
+        const struct _aarch64_ctx *head = (const void *)records;
+        if (head->size < sizeof *head || head->size > remaining || (head->size & 15)) break;
+        if (head->magic == ESR_MAGIC && head->size >= sizeof(struct esr_context)) {
+            const struct esr_context *record = (const void *)records;
+            return ((record->esr >> 26) & 0x3f) == 0x24 && (record->esr & (1u << 6));
+        }
+        remaining -= head->size;
+        records += head->size;
+    }
+    return 0;
+}
+#else
+static int fault_is_write(const ucontext_t *uc) {
+    return (DM_UC_ESR(uc) >> 6) & 1;
+}
+#endif
 
 static _Atomic uint64_t g_watch_last_ns;
 static _Atomic uint64_t g_watch_count;
@@ -145,7 +170,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
     if (sig == SIGSEGV || sig == SIGBUS) {
-        int is_write = (int)((DM_UC_ESR(uc) >> 6) & 1);   // The WnR bit of ESR
+        int is_write = fault_is_write(uc);
         for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
     }
     crash_gate(sig);

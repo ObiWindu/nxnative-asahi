@@ -22,6 +22,7 @@ pad_layout	full
 # patches.py FRAME_STEP); 30 when 60 does not hold, game time = real time. DM_FPS_TARGET=30 (Documents/env.txt on the iPhone) saves power; 0 runs the game's own
 # interval controller (with the 60 fps cuts, which also serve while the game's VFR override is set)
 fps_target	60
+nvn_exposure	0.7
 # Tested defaults for this game (iPhone 17 Pro Max, iOS 27.0.1, docked, 60 fps target; GitHub issues #142 / #159): present snapshots keep the GPU from idling between frames,
 # which iOS's clock governor reads as headroom (30 fps without them, a steady 60 for 300 s with them and the encode thread); render pipelines through MTL4Compiler give the
 # pipeline archive, the prepare step and the hybrid pipelines on the iPhone too (5,100 prewarm lines prepared in 0.28 s at start instead of compiling on first use)
@@ -32,7 +33,8 @@ pso_mtl4	on
 screen_aspect	on
 
 # ---- Versions ----
-# only the merged 1.9.0 copy is extracted; the base game's own build IDs are added when needed
+# Use the installed update. 1.5.0 gets a shader profile derived from its own files when 1.9.0 is absent.
+build	v720896	1.5.0	main=16a91992bba71201e98756f3bc8f5d2f	subsdk0=d9de423efc1512328c3c05378c7cb031	sdk=ba520906609c503227871a314a94fb5f
 build	v1114112	1.9.0	main=cd57b23fa4bbad65803d9788c01821ee	subsdk0=f39f4c431234c72eb520cfdd1001bbcf	sdk=574284b40c06cf1821a44857939083be
 package	v1114112
 shader_versions	v1114112

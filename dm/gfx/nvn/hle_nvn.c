@@ -558,6 +558,8 @@ static void ft_flush(const uint8_t *a, uint64_t n) {
 typedef struct { const uint8_t *lo, *hi; uint64_t stamp; } fl_span;
 static fl_span *g_fl; static size_t g_nfl, g_cfl; static pthread_mutex_t g_fl_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_fl_serial;
+static _Atomic uint64_t g_fl_epoch = 1;
+uint64_t nvn_flush_epoch(void) { return atomic_load_explicit(&g_fl_epoch, memory_order_acquire); }
 static size_t fl_find(const uint8_t *a, int touch) {   // the first span that ends after a (touch: or at a); g_fl_mu held
     size_t l = 0, h = g_nfl;
     while (l < h) { size_t m = (l + h) / 2; if (g_fl[m].hi < a || (!touch && g_fl[m].hi == a)) l = m + 1; else h = m; }
@@ -571,6 +573,7 @@ static void fl_add(const uint8_t *a, uint64_t n) {
     size_t i = fl_find(a, 1), j = i;
     if (i < g_nfl && g_fl[i].lo <= a && b <= g_fl[i].hi) {   // already covered (a buffer flushed every frame): its stamp still moves
         if (g_fl[i].stamp < st) g_fl[i].stamp = st;
+        atomic_fetch_add_explicit(&g_fl_epoch, 1, memory_order_release);
         pthread_mutex_unlock(&g_fl_mu); return;
     }
     while (j < g_nfl && g_fl[j].lo <= b) { if (g_fl[j].lo < a) a = g_fl[j].lo; if (g_fl[j].hi > b) b = g_fl[j].hi; j++; }   // spans i .. j-1 overlap or touch [a, b): merged into one
@@ -579,6 +582,7 @@ static void fl_add(const uint8_t *a, uint64_t n) {
         memmove(g_fl + i + 1, g_fl + i, (g_nfl - i) * sizeof *g_fl); g_nfl++;
     } else if (j > i + 1) { memmove(g_fl + i + 1, g_fl + j, (g_nfl - j) * sizeof *g_fl); g_nfl -= j - i - 1; }
     g_fl[i] = (fl_span){a, b, st};
+    atomic_fetch_add_explicit(&g_fl_epoch, 1, memory_order_release);
     pthread_mutex_unlock(&g_fl_mu);
 }
 // The newest serial of a flush overlapping [p, p + n), 0 if none did.
@@ -605,6 +609,7 @@ static void fl_drop(const uint8_t *a, uint64_t n) {   // a pool goes: its part o
         else if (s.hi > b) { g_fl[i].lo = b; break; }
         else { memmove(g_fl + i, g_fl + i + 1, (g_nfl - i - 1) * sizeof *g_fl); g_nfl--; }
     }
+    atomic_fetch_add_explicit(&g_fl_epoch, 1, memory_order_release);
     pthread_mutex_unlock(&g_fl_mu);
 }
 int nvn_flushed(const void *p, uint64_t n) {   // whether the CPU flushed any of [p, p + n)

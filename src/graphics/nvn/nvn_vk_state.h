@@ -30,7 +30,8 @@ typedef struct {
     uint32_t dispatch[3];
 } vk_state;
 
-typedef struct { int id; tex_t t; view_t v; int has_view, gone; int hnext; } tex_id_ent;
+struct tex_ent;
+typedef struct { int id; tex_t t; view_t v; int has_view, gone; int hnext; struct tex_ent *cached_tex; uint64_t cached_serial, cached_retire_gen; } tex_id_ent;
 typedef struct { int id; tex_t t; view_t v; int has_view, gone; int hnext; } img_id_ent;
 
 static vk_state g_st;
