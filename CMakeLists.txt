@@ -253,6 +253,11 @@ if(NXNATIVE_BUILD_TESTS)
   add_test(NAME vk_window COMMAND t_vk_window)
   set_tests_properties(vk_window PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
 
+  add_executable(t_window_prompt tests/t_window_prompt.c)
+  target_link_libraries(t_window_prompt PRIVATE nxnative_platform ${CMAKE_DL_LIBS})
+  add_test(NAME window_prompt COMMAND t_window_prompt)
+  set_tests_properties(window_prompt PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
+
   add_executable(t_vk_present tests/t_vk_present.c)
   target_link_libraries(t_vk_present PRIVATE nxnative_vk nxnative_memory nxnative_platform m)
   add_test(NAME vk_present COMMAND t_vk_present)

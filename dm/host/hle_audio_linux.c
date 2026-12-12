@@ -210,7 +210,6 @@ static void *null_sink(void *p) {
     size_t bytes = (size_t)FRAMES * (size_t)dch * 2;
     a->sink = dm_pcmout_open(dch);
     if (!a->sink) { LOG("[RED] audio #%d: cannot open the PCM output", a->id); return NULL; }
-    dm_pcmout_start(a->sink);
     for (int i = 0; i < NS; i++) {
         a->st[i].pcm = malloc(bytes);
         if (!a->st[i].pcm) die("audio staging buffer");
@@ -219,6 +218,7 @@ static void *null_sink(void *p) {
         a->st[i].avail = 1;
     }
     int in_flight = 0;
+    bool started = false;
     while (atomic_load_explicit(&a->null_run, memory_order_acquire)) {
         for (int i = 0; i < NS && in_flight < 3; i++) {
             if (!a->st[i].avail) continue;
@@ -229,6 +229,10 @@ static void *null_sink(void *p) {
             atomic_fetch_add_explicit(&g_render_calls, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&a->cb_n, 1, memory_order_relaxed);
             in_flight++;
+        }
+        if (!started && in_flight == 3) {
+            dm_pcmout_start(a->sink);
+            started = true;
         }
         aout_buf *r = dm_pcmout_released(a->sink);
         if (r) {

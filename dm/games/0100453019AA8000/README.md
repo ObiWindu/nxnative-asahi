@@ -133,7 +133,7 @@ XCI, 13.49 GiB. Its 82 archive entries pass a complete payload CRC check.
 
 ## Running on the Mac
 
-Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac`.
+Build with `scripts/nsp_build.py <NSP folder> -k <prod.keys> --platform mac`.
 Set `DM_ALIAS_SIZE=0x118000000` to reproduce the iPhone layout. The tested run
 used a visible window with the Metal HUD, real audio and `DM_PSO_PREBUILD=0`;
 the optional all-pairs pipeline preparation was stopped after confirming it

@@ -29,7 +29,7 @@ On the Mac: boot, the opening video and cinematics, the title screen, menus, cha
 
 ## Mac route
 
-Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac`.
+Build with `scripts/nsp_build.py <NSP folder> -k <prod.keys> --platform mac`.
 At the title screen, press A (or Space / Enter) to enter the main menu. Select Play / Start, choose a character, and start the run. In gameplay: left stick / WASD / arrow keys to move, Space / A to confirm or interact. Weapons fire automatically in survivor mode.
 
 ## Found on this game

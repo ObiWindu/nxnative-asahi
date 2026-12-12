@@ -17,7 +17,6 @@ TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
 import dmsh_chain
 import dmsh_pull
-import pso_offline
 
 
 def builder():
@@ -135,35 +134,6 @@ class Pairing(unittest.TestCase):
         dual = key('f1', 'pkg.bin', b'pixel')
         self.assertNotEqual(self.ns['pair_keyed'](v1, [f1]), self.ns['pair_keyed'](v1, [dual]))
 
-    @unittest.skipUnless(shutil.which('xcrun'), 'needs the Metal compiler')
-    def test_metal_archive_with_padded_regular_and_pulling_entries(self):
-        probe = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal-tt', '-version'], capture_output=True)
-        if probe.returncode: self.skipTest('no Metal toolchain')
-        src, _ = self.ns['vs_pad']('v', VS)
-        _, full = self.ns['vs_depth'](src)
-        pull, meta = dmsh_pull.variant(full)
-        self.assertIsNotNone(pull, meta)
-        for name, text in [('v_b', full), ('v_bp', pull), ('f1_b', pixel(1)), ('f6_b', pixel(6))]:
-            msl, air, lib = [self.root / (name + ext) for ext in ('.metal', '.air', '.metallib')]
-            msl.write_text(text)
-            for sdk in ('iphoneos', 'macosx'):
-                r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fpreserve-invariance', '-fmodules-cache-path=' + str(self.root / 'modules'), msl, '-o', air], capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, r.stderr)
-            # The archive below consumes the Mac libraries.
-            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', air, '-o', lib], check=True, capture_output=True)
-        bases = [(v, entry, f, 'main0') for v in ('v_b', 'v_bp') for entry in ('main0', 'main0_z') for f in ('f1_b', 'f6_b')]
-        plan = pso_offline.script(self.root, bases)
-        for base, desc in zip(bases, plan['pipeline_descriptors']['render_pipeline_descriptors']):
-            if base[0] == 'v_b':
-                desc['vertex_descriptor'] = {'attributes': [{'format': 'Float4', 'offset': 0, 'buffer_index': 0}],
-                                             'layouts': [{'stride': 16, 'step_function': 'PerVertex', 'step_rate': 1}]}
-        script = self.root / 'bases.mtl4-json'; script.write_text(json.dumps(plan))
-        archive = self.root / 'pairs.mtl4a'
-        osmin = pso_offline.os_min_default('macos')
-        r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal-tt', '-arch', 'applegpu_g13s', '-macos-version-min', osmin, script, '-o', archive],
-                           env=dict(os.environ, TMPDIR=str(self.root)), capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue(archive.is_file())
 
 
 class VariationPairs(unittest.TestCase):

@@ -30,7 +30,7 @@ def load(name, path):
     return mod
 
 
-nsp = load('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+nsp = load('nsp_build', REPO / 'scripts/nsp_build.py')
 BOUND = 10.0   # seconds any one stop may take here (the grace periods below are shorter)
 
 
@@ -169,13 +169,13 @@ class Cli(Tree):
     """cli's SIGTERM and SIGHUP handlers: set while it runs, the caller's again after it, whichever way it ends"""
     def setUp(self):
         super().setUp()
-        for cm in (mock.patch.object(nsp, 'PROG', nsp.Progress('off')), contextlib.redirect_stdout(io.StringIO()), mock.patch.object(nsp, 'parse_args')):
+        for cm in (mock.patch.object(nsp, 'PROG', nsp.Progress('off')), contextlib.redirect_stdout(io.StringIO())):
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
         self.mine = lambda *a: None
         for sig in nsp.STOPS: self.addCleanup(signal.signal, sig, signal.signal(sig, self.mine))
 
     def cli(self, main):
-        with mock.patch.object(nsp, 'main', side_effect=main): code = nsp.cli([])
+        code = nsp.cli(main, [])
         for sig in nsp.STOPS: self.assertIs(signal.getsignal(sig), self.mine)
         return code
 

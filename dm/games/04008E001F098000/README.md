@@ -18,7 +18,7 @@ There is no game-specific patch and no rewriter cut. Everything else it needed i
 
 ## Files
 
-- A dump folder (`base/`, `updates/65536/`): `build_ipa_from_nsp.py <folder> --platform mac` packs it with no keys. The display version is not known (a dump has no control data): the `build` row has `?`.
+- A dump folder (`base/`, `updates/65536/`): `nsp_build.py <folder> --platform mac` packs it with no keys. The display version is not known (a dump has no control data): the `build` row has `?`.
 - The RomFS holds 48,576 files, 9.7 GB packed; the marker is `Tex/RBake_Scene_AnnaBoxingDesign00Scene_d1_t0.bntx.zs`.
 - An FTP dump keeps a `.listing` in every folder. Packed with them, the game crashed at `main+0x9d7c60` listing its `Parameter` folders; the packer now leaves them out ([A dump tool's `.listing` files in the game's folders](../../../docs/reference/packing.md#a-dump-tools-listing-files-in-the-games-folders)).
 

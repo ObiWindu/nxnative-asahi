@@ -52,8 +52,14 @@ int main(void) {
         "layout(set=0,binding=2) uniform samplerCube tex;\n"
         "layout(location=0) out vec4 outColor;\n"
         "void main(){ outColor=texture(tex,vec3(0.0,0.0,1.0)); }\n";
-    uint8_t *vsp = NULL, *fsp = NULL; size_t vsn = 0, fsn = 0;
-    if (compile_shader(lib, vs_src, 0, "t.vert", &vsp, &vsn) || compile_shader(lib, fs_src, 1, "t.frag", &fsp, &fsn)) {
+    const char *array_fs_src =
+        "#version 450\n"
+        "layout(set=0,binding=2) uniform samplerCubeArray tex;\n"
+        "layout(location=0) out vec4 outColor;\n"
+        "void main(){ outColor=texture(tex,vec4(0.0,0.0,1.0,0.0)); }\n";
+    uint8_t *vsp = NULL, *fsp = NULL, *array_fsp = NULL; size_t vsn = 0, fsn = 0, array_fsn = 0;
+    if (compile_shader(lib, vs_src, 0, "t.vert", &vsp, &vsn) || compile_shader(lib, fs_src, 1, "t.frag", &fsp, &fsn) ||
+        compile_shader(lib, array_fs_src, 1, "t.array.frag", &array_fsp, &array_fsn)) {
         printf("FAIL: shaderc compile\n"); return 1;
     }
     // SHA-256 of 0x880 zero bytes, and of the same with byte 0 = 1: the keys
@@ -70,6 +76,11 @@ int main(void) {
     snprintf(path, sizeof path, "%s/%s_b.json", dir, fkey);
     const char *fsjson = "{\"stage\":\"ps\",\"entry\":\"main\",\"bindings\":[{\"arg_id\":2,\"kind\":\"tex\",\"reg\":0}],\"vertex_inputs\":[],\"raster\":{\"colors\":[0]}}\n";
     if (put(path, fsjson, strlen(fsjson))) { printf("FAIL: write fs json\n"); return 1; }
+    const char *array_fkey = "4764cc257d24a328";
+    snprintf(path, sizeof path, "%s/%s_b.spv", dir, array_fkey);
+    if (put(path, array_fsp, array_fsn)) { printf("FAIL: write cube-array fs\n"); return 1; }
+    snprintf(path, sizeof path, "%s/%s_b.json", dir, array_fkey);
+    if (put(path, fsjson, strlen(fsjson))) { printf("FAIL: write cube-array fs json\n"); return 1; }
 
     int g_fail = 0;
     NVNdeviceBuilder db; NVNdevice dev;
@@ -126,6 +137,12 @@ int main(void) {
     CHECK(NVNF(nvnProgramInitialize)(&prog, &dev) == 1, "program initializes");
     NVNshaderData sd[2] = {{0, ctl_vs}, {0, ctl_ps}};
     CHECK(NVNF(nvnProgramSetShaders)(&prog, 2, sd) == 1, "program takes the two stages");
+    static uint8_t ctl_array_ps[0x880];
+    ctl_array_ps[0] = 2;
+    NVNprogram array_prog;
+    CHECK(NVNF(nvnProgramInitialize)(&array_prog, &dev) == 1, "cube-array program initializes");
+    NVNshaderData array_sd[2] = {{0, ctl_vs}, {0, ctl_array_ps}};
+    CHECK(NVNF(nvnProgramSetShaders)(&array_prog, 2, array_sd) == 1, "cube-array program takes the two stages");
 
     float *verts = (float *)(storage + 0x8000);
     verts[0] = -0.5f; verts[1] = -0.5f;
@@ -168,6 +185,16 @@ int main(void) {
     CHECK(corner[2] > 200 && corner[0] < 40, "clear reached the target corner: %u %u %u", corner[0], corner[1], corner[2]);
     CHECK(mid[0] > 200 && mid[1] < 40 && mid[2] > 200,
           "samplerCube +Z face reached the centre: %u %u %u", mid[0], mid[1], mid[2]);
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferClearColor)(&cb, 0, blue, 0xf);
+    NVNF(nvnCommandBufferBindProgram)(&cb, &array_prog, 3);
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_read_texels(&tex, 0, 0, &all, px, 64 * 4, 64 * 4);
+    CHECK(mid[0] > 200 && mid[1] < 40 && mid[2] > 200,
+          "samplerCubeArray reads a single-cube texture: %u %u %u", mid[0], mid[1], mid[2]);
     printf("\n%s (%d failure%s)\n", g_fail ? "NVN CUBEMAP TEST FAILED" : "NVN CUBEMAP TEST PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

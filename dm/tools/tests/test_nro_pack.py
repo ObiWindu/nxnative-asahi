@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+spec = importlib.util.spec_from_file_location('nsp_build', REPO / 'scripts/nsp_build.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 
 

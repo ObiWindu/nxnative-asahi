@@ -11,7 +11,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games')); sys.path.insert(0, str(REPO / 'dm/tools'))
 import profile_guess
 sys.path.insert(0, str(REPO / 'scripts'))
-nsp = importlib.import_module('build_ipa_from_nsp')
+nsp = importlib.import_module('nsp_build')
 vars(nsp)['pg'] = profile_guess   # main sets it (through vars: pyright does not know the module global)
 
 

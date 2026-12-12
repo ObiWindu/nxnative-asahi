@@ -34,7 +34,7 @@ No game-specific code patches or frame-rate overrides. The existing function-mat
 
 ## Mac routes
 
-Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac-app` for a Mac app, or omit `--platform` for an unsigned IPA.
+Build with `scripts/nsp_build.py <NSP folder> -k <prod.keys> --platform mac-app` for a Mac app, or omit `--platform` for an unsigned IPA.
 
 - A advances the title and selects New Game. Plus opens the narration, dialogue and credits march's Skip prompt; wait for it to open, then Left and A select Yes (the default is No). The credits march leads into Narshe; A advances Wedge's dialogue, and Plus closes the controls tutorial.
 - Move north along the central street until the two guards stop the party. A advances their dialogue into the battle. Y enables the game's auto-battle; it defeats both guards and reaches the results screen. A advances results and returns to the street.

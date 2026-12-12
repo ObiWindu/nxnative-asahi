@@ -46,7 +46,7 @@ Final artifacts: `Sid Meier's Civilization VI.app` (24.3 GB, ad-hoc signature ve
 
 ## Mac route
 
-Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac-app` for the standalone Mac app, `--platform mac` for the development host, or the default for an unsigned IPA. The game's work folder contains a dedicated `civ6host` and `run.py` diagnostic helper; extracted assets, logs and saves remain outside the repository.
+Build with `scripts/nsp_build.py <NSP folder> -k <prod.keys> --platform mac-app` for the standalone Mac app, `--platform mac` for the development host, or the default for an unsigned IPA. The game's work folder contains a dedicated `civ6host` and `run.py` diagnostic helper; extracted assets, logs and saves remain outside the repository.
 
 The tested save is `run/save/appdataparent/Sid Meier's Civilization VI/Saves/Single/auto/AutoSave_0001.Sav`. After startup, A enters Single Player and A resumes the game. When the restored leader screen shows Continue Game, A enters the map. Timing depends on the legal screen and whether the introductory video is enabled. The local test setting `PlayIntroVideo 0` skips that video; the port does not modify it automatically.
 

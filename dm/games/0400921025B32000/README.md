@@ -21,7 +21,7 @@ There is no game-specific patch and no cut: the rewriter needs only [a site for 
 
 ## On the Mac
 
-- `python3 scripts/build_ipa_from_nsp.py <folder> --platform mac` builds the Mac shaders and the host and prints the run command; the first build takes about 7 minutes, 3 of them for the shaders and 1.5 for the 26 GB RomFS image.
+- `python3 scripts/nsp_build.py <folder> --platform mac` builds the Mac shaders and the host and prints the run command; the first build takes about 7 minutes, 3 of them for the shaders and 1.5 for the 26 GB RomFS image.
 - The game makes four allocators in its heap: system 128 MB, main 2,304 MB, nvn (CPU) 1,536 MB and nvn 2,048 MB.
 - From an empty save, through `DM_CTL`: the title (New Game first) is up about 50 s after boot. `A` (New Game), `A` (Normal), `A` (Action style) start the intro cutscene; `A` held 2.5 s at its Skip prompt goes to the first Cyber Space stage, a few seconds of loading. `LUp` runs, `A` jumps.
 

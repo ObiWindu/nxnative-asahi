@@ -36,7 +36,7 @@ The automatic region check measured an 8 GB region at alias +0.06 GB, opened thr
 
 ## Mac route
 
-Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac` (or `--platform mac-app` for a standalone app). The work folder has `run.py`: `boot <log> <seconds>`, `step <shot> <buttons...>`, `ctl <line...>` and `stop`; it uses a dedicated `civ7host`, window, sound and Metal HUD. The build's `run/save` holds the tested quick save.
+Build with `scripts/nsp_build.py <NSP folder> -k <prod.keys> --platform mac` (or `--platform mac-app` for a standalone app). The work folder has `run.py`: `boot <log> <seconds>`, `step <shot> <buttons...>`, `ctl <line...>` and `stop`; it uses a dedicated `civ7host`, window, sound and Metal HUD. The build's `run/save` holds the tested quick save.
 
 From the main menu: A on New Game; Right, A selects Ada Lovelace; A opens Great Britain's details, A selects it; A continues the default small-map setup. On Overview, Down, A chooses Launch Game. After generation, A begins; R skips the introductory help cards. On the map, A selects the starting hex, A opens the founder's actions, Right, A founds London. Plus, Down, A quick-saves. Touch input was not needed for this route.
 

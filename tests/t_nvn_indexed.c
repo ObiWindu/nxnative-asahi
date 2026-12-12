@@ -166,6 +166,9 @@ int main(void) {
     NVNcounterData *counter = (NVNcounterData *)(storage + 0xa100);
     counter[0] = (NVNcounterData){17, 0};
     counter[1] = (NVNcounterData){1, 0};
+    // A timestamp overwrites an earlier samples-passed report at this address.
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)counter);
     NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_TIMESTAMP_TOP,
         (NVNbufferAddress)(uintptr_t)counter);
     NVNF(nvnCommandBufferSetRenderEnableConditional)(&cb,
@@ -210,6 +213,145 @@ int main(void) {
     CHECK(base_vertex_quad[0] > 200 && base_vertex_quad[1] < 40 && base_vertex_quad[2] < 40,
           "false equal and not-equal render conditions suppress draws and clears: left %u %u %u",
           base_vertex_quad[0], base_vertex_quad[1], base_vertex_quad[2]);
+    // Sample reports accumulate across submissions until reset. The same
+    // triangle and render state should contribute the same sample count twice.
+    NVNcounterData *samples = (NVNcounterData *)(storage + 0xa300);
+    samples[0] = (NVNcounterData){UINT64_MAX, 0};
+    samples[1] = (NVNcounterData){UINT64_MAX, 0};
+    samples[2] = (NVNcounterData){UINT64_MAX, 0};
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferResetCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    NVNF(nvnCommandBufferDrawElements)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, (NVNbufferAddress)(uintptr_t)idx);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[0]);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    NVNF(nvnQueueFinish)(&q);
+
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferDrawElements)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, (NVNbufferAddress)(uintptr_t)idx);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[1]);
+    NVNF(nvnCommandBufferResetCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[2]);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    NVNF(nvnQueueFinish)(&q);
+    CHECK(samples[0].counter > 0 && samples[0].counter != UINT64_MAX &&
+          samples[1].counter == 2 * samples[0].counter && samples[2].counter == 0,
+          "samples-passed reports accumulate across submissions and reset: %llu %llu %llu",
+          (unsigned long long)samples[0].counter, (unsigned long long)samples[1].counter,
+          (unsigned long long)samples[2].counter);
+    // A condition in the same submission must see the just-reported count.
+    samples[3] = (NVNcounterData){0, 0};
+    samples[4] = (NVNcounterData){0, 0};
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferClearColor)(&cb, 0, blue, 0xf);
+    NVNF(nvnCommandBufferResetCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    NVNF(nvnCommandBufferDrawElements)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, (NVNbufferAddress)(uintptr_t)idx);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[3]);
+    NVNF(nvnCommandBufferSetRenderEnableConditional)(&cb,
+        NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL, (NVNbufferAddress)(uintptr_t)&samples[3]);
+    NVNF(nvnCommandBufferClearColor)(&cb, 0, green, 0xf);
+    NVNF(nvnCommandBufferSetRenderEnable)(&cb, 1);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_read_texels((const tex_t *)&tex, 0, 0, &all, px, 64 * 4, 64 * 4);
+    CHECK(samples[3].counter > 0 && px[2] > 200 && px[1] < 40,
+          "conditional clear sees a preceding samples-passed report: %llu, corner %u %u %u",
+          (unsigned long long)samples[3].counter, px[0], px[1], px[2]);
+    // Each NVN queue owns its running counter.
+    NVNqueue q2;
+    static uint8_t qmem2[1 << 20] __attribute__((aligned(4096)));
+    NVNF(nvnQueueBuilderSetQueueMemory)(&qb, qmem2, qsz);
+    CHECK(NVNF(nvnQueueInitialize)(&q2, &qb) == 1, "second queue initializes");
+    samples[5] = (NVNcounterData){UINT64_MAX, 0};
+    samples[6] = (NVNcounterData){UINT64_MAX, 0};
+    samples[7] = (NVNcounterData){UINT64_MAX, 0};
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferDrawElements)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, (NVNbufferAddress)(uintptr_t)idx);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[7]);
+    NVNF(nvnCommandBufferResetCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[5]);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q2, 1, &h);
+    NVNF(nvnQueueFinish)(&q2);
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[6]);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    NVNF(nvnQueueFinish)(&q);
+    CHECK(samples[7].counter == samples[3].counter && samples[5].counter == 0 &&
+          samples[6].counter == samples[3].counter,
+          "sample counters start before reset and remain independent across queues: %llu %llu %llu",
+          (unsigned long long)samples[7].counter, (unsigned long long)samples[5].counter,
+          (unsigned long long)samples[6].counter);
+    NVNF(nvnQueueFinalize)(&q2);
+
+    // The scissor excludes the triangle, so the precise query must report zero.
+    samples[8] = (NVNcounterData){UINT64_MAX, 0};
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferSetScissor)(&cb, 0, 0, 1, 1);
+    NVNF(nvnCommandBufferResetCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    NVNF(nvnCommandBufferDrawElements)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, (NVNbufferAddress)(uintptr_t)idx);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[8]);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    NVNF(nvnQueueFinish)(&q);
+    CHECK(samples[8].counter == 0, "scissored-out triangle contributes zero samples: %llu",
+          (unsigned long long)samples[8].counter);
+    // Count only fragments that pass the depth test, including when a depth
+    // clear splits the interval into different Vulkan render passes.
+    NVNtextureBuilder depth_builder;
+    NVNtexture depth_tex;
+    NVNF(nvnTextureBuilderSetDefaults)(&depth_builder);
+    NVNF(nvnTextureBuilderSetDevice)(&depth_builder, &dev);
+    NVNF(nvnTextureBuilderSetTarget)(&depth_builder, NVN_TEXTURE_TARGET_2D);
+    NVNF(nvnTextureBuilderSetSize2D)(&depth_builder, 64, 64);
+    NVNF(nvnTextureBuilderSetFormat)(&depth_builder, NVN_FORMAT_DEPTH32F);
+    NVNF(nvnTextureBuilderSetFlags)(&depth_builder, NVN_TEXTURE_FLAGS_LINEAR);
+    NVNF(nvnTextureBuilderSetStorage)(&depth_builder, &pool, 0x30000);
+    CHECK(NVNF(nvnTextureInitialize)(&depth_tex, &depth_builder) == 1, "query depth target initializes");
+    NVNdepthStencilState query_depth;
+    NVNF(nvnDepthStencilStateSetDefaults)(&query_depth);
+    NVNF(nvnDepthStencilStateSetDepthTestEnable)(&query_depth, 1);
+    NVNF(nvnDepthStencilStateSetDepthWriteEnable)(&query_depth, 0);
+    NVNF(nvnDepthStencilStateSetDepthFunc)(&query_depth, NVN_DEPTH_FUNC_LESS);
+    samples[9] = (NVNcounterData){UINT64_MAX, 0};
+    samples[10] = (NVNcounterData){UINT64_MAX, 0};
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferSetRenderTargets)(&cb, 1, color, NULL, &depth_tex, NULL);
+    NVNF(nvnCommandBufferSetScissor)(&cb, 0, 0, 64, 64);
+    NVNF(nvnCommandBufferBindDepthStencilState)(&cb, &query_depth);
+    NVNF(nvnCommandBufferClearDepthStencil)(&cb, 0.0f, 1, 0, 0);
+    NVNF(nvnCommandBufferResetCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    NVNF(nvnCommandBufferDrawElements)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, (NVNbufferAddress)(uintptr_t)idx);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[9]);
+    NVNF(nvnCommandBufferClearDepthStencil)(&cb, 1.0f, 1, 0, 0);
+    NVNF(nvnCommandBufferDrawElements)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES,
+        NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, (NVNbufferAddress)(uintptr_t)idx);
+    NVNF(nvnCommandBufferReportCounter)(&cb, NVN_COUNTER_TYPE_SAMPLES_PASSED,
+        (NVNbufferAddress)(uintptr_t)&samples[10]);
+    h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &h);
+    NVNF(nvnQueueFinish)(&q);
+    CHECK(samples[9].counter == 0 && samples[10].counter == samples[3].counter,
+          "depth-rejected and depth-passing draws report expected samples: %llu %llu",
+          (unsigned long long)samples[9].counter, (unsigned long long)samples[10].counter);
     printf("\n%s (%d failure%s)\n", g_fail ? "NVN INDEXED DRAW TEST FAILED" : "NVN INDEXED DRAW TEST PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

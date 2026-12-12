@@ -93,9 +93,9 @@
 - Scripts the user runs live in `scripts/` at the repository root; each runs
   from a terminal and exits non-zero on error. The Asahi entry points are
   `build_asahi_from_nsp.py` (prepare a game), `build_asahi.sh` (build/test) and
-  `build_asahi_games.sh` (per-profile runtimes). `build_ipa_from_nsp.py` remains
-  the shared extraction/rewrite/shader-split core used by the Asahi script; it
-  is not the Asahi packaging path. `tools/kateai_graph.py` regenerates the Kate
+  `build_asahi_games.sh` (per-profile runtimes). `nsp_build.py` is the shared
+  extraction/rewrite/shader-split core the Asahi script imports (library, no
+  CLI; the Apple packer that used to share it is gone). `tools/kateai_graph.py` regenerates the Kate
   AI project graph at `.kateai/project_graph.json` (generated and git-ignored).
   Tools that only agents or other scripts call stay under `dm/`.
 - Game files, keys and anything extracted from them live in the game's own

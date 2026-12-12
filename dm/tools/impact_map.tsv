@@ -20,7 +20,7 @@ dm/games/*/smoke.tsv	-	a harness route
 dm/games/*/bench.tsv	-	a benchmark route
 dm/games/*/usage.tsv	-	a usage manifest
 dm/games/*	profile	one game's profile
-scripts/build_ipa_from_nsp.py	*:*	packing: every game's build
+scripts/nsp_build.py	*:*	packing: every game's build
 scripts/pack_nup.py	*:*	NUP packing: games built from NUP containers
 scripts/bench.py	-	the benchmark
 dm/tools/usage.py	-	the usage manifests
@@ -80,7 +80,6 @@ dm/third_party/ryujinx/*/InstEmitMemory.cs	shader:buffer_atomic	global and share
 dm/third_party/ryujinx/*	shader:stage:*	fallback: any other translator change
 dm/gfx/tools/vk_shaders.py	api:vulkan	Vulkan shaders
 dm/gfx/tools/gl_shaders.py	api:gl	OpenGL shaders
-dm/gfx/tools/pso_offline.py	present:pipeline_prebuild	the offline pipeline archive of the Mac app and the iPhone
 dm/gfx/tools/c1_guard.py	shader:stage:*	the c1 guard table
 dm/gfx/tools/cb_extent.py	shader:stage:*	the uniform read extents
 dm/gfx/tools/shader_split.py	shader:stage:*	the shader tables (after a split)

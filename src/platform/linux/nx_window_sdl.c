@@ -2,15 +2,18 @@
 #include "platform/linux/nx_platform.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dm_input.h"   // host input seam (dm/host/dm_input.h)
+#include "ctrl_prompt.h" // the controller applet prompt state machine (dm/host)
 // The unit tests link the platform layer without the HID service; the app has
 // the strong definitions in hle_hid.c.
 extern void dm_input_set(uint64_t, int32_t, int32_t, int32_t, int32_t) __attribute__((weak));
 extern void dm_pad_set_player(int, uint64_t, int32_t, int32_t, int32_t, int32_t) __attribute__((weak));
 extern void dm_pad_players(uint32_t) __attribute__((weak));
+extern int dm_players_reported(void) __attribute__((weak));
 
 // SDL3 ABI subset. The runtime library is a distribution package; the dev
 // headers are not required. Keep this list in sync with the SDL3 API version
@@ -24,10 +27,18 @@ typedef uint32_t SDL_JoystickID;
 enum { SDL_INIT_VIDEO = 0x00000020u, SDL_INIT_JOYSTICK = 0x00000200u, SDL_INIT_GAMEPAD = 0x00002000u, SDL_INIT_AUDIO = 0x00000010u };
 enum { SDL_WINDOW_VULKAN = 0x10000000ull, SDL_WINDOW_RESIZABLE = 0x00000020ull };
 enum { SDL_EVENT_QUIT = 0x100, SDL_EVENT_WINDOW_CLOSE_REQUESTED = 0x210 };
+enum { SDL_EVENT_KEY_DOWN = 0x300, SDL_EVENT_TEXT_INPUT = 0x303 };
+// SDL_KeyboardEvent fields used here, by byte offset (SDL3 ABI, stable):
+// type@0, timestamp@8, windowID@16, which@20, scancode@24, key@28.
+enum { EV_SCANCODE_OFF = 24, EV_TEXT_OFF = 24 };
+// SDL scancodes (physical keys, stable): Return, Escape, Backspace.
+enum { SC_RETURN = 40, SC_ESCAPE = 41, SC_BACKSPACE = 42 };
 
 typedef struct {
     void *pfn;
 } NxSdlSym;
+
+enum win_session { WIN_NONE, WIN_TEXT, WIN_CTRL };
 
 struct NxWindow {
     void *lib;
@@ -35,8 +46,24 @@ struct NxWindow {
     int vulkan;
     int should_close;
     char backend[32];
+    char title[128];
     SDL_Gamepad *pads[8];
     int npads;
+    // Modal prompt session (text input or controller applet), fed by the
+    // pump thread and waited on by the guest thread.
+    enum win_session session;
+    pthread_mutex_t session_mu;
+    pthread_cond_t session_cv;
+    int session_done;          // the waiting thread has its answer
+    int session_result;        // text: 1 ok / 0 cancel; ctrl: q.ok once settled
+    char *text_buf;
+    size_t text_len, text_cap; // text_cap excludes the NUL
+    ctrl_prompt ctrl;
+    int ev_confirm, ev_cancel; // key edges seen since the last pump step
+    uint64_t last_kb;          // button levels from the last poll_input
+    uint64_t last_pad;         // first gamepad's buttons, same poll
+    char ctrl_title[192];      // last prompt title set (avoid per-pump churn)
+    int session_init;
 };
 
 static void *g_sdl;
@@ -48,6 +75,9 @@ static const char *(*p_SDL_GetError)(void);
 static SDL_Window *(*p_SDL_CreateWindow)(const char *, int, int, SDL_WindowFlags);
 static void (*p_SDL_DestroyWindow)(SDL_Window *);
 static bool (*p_SDL_PollEvent)(void *);
+static bool (*p_SDL_WaitEventTimeout)(void *, int32_t);
+static bool (*p_SDL_StartTextInput)(SDL_Window *);
+static bool (*p_SDL_StopTextInput)(SDL_Window *);
 static bool (*p_SDL_GetWindowSizeInPixels)(SDL_Window *, int *, int *);
 static const char *(*p_SDL_GetCurrentVideoDriver)(void);
 static const char *const *(*p_SDL_Vulkan_GetInstanceExtensions)(uint32_t *);
@@ -75,6 +105,7 @@ static int sdl_load(void) {
     }
     LOAD(SDL_Init); LOAD(SDL_InitSubSystem); LOAD(SDL_Quit); LOAD(SDL_GetError);
     LOAD(SDL_CreateWindow); LOAD(SDL_DestroyWindow); LOAD(SDL_PollEvent);
+    LOAD(SDL_WaitEventTimeout); LOAD(SDL_StartTextInput); LOAD(SDL_StopTextInput);
     LOAD(SDL_GetWindowSizeInPixels); LOAD(SDL_GetCurrentVideoDriver);
     LOAD(SDL_Vulkan_GetInstanceExtensions); LOAD(SDL_Vulkan_CreateSurface);
     LOAD(SDL_SetWindowTitle); LOAD(SDL_SetWindowSize);
@@ -106,6 +137,10 @@ NxWindow *nx_window_create(const char *title, int width, int height, int vulkan,
     w->lib = g_sdl;
     w->win = win;
     w->vulkan = vulkan;
+    snprintf(w->title, sizeof w->title, "%s", title ? title : "nxnative");
+    pthread_mutex_init(&w->session_mu, NULL);
+    pthread_cond_init(&w->session_cv, NULL);
+    w->session_init = 1;
     const char *drv = p_SDL_GetCurrentVideoDriver();
     snprintf(w->backend, sizeof w->backend, "%s", drv ? drv : "unknown");
     NX_LOGI("window: %dx%d, backend %s, Vulkan %s", width, height, w->backend, vulkan ? "yes" : "no");
@@ -114,6 +149,15 @@ NxWindow *nx_window_create(const char *title, int width, int height, int vulkan,
 
 void nx_window_destroy(NxWindow *w) {
     if (!w) return;
+    if (w->session_init) {
+        pthread_mutex_lock(&w->session_mu);
+        w->session_done = 1; w->session_result = 0; w->session = WIN_NONE;
+        pthread_cond_broadcast(&w->session_cv);
+        pthread_mutex_unlock(&w->session_mu);
+        pthread_mutex_destroy(&w->session_mu);
+        pthread_cond_destroy(&w->session_cv);
+    }
+    free(w->text_buf);
     if (w->win) p_SDL_DestroyWindow(w->win);
     free(w);
 }
@@ -154,7 +198,9 @@ static void poll_input(NxWindow *w) {
         if (k[9]) kb |= DM_BTN_LS;    // F
         if (k[10]) kb |= DM_BTN_RS;   // G
     }
-    if (dm_input_set) dm_input_set(kb, lx, ly, rx, ry);
+    w->last_kb = kb;
+    w->last_pad = 0;
+    if (dm_input_set && w->session == WIN_NONE) dm_input_set(kb, lx, ly, rx, ry);
 
     int n = 0;
     SDL_JoystickID *ids = p_SDL_GetGamepads(&n);
@@ -191,24 +237,198 @@ static void poll_input(NxWindow *w) {
         int bx = p_SDL_GetGamepadAxis(g, 2), by = -p_SDL_GetGamepadAxis(g, 3);
         if (p_SDL_GetGamepadAxis(g, 4) > 8000) b |= DM_BTN_ZL;
         if (p_SDL_GetGamepadAxis(g, 5) > 8000) b |= DM_BTN_ZR;
-        if (dm_pad_set_player) dm_pad_set_player(0, b, ax, ay, bx, by);
-        if (dm_pad_players) dm_pad_players(1);
-    } else if (dm_pad_players) {
+        w->last_pad = b;
+        if (w->session == WIN_NONE) {
+            if (dm_pad_set_player) dm_pad_set_player(0, b, ax, ay, bx, by);
+            if (dm_pad_players) dm_pad_players(1);
+        }
+    } else if (dm_pad_players && w->session == WIN_NONE) {
         dm_pad_players(0);
     }
+}
+
+static void session_finish(NxWindow *w, int result) {
+    pthread_mutex_lock(&w->session_mu);
+    w->session_done = 1;
+    w->session_result = result;
+    if (w->session == WIN_TEXT) w->session = WIN_NONE; // late events must not edit the answer
+    pthread_cond_broadcast(&w->session_cv);
+    pthread_mutex_unlock(&w->session_mu);
+}
+
+static void text_append(NxWindow *w, const char *s) {
+    if (!w->text_buf || !s) return;
+    size_t n = strlen(s);
+    if (w->text_len + n > w->text_cap) n = w->text_cap - w->text_len;
+    memcpy(w->text_buf + w->text_len, s, n);
+    w->text_len += n;
+    w->text_buf[w->text_len] = '\0';
+}
+
+static void text_pop_codepoint(NxWindow *w) {
+    if (!w->text_buf || !w->text_len) return;
+    size_t n = w->text_len - 1;
+    while (n > 0 && ((unsigned char)w->text_buf[n] & 0xC0) == 0x80) n--;
+    w->text_len = n;
+    w->text_buf[n] = '\0';
+}
+
+static void handle_event(NxWindow *w, const unsigned char *ev) {
+    uint32_t type;
+    memcpy(&type, ev, sizeof type);
+    if (type == SDL_EVENT_QUIT || type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+        w->should_close = 1;
+        if (w->session != WIN_NONE) session_finish(w, 0); // closed as the player would
+        return;
+    }
+    if (type == SDL_EVENT_KEY_DOWN) {
+        int32_t scancode;
+        memcpy(&scancode, ev + EV_SCANCODE_OFF, sizeof scancode);
+        if (scancode == SC_RETURN) w->ev_confirm = 1;
+        if (scancode == SC_ESCAPE) w->ev_cancel = 1;
+        if (w->session == WIN_TEXT) {
+            if (scancode == SC_RETURN) session_finish(w, 1);
+            else if (scancode == SC_ESCAPE) session_finish(w, 0);
+            else if (scancode == SC_BACKSPACE) text_pop_codepoint(w);
+        }
+    } else if (type == SDL_EVENT_TEXT_INPUT && w->session == WIN_TEXT) {
+        const char *text;
+        memcpy(&text, ev + EV_TEXT_OFF, sizeof text);
+        text_append(w, text);
+    }
+}
+
+// One controller-prompt step per pump, with the levels this poll read:
+// A/B on keyboard or the first SDL gamepad, Return/Escape edges from events.
+static void step_ctrl(NxWindow *w) {
+    if (w->session != WIN_CTRL) return;
+    int joined = dm_players_reported ? dm_players_reported() : (w->npads > 0 ? 1 : 0);
+    int waiting = w->npads > joined ? w->npads - joined : 0;
+    uint64_t any = w->last_kb | w->last_pad;
+    int a = (any & (DM_BTN_A | DM_BTN_PLUS)) != 0;
+    int b = (any & DM_BTN_B) != 0;
+    cp_step(&w->ctrl, joined, waiting, a, b, w->ev_confirm, w->ev_cancel);
+    w->ev_confirm = w->ev_cancel = 0;
+    if (w->ctrl.phase == CP_SETTLE && !w->session_done) session_finish(w, w->ctrl.ok);
+    if (w->ctrl.phase == CP_IDLE) {
+        // Settled and buttons released: the session no longer blocks input.
+        // The waiting thread already has its answer; just clear the mode.
+        pthread_mutex_lock(&w->session_mu);
+        if (w->session == WIN_CTRL) w->session = WIN_NONE;
+        pthread_mutex_unlock(&w->session_mu);
+        p_SDL_SetWindowTitle(w->win, w->title);
+    } else {
+        char line[32], title[192];
+        cp_text(NULL, CP_TEXT_COUNT, &w->ctrl, line, sizeof line);
+        snprintf(title, sizeof title, "%s", line);
+        if (strcmp(title, w->ctrl_title)) {
+            snprintf(w->ctrl_title, sizeof w->ctrl_title, "%s", title);
+            p_SDL_SetWindowTitle(w->win, title);
+        }
+    }
+}
+
+static int pump_tail(NxWindow *w) {
+    poll_input(w);
+    step_ctrl(w);
+    return !w->should_close;
 }
 
 int nx_window_poll(NxWindow *w) {
     if (!w) return 0;
     _Alignas(uint64_t) unsigned char ev[256];
-    while (p_SDL_PollEvent(ev)) {
-        uint32_t type;
-        memcpy(&type, ev, sizeof type);
-        if (type == SDL_EVENT_QUIT || type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-            w->should_close = 1;
+    while (p_SDL_PollEvent(ev)) handle_event(w, ev);
+    return pump_tail(w);
+}
+
+int nx_window_wait(NxWindow *w, int ms) {
+    if (!w) return 0;
+    _Alignas(uint64_t) unsigned char ev[256];
+    if (p_SDL_WaitEventTimeout(ev, ms > 0 ? ms : 0)) {
+        handle_event(w, ev);
+        while (p_SDL_PollEvent(ev)) handle_event(w, ev);
     }
-    poll_input(w);
-    return !w->should_close;
+    return pump_tail(w);
+}
+
+static int session_begin(NxWindow *w, enum win_session mode, const char *title) {
+    pthread_mutex_lock(&w->session_mu);
+    if (w->session != WIN_NONE) { pthread_mutex_unlock(&w->session_mu); return -1; }
+    w->session = mode;
+    w->session_done = 0;
+    w->session_result = 0;
+    w->ev_confirm = w->ev_cancel = 0;
+    pthread_mutex_unlock(&w->session_mu);
+    if (title && *title) p_SDL_SetWindowTitle(w->win, title);
+    return 0;
+}
+
+static int session_wait(NxWindow *w) {
+    pthread_mutex_lock(&w->session_mu);
+    while (!w->session_done && !w->should_close) pthread_cond_wait(&w->session_cv, &w->session_mu);
+    int r = w->session_done ? w->session_result : 0;
+    if (w->session == WIN_TEXT) w->session = WIN_NONE;
+    pthread_mutex_unlock(&w->session_mu);
+    return r;
+}
+
+static void session_end(NxWindow *w) {
+    pthread_mutex_lock(&w->session_mu);
+    if (w->session == WIN_TEXT) w->session = WIN_NONE;
+    pthread_mutex_unlock(&w->session_mu);
+    p_SDL_SetWindowTitle(w->win, w->title);
+}
+
+int nx_window_text_input(NxWindow *w, const char *title, const char *initial, char *out, int out_cap) {
+    if (!w || !out || out_cap <= 0) return -1;
+    out[0] = '\0';
+    char prompt[192];
+    snprintf(prompt, sizeof prompt, "%s", title && *title ? title : "Type, then Return (Escape cancels)");
+    // Claim the session and allocate its buffer under the same lock hold, so
+    // the pump never appends into a buffer being replaced.
+    pthread_mutex_lock(&w->session_mu);
+    if (w->session != WIN_NONE) { pthread_mutex_unlock(&w->session_mu); return -1; }
+    free(w->text_buf);
+    w->text_cap = (size_t)out_cap - 1;
+    w->text_buf = malloc(w->text_cap + 1);
+    if (!w->text_buf) { pthread_mutex_unlock(&w->session_mu); return -1; }
+    w->text_len = 0;
+    w->text_buf[0] = '\0';
+    text_append(w, initial ? initial : "");
+    w->session = WIN_TEXT;
+    w->session_done = 0;
+    w->session_result = 0;
+    w->ev_confirm = w->ev_cancel = 0;
+    pthread_mutex_unlock(&w->session_mu);
+    p_SDL_SetWindowTitle(w->win, prompt);
+    p_SDL_StartTextInput(w->win);
+    int r = session_wait(w);
+    p_SDL_StopTextInput(w->win);
+    if (r > 0) {
+        size_t n = w->text_len < (size_t)out_cap - 1 ? w->text_len : (size_t)out_cap - 1;
+        memcpy(out, w->text_buf, n);
+        out[n] = '\0';
+    }
+    session_end(w);
+    return r > 0 ? 1 : 0;
+}
+
+int nx_window_ctrl_prompt(NxWindow *w, int min_players, int max_players) {
+    if (!w || min_players < 1) return -1;
+    int joined = dm_players_reported ? dm_players_reported() : (w->npads > 0 ? 1 : 0);
+    uint64_t any = w->last_kb | w->last_pad;
+    pthread_mutex_lock(&w->session_mu);
+    if (w->session != WIN_NONE) { pthread_mutex_unlock(&w->session_mu); return -1; }
+    pthread_mutex_unlock(&w->session_mu);
+    cp_open(&w->ctrl, min_players, max_players, joined,
+            (any & (DM_BTN_A | DM_BTN_PLUS)) != 0, (any & DM_BTN_B) != 0);
+    char line[64], title[192];
+    cp_text(NULL, CP_TEXT_TITLE, &w->ctrl, line, sizeof line);
+    snprintf(title, sizeof title, "%s", line);
+    if (session_begin(w, WIN_CTRL, title) != 0) return -1;
+    int r = session_wait(w); // answered at CP_SETTLE; input stays blocked until CP_IDLE
+    if (w->ctrl.phase == CP_IDLE) session_end(w);
+    return r > 0 ? 1 : 0;
 }
 
 void nx_window_resize(NxWindow *w, int width, int height) {

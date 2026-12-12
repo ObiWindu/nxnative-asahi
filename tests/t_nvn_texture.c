@@ -161,6 +161,17 @@ int main(void) {
     NVNF(nvnCommandBufferSetRenderTargets)(&cb, 2, color, NULL, NULL, NULL);
     float blue[4] = {0, 0, 1, 1};
     NVNF(nvnCommandBufferClearColor)(&cb, 0, blue, 0xf);
+    NVNcolorState blend_color;
+    NVNF(nvnColorStateSetDefaults)(&blend_color);
+    NVNF(nvnColorStateSetBlendEnable)(&blend_color, 0, 1);
+    NVNF(nvnCommandBufferBindColorState)(&cb, &blend_color);
+    NVNblendState blend;
+    NVNF(nvnBlendStateSetDefaults)(&blend);
+    NVNF(nvnCommandBufferBindBlendState)(&cb, &blend);
+    NVNF(nvnBlendStateSetBlendTarget)(&blend, 1);
+    NVNF(nvnBlendStateSetBlendFunc)(&blend, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE,
+                                   NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE);
+    NVNF(nvnCommandBufferBindBlendState)(&cb, &blend);
     NVNF(nvnCommandBufferBindProgram)(&cb, &prog, 3);
     NVNF(nvnCommandBufferBindUniformBuffer)(&cb, NVN_SHADER_STAGE_FRAGMENT, 1, (NVNbufferAddress)(uintptr_t)tint, 32);
     typedef void (*bind_deferred_fn)(NVNcommandBuffer *, NVNshaderStage, int, int, const NVNtextureHandle *);
@@ -269,6 +280,87 @@ int main(void) {
     CHECK(center[0] == 255 && center[1] == 0 && center[2] == 0 && center[3] == 255,
           "a split sampler uses only its own handle component: %u %u %u %u",
           center[0], center[1], center[2], center[3]);
+
+    // Terrain-style updates render into a selected mip and layer of an R16
+    // array. Other subresources must retain their contents across the pass.
+    NVNtexture height_array = {0};
+    NVNF(nvnTextureBuilderSetDefaults)(&tb);
+    NVNF(nvnTextureBuilderSetDevice)(&tb, &dev);
+    NVNF(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D_ARRAY);
+    NVNF(nvnTextureBuilderSetSize3D)(&tb, 8, 8, 2);
+    NVNF(nvnTextureBuilderSetLevels)(&tb, 2);
+    NVNF(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R16);
+    NVNF(nvnTextureBuilderSetStorage)(&tb, &pool, 0xb0000);
+    CHECK(NVNF(nvnTextureInitialize)(&height_array, &tb) == 1, "height array initializes");
+    NVNtextureView height_views[4];
+    for (int i = 0; i < 4; i++) {
+        NVNF(nvnTextureViewSetDefaults)(&height_views[i]);
+        NVNF(nvnTextureViewSetLevels)(&height_views[i], i / 2, 1);
+        NVNF(nvnTextureViewSetLayers)(&height_views[i], i % 2, 1);
+    }
+    const NVNtexture *height_target[] = {&height_array};
+    const NVNtextureView *height_view[] = {&height_views[0]};
+    float zero[4] = {0, 0, 0, 0};
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    for (int i = 0; i < 4; i++) {
+        height_view[0] = &height_views[i];
+        NVNF(nvnCommandBufferSetRenderTargets)(&cb, 1, height_target, height_view, NULL, NULL);
+        NVNF(nvnCommandBufferClearColor)(&cb, 0, zero, 0xf);
+    }
+    NVNF(nvnCommandBufferSetViewport)(&cb, 0, 0, 4, 4);
+    NVNF(nvnCommandBufferSetScissor)(&cb, 0, 0, 4, 4);
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNcommandHandle height_h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &height_h);
+    NVNF(nvnQueueFinish)(&q);
+    uint16_t height_base[2][8 * 8], height_mip[2][4 * 4];
+    NVNcopyRegion base_region = {0, 0, 0, 8, 8, 1};
+    NVNcopyRegion mip_region = {0, 0, 0, 4, 4, 1};
+    for (int layer = 0; layer < 2; layer++) {
+        mtl_read_texels(&height_array, 0, layer, &base_region, (uint8_t *)height_base[layer], 16, sizeof height_base[layer]);
+        mtl_read_texels(&height_array, 1, layer, &mip_region, (uint8_t *)height_mip[layer], 8, sizeof height_mip[layer]);
+    }
+    CHECK(height_base[0][4 * 8 + 4] == 0 && height_base[1][4 * 8 + 4] == 0 &&
+          height_mip[0][1 * 4 + 1] == 0 && height_mip[1][1 * 4 + 1] == 65535,
+          "drawing to mip 1 layer 1 preserves the other subresources: %u %u %u %u",
+          height_base[0][4 * 8 + 4], height_base[1][4 * 8 + 4], height_mip[0][1 * 4 + 1], height_mip[1][1 * 4 + 1]);
+
+    // The program reads location 0. Changing its offset and stream stride
+    // must select a new pipeline even after an earlier draw used this shader.
+    float *interleaved = (float *)(storage + 0xd0000);
+    const float positions[6] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f};
+    for (int i = 0; i < 3; i++) {
+        interleaved[i * 4] = -5.0f;
+        interleaved[i * 4 + 1] = -5.0f;
+        interleaved[i * 4 + 2] = positions[i * 2];
+        interleaved[i * 4 + 3] = positions[i * 2 + 1];
+    }
+    NVNvertexAttribState shifted_va;
+    NVNF(nvnVertexAttribStateSetDefaults)(&shifted_va);
+    NVNF(nvnVertexAttribStateSetFormat)(&shifted_va, NVN_FORMAT_RG32F, 8);
+    NVNF(nvnVertexAttribStateSetStreamIndex)(&shifted_va, 0);
+    NVNvertexStreamState shifted_vs;
+    NVNF(nvnVertexStreamStateSetDefaults)(&shifted_vs);
+    NVNF(nvnVertexStreamStateSetStride)(&shifted_vs, 16);
+    NVNF(nvnCommandBufferBeginRecording)(&cb);
+    NVNF(nvnCommandBufferSetRenderTargets)(&cb, 1, color, NULL, NULL, NULL);
+    NVNF(nvnCommandBufferSetViewport)(&cb, 0, 0, 64, 64);
+    NVNF(nvnCommandBufferSetScissor)(&cb, 0, 0, 64, 64);
+    NVNF(nvnCommandBufferClearColor)(&cb, 0, blue, 0xf);
+    NVNF(nvnCommandBufferBindVertexAttribState)(&cb, 1, &shifted_va);
+    NVNF(nvnCommandBufferBindVertexStreamState)(&cb, 1, &shifted_vs);
+    NVNF(nvnCommandBufferBindVertexBuffer)(&cb, 0, (NVNbufferAddress)(uintptr_t)interleaved, 48);
+    NVNF(nvnCommandBufferDrawArrays)(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNF(nvnCommandBufferBindVertexAttribState)(&cb, 1, &va);
+    NVNF(nvnCommandBufferBindVertexStreamState)(&cb, 1, &vs);
+    NVNF(nvnCommandBufferBindVertexBuffer)(&cb, 0, (NVNbufferAddress)(uintptr_t)(storage + 0x8000), 24);
+    NVNcommandHandle shifted_h = NVNF(nvnCommandBufferEndRecording)(&cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &shifted_h);
+    NVNF(nvnQueueFinish)(&q);
+    mtl_read_texels(&tex, 0, 0, &all, px, 64 * 4, 64 * 4);
+    CHECK(center[0] == 255 && center[1] == 0 && center[2] == 0,
+          "a changed active attribute offset and stream stride move the triangle: %u %u %u",
+          center[0], center[1], center[2]);
 
     // A compute-style block encoder writes 64-bit BC4 blocks as RGBA16UI
     // texels through a 2D view of one slice of a 3D texture.

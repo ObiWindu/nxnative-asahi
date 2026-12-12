@@ -26,16 +26,18 @@ typedef struct {
 enum {
     NVDK_UNKNOWN = 0, NVDK_SUPPORT, NVDK_C1, NVDK_DRVCB, NVDK_CBUF, NVDK_SBUF,
     NVDK_CBSIZE, NVDK_SBLEN, NVDK_ZERO2K, NVDK_TBUF, NVDK_IMG_UBO, NVDK_TBUF_UBO,
-    NVDK_TEX_UBO, NVDK_SAMP_UBO, NVDK_TEX, NVDK_SAMP_TEX, NVDK_SAMP, NVDK_IMG, NVDK_SAMP_ID
+    NVDK_TEX_UBO, NVDK_SAMP_UBO, NVDK_TEX, NVDK_SAMP_TEX, NVDK_SAMP, NVDK_IMG, NVDK_SAMP_ID,
+    NVDK_GMEM_MAP, NVDK_GMEM_LOG
 };
 
 typedef struct {
-    uint32_t binding, set;
+    uint32_t binding, set, variable_id;
     VkDescriptorType type;
     uint32_t count;             // 1 for non-arrays, 0 for runtime arrays
     int refl;                   // index into rb[], -1 when the JSON has no entry
     uint8_t kind_id;            // resolved NVDK_* kind for draw hot loop
-    VkImageViewType view_type;   // expected 2D image shape, or VK_IMAGE_VIEW_TYPE_MAX_ENUM
+    uint8_t dref;               // the shader samples this binding with a depth reference (OpImage*Dref*)
+    VkImageViewType view_type;   // expected image shape, or VK_IMAGE_VIEW_TYPE_MAX_ENUM
     char name[40];              // the SPIR-V variable name (route B names it after its MSL argument)
 } nvn_desc_bind;
 

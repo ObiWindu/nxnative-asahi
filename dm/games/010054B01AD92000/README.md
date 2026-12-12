@@ -1,6 +1,6 @@
 # Unicorn Overlord, Asian release (`010054B01AD92000`)
 
-Update 1.05 (v262144) over the base game, SDK 16.2.4: the Korean / Chinese release, under its own title ID. Vanillaware's engine on NVN, as in the western release ([010069401ADB8000](../010069401ADB8000/README.md)), whose note covers the engine. Modules `main` and `sdk`. `sdk` is the western build (`12f16103…`); `main` (`9c3116f0…`) is not the western 1.05's (`c841ffe2…`), so the NSP script's lookup by main build ([`same_build`](../../../scripts/build_ipa_from_nsp.py)) does not find the western profile for it. On the Mac it plays from the logos through the title and a new game into the opening story scene, in Korean, with no red line. The IPA packs; not run on the iPhone yet.
+Update 1.05 (v262144) over the base game, SDK 16.2.4: the Korean / Chinese release, under its own title ID. Vanillaware's engine on NVN, as in the western release ([010069401ADB8000](../010069401ADB8000/README.md)), whose note covers the engine. Modules `main` and `sdk`. `sdk` is the western build (`12f16103…`); `main` (`9c3116f0…`) is not the western 1.05's (`c841ffe2…`), so the NSP script's lookup by main build ([`same_build`](../../../scripts/nsp_build.py)) does not find the western profile for it. On the Mac it plays from the logos through the title and a new game into the opening story scene, in Korean, with no red line. The IPA packs; not run on the iPhone yet.
 
 ## What it needs
 

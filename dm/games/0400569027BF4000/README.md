@@ -24,7 +24,7 @@ There is no game-specific patch and no rewriter cut. The profile is the NSP scri
 
 ## Driving it on the Mac
 
-`python3 scripts/build_ipa_from_nsp.py <folder> --platform mac` builds the Mac shaders and the host and prints the run command; its last step, the pipeline prebuild, can be stopped, and `DM_PSO_PREPARE=0` skips the prepare step at boot. The first start asks for the brightness, an age (any adult age) and analytics consent ("I do not consent" works). The title then shows a series of notices of bonus content (The Mercenaries, Separate Ways, costumes, a deluxe weapon, the treasure map), each closed with A. Main Story → New Game → Standard starts the opening movie (H.264 1080p, decoded by VideoToolbox) and then a real-time cutscene, which + pauses and X skips. In play, the left stick walks and B crouches.
+`python3 scripts/nsp_build.py <folder> --platform mac` builds the Mac shaders and the host and prints the run command; its last step, the pipeline prebuild, can be stopped, and `DM_PSO_PREPARE=0` skips the prepare step at boot. The first start asks for the brightness, an age (any adult age) and analytics consent ("I do not consent" works). The title then shows a series of notices of bonus content (The Mercenaries, Separate Ways, costumes, a deluxe weapon, the treasure map), each closed with A. Main Story → New Game → Standard starts the opening movie (H.264 1080p, decoded by VideoToolbox) and then a real-time cutscene, which + pauses and X skips. In play, the left stick walks and B crouches.
 
 Measured on the M6 (16 GB), in a 1280x720 window: 60 fps at the title (frame time p50 16.67 ms) and on the forest path (p50 16.66 ms, GPU p50 12.75 ms), with one hitch of 1.1 s while a pipeline compiled; the host's footprint was 6.8 GB in play.
 

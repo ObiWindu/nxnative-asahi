@@ -24,3 +24,5 @@ out/
 dist/
 games/
 games/*
+screenshots/
+bench/

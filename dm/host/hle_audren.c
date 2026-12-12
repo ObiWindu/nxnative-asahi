@@ -16,6 +16,7 @@
 #include "hle.h"
 #include <math.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -139,10 +140,14 @@ static void render_main(void *arg) {
     void *out = dm_pcmout_open(2);
     aout_buf *free_list[NBUF]; int nfree = NBUF;
     for (int i = 0; i < NBUF; i++) { a->bufs[i] = (aout_buf){.ptr = a->pcm[i], .cap = sizeof a->pcm[i], .size = 0}; free_list[i] = &a->bufs[i]; }
-    dm_pcmout_start(out);
+    if (!out) {
+        LOG("[RED] audren: cannot open PCM output");
+        return;
+    }
+    bool started = false;
     LOG("audren: render thread %d started (%d buffers in flight, paced by the output)", ar_index(a), NBUF);
     while (atomic_load(&a->open)) {
-        while (!nfree) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
+        while (!nfree) {   // Refill when the playback device requests samples.
             aout_buf *b = dm_pcmout_released(out);
             if (b) { free_list[nfree++] = b; break; }
             dm_pcmout_wait(out, 10);
@@ -151,13 +156,22 @@ static void render_main(void *arg) {
         if (!nfree) break;
         const int16_t *src; int got;
         uint32_t h = atomic_load(&a->cq_head);
-        if (h != atomic_load(&a->cq_tail)) { src = a->cq[h % CQ]; got = a->cq_n[h % CQ]; atomic_store(&a->cq_head, h + 1); cq_popped(a); }   // play queued catch-up output first
+        bool catchup = h != atomic_load(&a->cq_tail);
+        if (catchup) { src = a->cq[h % CQ]; got = a->cq_n[h % CQ]; }   // play queued catch-up output first
         else { a->frame_n = 0; exec(a->handle[0], a->handle[1]); src = a->frame; got = a->frame_n; }   // SDK: generate commands → CPU processing (output taken in the host takeover) → signal the game's renderer event
         int n = got ? got : 240;
         aout_buf *b = free_list[--nfree];
         if (got) memcpy(b->ptr, src, (size_t)n * 4); else memset(b->ptr, 0, (size_t)n * 4);
+        if (catchup) {
+            atomic_store(&a->cq_head, h + 1);
+            cq_popped(a);
+        }
         b->size = (uint64_t)n * 4;
         if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
+        if (!started && !nfree) {
+            dm_pcmout_start(out);
+            started = true;
+        }
     }
     dm_pcmout_close(out);   // the output would otherwise keep its sound card callback or silent sink running and hold one of the AudioOut slots after the renderer closes
     cq_popped(a);   // an update waiting for queue space (catch-up pacing) sees open cleared

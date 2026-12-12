@@ -1,6 +1,5 @@
-"""NSP script environment checks (scripts/build_ipa_from_nsp.py), all before the extraction: an iOS build without Xcode's iOS SDK, a shader translator that does not start
-with the .NET it is given, a missing glslangValidator, and a Python under Rosetta each stop the build at once instead of at a shader step minutes later.
-Every input (xcrun, xcode-select, sysctl, the translator, PATH) is mocked: no Xcode, .NET, glslang or Rosetta needed."""
+"""NSP script environment checks (scripts/nsp_build.py), all before the extraction: a shader translator that does not start, a missing zstd, and a wrong capstone each stop the build at once instead of at a shader step minutes later.
+Every input (the translator, PATH, capstone) is mocked."""
 import importlib.util
 import os
 from pathlib import Path
@@ -13,7 +12,7 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+spec = importlib.util.spec_from_file_location('nsp_build', REPO / 'scripts/nsp_build.py')
 assert spec and spec.loader
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
@@ -59,31 +58,11 @@ class ToolPath(unittest.TestCase):   # issue #1474: TOOL_PATHS are fallbacks, so
 
 
 class Prereqs(unittest.TestCase):
-    def check(self, mac=False, which=lambda *a, **k: '/x', capstone=5, **kw):
-        calls = []
+    def check(self, which=lambda *a, **k: '/x', capstone=5, **kw):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(nsp, '_importable', lambda m: True), mock.patch.object(nsp.shutil, 'which', which), \
-                mock.patch.object(nsp.subprocess, 'run', fake_run(calls=calls, **kw)), mock.patch.dict(sys.modules, capstone=fake_capstone(capstone)):
+                mock.patch.object(nsp.subprocess, 'run', fake_run(**kw)), mock.patch.dict(sys.modules, capstone=fake_capstone(capstone)):
             xlate = Path(d) / 'dmsh_xlate'; xlate.write_text('')
-            try: nsp.check_prereqs({'PATH': '/usr/bin'}, xlate, mac)
-            finally: self.calls = calls
-
-    def test_ios_without_sdk_stops_before_the_metal_check(self):   # whose message would blame the Metal toolchain
-        with self.assertRaisesRegex(nsp.BuildError, r'iOS SDK is not installed.*Components.*downloadPlatform iOS'): self.check(sdk_rc=1)
-        self.assertFalse(any('metal' in c for c in self.calls))
-
-    def test_command_line_tools_selected(self):
-        with self.assertRaisesRegex(nsp.BuildError, r'Command Line Tools.*xcode-select -s /Applications/Xcode.app'): self.check(sdk_rc=1, devdir='/Library/Developer/CommandLineTools')
-
-    def test_mac_build_does_not_ask_for_the_ios_sdk(self):   # own_compilers.py lets a Mac-only shader build go on without the iOS compiler
-        self.check(mac=True, sdk_rc=1)
-        self.assertFalse(any('iphoneos' in c for c in self.calls))
-
-    def test_translator_runs_once_with_the_scripts_environment(self):
-        run = mock.Mock(side_effect=fake_run())
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(nsp.subprocess, 'run', run):
-            xlate = Path(d) / 'dmsh_xlate'; nsp.check_translator(xlate, {'PATH': '/bin', 'TMPDIR': '/work/tmp/'})
-        self.assertEqual(run.call_args.args[0], [str(xlate), '--source-sha'])
-        self.assertEqual(run.call_args.kwargs['env']['TMPDIR'], '/work/tmp/'); self.assertTrue(run.call_args.kwargs['timeout'])
+            nsp.check_prereqs({'PATH': '/usr/bin', 'SPIRV_CROSS': '/x/spirv-cross'}, xlate)
 
     def test_translator_that_does_not_run_stops(self):   # its first error line, not an empty `xlate_source` at the shader step
         with self.assertRaises(nsp.BuildError) as e: self.check(xlate=(137, '', 'Killed: 9\nmore'))
@@ -94,12 +73,12 @@ class Prereqs(unittest.TestCase):
         for exc in (OSError('Exec format error'), subprocess.TimeoutExpired('dmsh_xlate', 60)):
             with self.subTest(exc=exc), self.assertRaisesRegex(nsp.BuildError, 'does not start'): self.check(xlate=exc)
 
-    def test_glslang_is_a_prerequisite(self):   # README installs it; an OpenGL game would otherwise stop only after its run-time capture
-        with self.assertRaisesRegex(nsp.BuildError, r'glslangValidator \(brew install glslang\)'): self.check(which=lambda t, **k: None if t == 'glslangValidator' else '/x')
+    def test_zstd_is_a_prerequisite(self):
+        with self.assertRaisesRegex(nsp.BuildError, r'zstd \(install zstd\)'): self.check(which=lambda t, **k: None if t == 'zstd' else '/x')
 
     def test_zbic_is_a_prerequisite(self):   # README installs it; a game with ZBIC modules would otherwise stop only at the rewrite, after its whole RomFS is unpacked (Ocarina of Time: 23 minutes)
         with mock.patch.object(nsp, '_importable', lambda m: m != 'zbic'), self.assertRaisesRegex(nsp.BuildError, r'missing modules: zbic \(pip install .*zbic'):
-            nsp.check_prereqs({'PATH': '/usr/bin'}, Path('/nonexistent'), True)
+            nsp.check_prereqs({'PATH': '/usr/bin'}, Path('/nonexistent'))
 
     def test_capstone_5_passes(self):
         with mock.patch.dict(sys.modules, capstone=fake_capstone(5)): nsp.check_capstone()
@@ -108,7 +87,7 @@ class Prereqs(unittest.TestCase):
         for major in (4, 6):
             with self.subTest(major=major), mock.patch.dict(sys.modules, capstone=fake_capstone(major)):
                 with self.assertRaisesRegex(nsp.BuildError, rf'Capstone {major}\.0\.0 is unsupported.*-m pip install .capstone>=5,<6'): nsp.check_capstone()
-        with self.assertRaisesRegex(nsp.BuildError, 'Capstone 6'): self.check(capstone=6, which=lambda *a, **k: None)   # before the tools and the Metal check
+        with self.assertRaisesRegex(nsp.BuildError, 'Capstone 6'): self.check(capstone=6, which=lambda *a, **k: None)   # before the tools
 
 
 class Rosetta(unittest.TestCase):

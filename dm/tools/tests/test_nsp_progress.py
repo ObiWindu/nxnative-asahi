@@ -1,4 +1,4 @@
-"""NSP script progress (scripts/build_ipa_from_nsp.py --progress): the json mode's events, a count held back and sent by the ticker, a failed step's log tail,
+"""NSP script progress (scripts/nsp_build.py --progress): the json mode's events, a count held back and sent by the ticker, a failed step's log tail,
 and the human modes' lines; no game files, keys or Xcode needed (temporary files only in a temporary folder)."""
 import contextlib
 import importlib.util
@@ -11,8 +11,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-SCRIPT = Path(__file__).resolve().parents[3] / 'scripts/build_ipa_from_nsp.py'
-spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', SCRIPT)
+SCRIPT = Path(__file__).resolve().parents[3] / 'scripts/nsp_build.py'
+spec = importlib.util.spec_from_file_location('nsp_build', SCRIPT)
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 
 class OneTick:
@@ -88,19 +88,6 @@ class Json(unittest.TestCase):
         self.assertFalse(es[2]['ok'])
         self.assertTrue('out' in es[3]['msg'] and 'err' in es[3]['msg'])
 
-    def test_game(self):   # which game the app is (issue #1627): the event, then the message for people
-        app, icon = Path('/b/Zelda.app'), Path('/b/x/extract/v131072/icon.jpg')
-        nsp.say_game(0x0400486024DEC000, 'The Legend of Zelda', '1.0', 'org.nxnative.0400486024dec000', app, icon)
-        nsp.say_game(0x0400486024DEC000, 'Zelda', '1.0', 'b', None, None)   # an Xcode project, a game without an icon
-        es = self.events()
-        self.assertEqual([e['ev'] for e in es], ['game', 'say', 'game', 'say'])
-        self.assertEqual({k: v for k, v in es[0].items() if k != 't'}, {'ev': 'game', 'title_id': '0400486024DEC000', 'name': 'The Legend of Zelda', 'version': '1.0',
-                                                                   'bundle_id': 'org.nxnative.0400486024dec000', 'out': str(app), 'icon': str(icon)})
-        self.assertIn(f'; app: {app}', es[1]['msg'])
-        self.assertEqual((es[2]['out'], es[2]['icon']), (None, None))
-        self.assertNotIn('; app:', es[3]['msg'])
-        self.prog.mode = 'lines'; nsp.say_game(1, 'Zelda', '1.0', 'b', Path('/b/z.ipa'), None)   # the human modes get only the message
-        self.assertNotIn('"ev"', self.out.getvalue().splitlines()[-1])
 
 class ShadersStale(unittest.TestCase):
     """build_shaders tells a front end (event shaders_stale, json mode) that cached libraries cannot be reused, once, before it rebuilds them"""
@@ -202,22 +189,6 @@ class ShadersStale(unittest.TestCase):
                 self.assertIn('[NOTE] cached shader libraries cannot be reused (b-OLD -> b-NEW)', out)
 
 
-class Cli(unittest.TestCase):
-    def test_argument_error_precedes_json_mode(self):
-        r = subprocess.run([sys.executable, '-B', str(SCRIPT), '--progress', 'json', '--invalid-option'],
-                           capture_output=True, text=True, timeout=30)
-        self.assertEqual((r.returncode, r.stdout), (2, ''))
-        self.assertIn('usage:', r.stderr)
-        self.assertIn('unrecognized arguments: --invalid-option', r.stderr)
-
-    def test_json_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            r = subprocess.run([sys.executable, '-B', str(SCRIPT), '--progress', 'json', str(Path(tmp) / 'missing'), '-k', str(Path(tmp) / 'keys')],
-                               capture_output=True, text=True, timeout=30)
-        self.assertEqual((r.returncode, r.stderr), (1, ''))
-        es = [json.loads(l) for l in r.stdout.splitlines()]
-        self.assertTrue(es and all(e['ev'] == 'say' for e in es))
-        self.assertIn('[RED] not a folder:', es[-1]['msg'])
 
 class HumanModes(unittest.TestCase):
     def test_lines(self):

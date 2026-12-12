@@ -36,7 +36,7 @@ No code of the game is cut: `main` and `subsdk0` take no cuts, and `sdk` takes t
 
 ## Mac routes
 
-- Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac` (the `--platform mac-app` pack adds the app); its last line runs the game.
+- Build with `scripts/nsp_build.py <NSP folder> -k <prod.keys> --platform mac` (the `--platform mac-app` pack adds the app); its last line runs the game.
 - Scripted, from a fresh save: `DM_KEYS="16:A,22:A,28:A,34:A,40:A,46:A,52:A,58:A,64:A,70:A,76:A"` presses A from 16 s on; the title's Start leads through the new-game screens into the prologue's bedroom dialogue by about 30 s.
 - The packed app shows its settings window first (console mode, language, display mode, rumble, cloud saves); Return starts the game, whose window takes the keyboard.
 

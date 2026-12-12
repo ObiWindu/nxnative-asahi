@@ -17,7 +17,7 @@ typedef struct {
     float line_width;                  // SetLineWidth; 0 until the game sets one
     int sc_x, sc_y, sc_w, sc_h, has_scissor;
     float dr[2];
-    blend_st blend; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
+    blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
     int depth_clamp, rast_discard;
     int patch_size;
     int depth_zero;                    // NVN depth mode: 1 = near=0, 0 = near=-w (default)

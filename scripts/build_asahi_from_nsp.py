@@ -24,7 +24,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts'))
 sys.path.insert(0, str(REPO / 'dm/tools'))
-import build_ipa_from_nsp as nsp   # the extraction, rewrite, profile and split stages, shared with the upstream packer
+import nsp_build as nsp   # the extraction, rewrite, profile and split stages for the Asahi build
 import nacp   # control data, used by the shared profile derivation
 import romfs as rfs
 nsp.nacp = nacp
@@ -122,6 +122,7 @@ def main(argv=None):
     if nup:
         app, fam = nsp.scan_nup(nup, want)
         log(f'a NUP: {nup.name}')
+        if fam['base'] is None: log(nsp.pack_nup.NO_BASE)
     elif dump:
         app, fam = nsp.scan_dump(nsp_dir, want)
         log(f'a dump folder: {nsp_dir}')
@@ -435,7 +436,4 @@ def shlex_quote(s):
 
 
 if __name__ == '__main__':
-    try:
-        sys.exit(main())
-    except nsp.BuildError as e:
-        sys.exit(f'[RED] {e}')
+    sys.exit(nsp.cli(main, sys.argv[1:]))

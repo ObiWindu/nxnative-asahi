@@ -19,7 +19,7 @@ REPO = Path(__file__).resolve().parents[3]
 TOOL = REPO / 'dm/gfx/tools/shader_regressions.py'
 spec = importlib.util.spec_from_file_location('shader_regressions', TOOL)
 sr = importlib.util.module_from_spec(spec); spec.loader.exec_module(sr)
-spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+spec = importlib.util.spec_from_file_location('nsp_build', REPO / 'scripts/nsp_build.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 
 FAIL = 'NotSupportedException: MSL 2.3 image atomics require IGN with a discarded result'
@@ -101,7 +101,7 @@ class Losses(unittest.TestCase):
         self.assertEqual(self.report([{'dm_ctl': 'a', 'notes': []}]), ['lost without failing: nothing'])
 
     def test_the_nsp_script_finds_the_summary(self):   # one line for the player, from the build's log; it stops nothing
-        src = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
+        src = (REPO / 'scripts/nsp_build.py').read_text()
         self.assertIn(r"re.search(r'^\[RED\] lost without failing: .*$', t, re.M)", src)
         self.assertRegex(self.report([{'dm_ctl': 'a', 'notes': [HANDLE % 'texture2D']}])[-1], r'^\[RED\] lost without failing: ')
 

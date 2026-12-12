@@ -16,11 +16,14 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
 import nacp
 import romfs_image
-spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
-if spec is None or spec.loader is None: raise ImportError('scripts/build_ipa_from_nsp.py')
+spec = importlib.util.spec_from_file_location('nsp_build', REPO / 'scripts/nsp_build.py')
+if spec is None or spec.loader is None: raise ImportError('scripts/nsp_build.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 pack_nup = nsp.pack_nup
 zstd = pack_nup.zstd
+spec_b = importlib.util.spec_from_file_location('build_asahi_from_nsp', REPO / 'scripts/build_asahi_from_nsp.py')
+assert spec_b is not None and spec_b.loader is not None
+builder = importlib.util.module_from_spec(spec_b); spec_b.loader.exec_module(builder)
 
 TID = 0x040074A01BF12000   # a game with a profile in dm/games, whose registered version is an update
 VER = 458752
@@ -237,11 +240,8 @@ class Survey(Base):
         seen = {}
         def survey(nsp_dir, app, fam, keys, repo, py, env):
             seen.update(app=app, nup=fam['nup'], base=fam['base']); raise Stop()
-        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
-             mock.patch.object(nsp, 'survey', side_effect=survey), mock.patch.object(nsp, 'check_capstone'), \
-             mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'find_nx_extract', side_effect=AssertionError('built nx_extract')), \
-             mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked for something')), mock.patch.object(nsp, 'package_reader', side_effect=AssertionError('read a package')):
-            with self.assertRaises(Stop): nsp.main(nsp.parse_args([str(self.path), '--survey-only']))
+        with mock.patch.object(builder.nsp, 'survey', side_effect=survey):
+            with self.assertRaises(Stop): builder.main([str(self.path)])
         self.assertEqual(seen['app'], NEW)
         self.assertIsNone(seen['base'])
 
@@ -482,7 +482,7 @@ class Pack(Base):
 
     @unittest.skipUnless(sys.platform == 'darwin', 'the removed iOS build script')
     def test_ipa_settings_read_the_picked_file_and_the_version_the_packed_one(self):   # build_ipa.sh's own lines: CONTROL is the NSP script's languages_control
-        self.assertIn('CONTROL=str(control)', (REPO / 'scripts/build_ipa_from_nsp.py').read_text(encoding='utf-8'))
+        self.assertIn('CONTROL=str(control)', (REPO / 'scripts/nsp_build.py').read_text(encoding='utf-8'))
         script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text(encoding='utf-8')
         lines = script[script.index('VNACP=$(dirname "$ROMFS")'):]
         lines = lines[:lines.index('\n', lines.index('VNACP=${CONTROL:-$VNACP}'))]
@@ -558,18 +558,18 @@ class StandaloneCLI(Base):
 
 
 class Main(Base):
-    def run_main(self, target, *, extract=False, package=None):
-        seen, said = {}, []
-        def stop(env, *a):
-            seen.update(env)
-            if not extract: raise Stop()
-        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
-             mock.patch.object(nsp, 'free_gb', return_value=1e9), \
-             mock.patch.object(nsp, 'check_prereqs', side_effect=stop), mock.patch.object(nsp, 'say', side_effect=said.append), \
-             mock.patch.object(nsp, 'check_versions_aarch64', side_effect=Stop), \
-             mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked for something')), mock.patch.object(nsp, 'package_reader', side_effect=AssertionError('read a package')):
-            with self.assertRaises(Stop): nsp.main(nsp.parse_args([str(target)] + (['--package', package] if package else [])))
-        return Path(seen['DM_ROOT']), said
+    def run_main(self, target, *, package=None):
+        """Run the Asahi script to the end of extraction (check_formats is the stop), capturing its log lines.
+        Returns (build folder, lines)."""
+        import contextlib, io
+        out = io.StringIO()
+        argv = [str(target)] + (['--package', package] if package else [])
+        with mock.patch.object(builder.nsp, 'check_formats', side_effect=Stop):
+            with self.assertRaises(Stop), contextlib.redirect_stdout(out):
+                builder.main(argv)
+        lines = out.getvalue().splitlines()
+        app = int(lines[[i for i, l in enumerate(lines) if l.startswith('game ')][0]].split()[1].rstrip(':'), 16)
+        return Path(target).parent / f'{app:016X}_build' if Path(target).is_file() else Path(target) / f'{app:016X}_build', lines
 
     def test_needs_no_keys_and_builds_beside_the_nup(self):
         for target in (self.dir, self.path):
@@ -580,28 +580,27 @@ class Main(Base):
     def test_standalone_update_reaches_extraction_without_a_base(self):
         write_nup(self.path, [(1, TID, VER, version(), META)], update_flags=pack_nup.STANDALONE)
         for target in (self.dir, self.path):
-            work, said = self.run_main(target, extract=True)
+            work, said = self.run_main(target)
             self.assertFalse((work / 'extract/v0').exists())
             self.assertEqual((work / f'extract/v{VER}/ExeFS/main').read_bytes(), b'code')
             self.assertEqual(nacp.name(work / f'extract/v{VER}/control.nacp'), 'Test Game')
-            self.assertFalse(any(s.startswith('base:') for s in said))
             self.assertIn(pack_nup.NO_BASE, said)
-            with self.assertRaisesRegex(nsp.BuildError, 'version to pack .* is not in the folder'):
-                self.run_main(target, package='v0')
+            with self.assertRaisesRegex(SystemExit, f'version v0 is not in the folder'):
+                builder.main([str(target), '--package', 'v0'])
 
     def test_both_forms_of_no_base_pack_alike(self):   # Mario's profile needs v0 and registers the update: without a base game it is packed from a derived profile, whichever the form
         tid, ver = 0x010015100B514000, 327680
         for packages, flags in (([(1, tid, ver, version(tid=tid), META)], pack_nup.STANDALONE), ([(0, 0, 0, {'exefs': {}}, META), (1, tid, ver, version(tid=tid), b'')], 0)):
             with self.subTest(flags=flags):
                 write_nup(self.path, packages, update_flags=flags)
-                work, said = self.run_main(self.path, extract=True)
+                work, said = self.run_main(self.path)
                 self.assertFalse((work / 'extract/v0').exists())
                 self.assertEqual((work / f'extract/v{ver}/ExeFS/main').read_bytes(), b'code')
                 self.assertEqual(nacp.name(work / f'extract/v{ver}/control.nacp'), 'Test Game')
-                self.assertTrue(any('the folder has no v0' in s for s in said), said)
+                self.assertTrue(any('the folder lacks v0' in s for s in said), said)
                 self.assertIn(pack_nup.NO_BASE, said)
 
-    def test_a_version_it_cannot_pack_is_a_red_line(self):   # through cli(): the disk check reads the RomFS folder before any extraction
+    def test_a_version_it_cannot_pack_is_a_red_line(self):   # extraction leaves no RomFS image: check_formats stops the build
         exefs_only = {'exefs': version()['exefs']}
         for packages, flags, package in (([(1, TID, VER, exefs_only, b'')], pack_nup.STANDALONE, None),   # the only update
                                          ([(1, TID, VER - 1, version(), b''), (1, TID, VER, exefs_only, b'')], pack_nup.STANDALONE, None),   # the newest, picked by default
@@ -609,10 +608,8 @@ class Main(Base):
             with self.subTest(flags=flags, package=package):
                 write_nup(self.path, packages, update_flags=flags)
                 argv = [str(self.path)] + (['--package', package] if package else [])
-                with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
-                     mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'say'), mock.patch.object(nsp.PROG, 'say') as red:
-                    self.assertEqual(nsp.cli(argv), 1)
-                self.assertRegex(red.call_args.args[0], r'^\[RED\] .*no romfs/')
+                with self.assertRaisesRegex(builder.nsp.BuildError, r'no romfs/'):
+                    builder.main(argv)
 
 
 if __name__ == '__main__':

@@ -8,7 +8,9 @@ fedcba9876543210_bf.metallib (main0_f, cut from the shader's compile as the buil
 pixel-position shader fb_pos.metal with fedcba9876543211_bf.metallib and pos.json, and the output-mapping-only fedcba9876543212_bf.metallib with om.json"""
 import json, pathlib, subprocess, sys, tempfile, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
-import dmsh_abi, dmsh_fetch, dmsh_side, pso_offline
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # its sibling test modules (metallib_read)
+import dmsh_abi, dmsh_fetch, dmsh_side
+import metallib_read as pso_offline
 
 # Breath of the Wild's decal vertex shader 095cd6ad97fd779a as spirv-cross writes it, cut down (a full-screen triangle with w = 2 in place of the decal box), and a branch first,
 # as Tears of the Kingdom's bb19fab2f950e587 has

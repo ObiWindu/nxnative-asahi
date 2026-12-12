@@ -15,7 +15,7 @@ Tested on the Mac: the opening, the title, every tile with its movie; A on Super
 
 - **Profiles.** The key `programs` of this profile lists the others (`1=010049900F546001 2=010049900F546002`); each of those says `program_of` and has its own modules, memory layout and tables, and no row in the games table.
 - **One host.** A host built for this profile holds a table of the three (`game.py` `header_multi`), and `DM_PROGRAM` picks the entry at start (`main.c` `dm_game_cur`). A host for one of the others alone still builds, for bring-up and the shader capture.
-- **Packing.** A build of program 0 packs every program in `programs`, each into its own `<id>_build`, then one package (`build_ipa_from_nsp.py` `other_programs`). `--program N` packs one alone, for bring-up.
+- **Packing.** A build of program 0 packs every program in `programs`, each into its own `<id>_build`, then one package (`nsp_build.py` `other_programs`). `--program N` packs one alone, for bring-up.
 - **Switching.** [Multi-program applications: `oe::ExecuteProgram`](../../../docs/reference/services.md#multi-program-applications-oeexecuteprogram). The Mac starts the host again in place. iOS cannot start a process: the app names the next program, schedules a notification that opens it again, and ends; the next start runs that program. Opening the app any other way starts the launcher. The launcher's settings screen does not come back on a switch.
 - **Launch parameters.** The launcher hands each game 16 bytes: its language code and two volumes, which differ by game (Super Mario 64 1.12 and 2.24, Sunshine 0.5 and 1, Galaxy 0.35 and 0.7). A game's `launch_param` gives the same when it is run alone.
 - **Saves.** One save folder, as on Horizon; each program keeps its own files in it.

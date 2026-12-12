@@ -778,6 +778,28 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Translation
 
+### Read-only Vulkan storage buffers need a decoration
+
+- **Symptom:** validation reports `VUID-RuntimeSpirv-NonWritable-06341` for a vertex shader on a device without vertex-stage storage writes, although that shader only reads the buffer.
+- **Cause:** the translated SPIR-V declared the storage buffer writable even when all accesses were loads.
+- **Fix:** the Vulkan loader follows each storage variable through access chains and marks it `NonWritable` only when every pointer use is a non-pointer load or another analyzed access chain. Stores, atomics, pointer escapes and unclassified uses leave it writable. `shader_cache` tests read-only and writable fixtures.
+- **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux), update 1.5.0 on M2 Pro Honeykrisp. The validation message did not recur in the subsequent shrine run.
+
+### Vulkan raw global memory: mirrors for the pool table
+
+- **Symptom:** Zelda validation reported that `PhysicalStorageBufferAddresses` requires buffer device address support. Some Zelda compute shaders contain physical-pointer loads.
+- **Cause:** raw global-memory operations use a table that maps guest pool addresses to GPU addresses. The Vulkan replay bound an empty table (a zeroed 2 KiB bank, so a missed lookup stored nothing and loaded 0), and the device feature was not enabled.
+- **Fix:** the Vulkan device creation queries `bufferDeviceAddress` (the Vulkan 1.2 core struct on 1.2+ devices, with the promoted descriptor-indexing features the enabled extensions need; the extension struct below 1.2) and enables it when supported. The replay now also builds the pool table (8187 sorted ranges with the 2 MiB-chunk hints of `dmsh_abi.h`): every addressed pool gets a mirror buffer with a device address (allocated with `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`), refreshed from guest memory once per submitted batch — never while a batch that reads or writes the mirrors is in flight — and copied back whole through the deferred compute-write landing when a shader binds the write log. Caps: pools over 512 MiB or beyond 2 GiB of mirrors in total are left out of the table (one red line). Replaced mirrors and tables are retired through the batch free lists (a fresh table buffer per rebuild), never freed under in-flight batches. Soft-dirty page tracking cannot make the refresh cheaper here: the guest mappings live above `TASK_SIZE`, where `/proc/self/pagemap` reads return EOF (verified on this kernel), so refreshes copy whole pools once per submitted batch. The instance is created at Vulkan 1.2 when supported: below it the loader has no dispatch slot for `vkGetBufferDeviceAddress` (its global trampoline jumps to null despite the extension being enabled; verified against the system loader).
+- **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux), update 1.5.0: 1,495 addressed pools, 239 MiB of mirrors; over 8,192 map binds in the shrine route, still 0 log binds, no red lines, 26-30 FPS clean (30.2 before mirrors).
+
+### Unused SPIR-V capabilities on Vulkan
+
+- **Symptom:** validation rejects shaders declaring `Float64` or fragment shader interlock on a device that lacks those capabilities, even when the shader never uses them.
+- **Cause:** translated modules declared both capabilities unconditionally. The representative Zelda modules contained neither a 64-bit float type nor interlock instructions or execution modes.
+- **Fix:** the Vulkan shader loader removes the unused capability and extension declarations after parsing the module. It retains Float64 when a 64-bit float type exists and retains interlock when an interlock instruction or execution mode exists. `shader_cache` checks removal and preservation with synthetic SPIR-V.
+- **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux), update 1.5.0 on M2 Pro Honeykrisp. Physical-storage pointers and storage writes in other shaders still require separate support.
+
+
 ### Tested tools and compiler-specific shader caches
 
 - **Symptom:** a shader build accepts tools that differ from `dmsh_chain.lock`; after an override build, returning to the tested Metal compiler can still restore the override's libraries.
@@ -2367,7 +2389,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 - **Symptom:** the NSP script stops with `captured only 0 run-time shaders` while the capture run reaches the game's frame loop and runs to the end of its 30 s.
 - **Cause:** the game compiles its run-time programs only after its title screen has had a button press, and the capture run had no input: 0 outputs in 200 s without a press, both of them 3 s after the first A.
-- **Fix:** the capture run presses A every 4 s from 5 s on (`GLSLC_KEYS` in `build_ipa_from_nsp.py`, through `DM_KEYS`). The run keeps its own save and temporary storage, so whatever the presses choose is thrown away with them; a game that compiles at boot (Three Houses) is done before the first press.
+- **Fix:** the capture run presses A every 4 s from 5 s on (`GLSLC_KEYS` in `nsp_build.py`, through `DM_KEYS`). The run keeps its own save and temporary storage, so whatever the presses choose is thrown away with them; a game that compiles at boot (Three Houses) is done before the first press.
 - **Found on:** Crash Team Racing Nitro-Fueled (`0100F9F00C696000`, update 1.0.15, no profile yet): both outputs within the 30 s run.
 
 ### Offline coverage after an empty GLSLC capture
@@ -2486,7 +2508,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 - **Symptom:** after a shader input changes, the Mac app build recompiles the affected library but reports `prewarm pipelines: reused (inputs unchanged)`, retaining pipelines made with the previous shader functions.
 - **Cause:** the prewarm cache key read `b-<chain>/inputs.tsv` with a normal filesystem path. A full shader build packs that directory into `b-<chain>.img`, so the stamp was silently replaced with an empty string in the key. A profile input such as `dual_want.tsv` changes functions without changing the chain, shader keys or recorded pipeline list.
-- **Fix:** `build_ipa_from_nsp.py` reads the stamp through `shader_lib.view`, as other library readers do. Both folder and image stamps invalidate the captured prewarm pipelines when shader inputs change; identical inputs still reuse them.
+- **Fix:** `nsp_build.py` reads the stamp through `shader_lib.view`, as other library readers do. Both folder and image stamps invalidate the captured prewarm pipelines when shader inputs change; identical inputs still reuse them.
 - **Check:** `test_nsp_mac_app.py` exercises unchanged and changed stamps in both storage forms. Its image case reproduced reuse before the fix.
 - **Found on:** [Sid Meier's Civilization VII](../../dm/games/0100C3601518C000/README.md), adding the second dual-source shader during bring-up.
 
@@ -2674,7 +2696,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### An iOS build after a Mac-only build kept no Mac libraries
 
-- **Symptom:** after `scripts/build_ipa_from_nsp.py <NSP folder> --platform mac`, a plain (iOS) run of the script on the same folder succeeds, but the Mac run command the first build printed then logs hundreds of `[RED] failed to load shader <key>_b: cannot open …/shader/cache/b-<chain>/<key>_b.metallib` lines, until `--platform mac` is run again.
+- **Symptom:** after `scripts/nsp_build.py <NSP folder> --platform mac`, a plain (iOS) run of the script on the same folder succeeds, but the Mac run command the first build printed then logs hundreds of `[RED] failed to load shader <key>_b: cannot open …/shader/cache/b-<chain>/<key>_b.metallib` lines, until `--platform mac` is run again.
 - **Cause:** both builds write the Mac sources and reflection into `<id>_build/shader/cache/b-<chain>/`, which also holds the Mac libraries. A full `dmsh_build.py` run first removes every `<key>_b*` output there, so that a key that left the map or a shader that no longer builds keeps no old library, and then restores or compiles only the targets in `DMSH_TARGETS`. Since target selection ([Target selection keeps the shader analysis files in the cache](#target-selection-keeps-the-shader-analysis-files-in-the-cache)) the NSP script asked an iOS build for `ios` alone, so the Mac `.metallib` files were removed and only their `.metal` and `.json` came back.
 - **Fix:** the NSP script (`build_shaders`) asks an iOS build for `mac,ios` when the folder holds the current chain's Mac libraries, and then writes both reuse keys, so a later `--platform mac` run is reused. The Mac libraries are rebuilt, not kept as they were, so none is stale: the Metal compile cache gives back every one whose MSL was compiled before, and only a changed MSL is compiled. The first such build of a folder may translate again, because the per-shader cache entries an iOS-only build left hold no Mac library. A folder without Mac libraries (only ever packed as an IPA) still compiles only the iPhone's. `dmsh_build.py`'s rule, that a full build leaves only what it built, is unchanged; it is part of the chain version, so the fix stays in its caller.
 - **Found on:** [Team Sonic Racing](../../dm/games/010092B0091D0000/README.md#found-on-this-game) (resolved).

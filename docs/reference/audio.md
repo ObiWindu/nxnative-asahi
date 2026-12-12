@@ -4,6 +4,13 @@ The audio renderer (`dm/host/hle_audren.c`), AudioOut, audio devices and codecs.
 
 ## Audio renderer
 
+### SDL playback requests exceed the queued audio
+
+- **Symptom:** Linux playback has short gaps and the SDK audio renderer repeatedly logs catch-up renders.
+- **Cause:** Zelda 1.5.0 queues four 240-frame blocks at 48 kHz. SDL requested 1,024 frames per PipeWire period, more than the 960 frames available, and the renderer polled on a condition variable that only the silent sink signalled.
+- **Fix:** Ask SDL for 256 frames by default, fill the producer queue before resuming the device, and wake the producer from SDL's stream-read callback. Keep SDL queue submission and release accounting under the same lock. Copy catch-up PCM before returning its ring slot to the producer.
+- **Found on:** [Breath of the Wild on Asahi Linux](../../dm/games/01007EF00011E000/README.md#audio).
+
 ### Running the SDK's own renderer on the CPU
 
 Check whether the SDK carries the renderer: list the `sdk` module's exports for `nn::audio::server::` and `nn::audio::dsp::CommandListProcessor`. If they are there ([Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md), SDK 16), do not write a mixer:

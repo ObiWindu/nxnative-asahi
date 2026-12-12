@@ -13,7 +13,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games')); sys.path.insert(0, str(REPO / 'dm/tools')); sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
 import dmsh_chain, game, nacp, profile_guess
-spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+spec = importlib.util.spec_from_file_location('nsp_build', REPO / 'scripts/nsp_build.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 nsp.pg, nsp.nacp = profile_guess, nacp   # main sets them
 
@@ -309,55 +309,10 @@ class DeriveProfile(Base):
         self.assertEqual(g.table('game.tsv').read_bytes(), before)
         self.assertEqual(sorted(p.name for p in self.pdir.iterdir() if p.name.startswith('.game.tsv')), [])
 
-    def test_heap_stamp_replace_failure_preserves_original(self):
-        self.derive(); nsp.set_keys(game.Game(self.pdir), {'mem_alias': ('0x80000000', '')}, 'A profile'); g = game.Game(self.pdir); before = g.table('game.tsv').read_bytes()
-        logs = self.tmp / 'logs'; logs.mkdir()
-        def boot(*args): (logs / 'heap_check.log').write_text('>>> nnMain\n'); return 0
-        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), \
-             mock.patch.object(nsp.pg, 'heap_signals', return_value={}), mock.patch.object(nsp.os, 'replace', side_effect=OSError('interrupted replace')):
-            with self.assertRaisesRegex(OSError, 'interrupted replace'):
-                nsp.heap_check(REPO, self.ex, self.tmp / 'patched', self.tmp / 'work', {}, logs, g)
-        self.assertEqual(g.table('game.tsv').read_bytes(), before)
 
-    def test_heap_check_runs_on_the_profiles_alias_region(self):   # its keys are for that layout, the iPhone's, not the Mac host's 64 GB
-        self.derive(); nsp.set_keys(game.Game(self.pdir), {'mem_alias': ('0x80000000', '')}, 'A profile'); g = game.Game(self.pdir)
-        logs = self.tmp / 'logs'; logs.mkdir(); seen = {}
-        def boot(host, patched, henv, *args): seen.update(henv); (logs / 'heap_check.log').write_text('>>> nnMain\n'); return 0
-        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp.pg, 'heap_signals', return_value={}):
-            nsp.heap_check(REPO, self.ex, self.tmp / 'patched', self.tmp / 'work', {}, logs, g)
-        self.assertEqual(seen['DM_ALIAS_SIZE'], '0x80000000')
 
-    def test_heap_check_boots_again_after_it_resizes_the_heap_region(self):   # the app pool check behind the heap request runs only on the second boot
-        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x80000000\nmem_reserve\t0x140000000\nmem_stack\t0x10000000\napp_pool\t0xc8000000\n')
-        self.derive(); logs = self.tmp / 'logs'; logs.mkdir(); aliases = []
-        runs = iter(['>>> nnMain\n[dm] SetHeapSize OOM: req 0xc9000000 > cap 0x8000000\n', '>>> nnMain\n[mem] SetHeapSize 0xc9000000 > app pool 0xc8000000 less used memory 0x4000000\n'])
-        def boot(host, patched, henv, *args): aliases.append(henv['DM_ALIAS_SIZE']); (logs / 'heap_check.log').write_text(next(runs)); return 0
-        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
-            g = nsp.heap_check(REPO, self.ex, self.tmp / 'work/patched_v65536', self.tmp / 'work', {}, logs, game.Game(self.pdir))
-        self.assertEqual(aliases, ['0x80000000', '0x50000000'])   # the second boot runs on the resized layout, and there is no third
-        self.assertEqual((g.get('mem_alias'), g.values('mem_used')), ('0x50000000', []))   # the host charges the used memory it reports: no module size to make up for
-        self.assertIn('the heap request did not fit, then the heap did not fit the app pool less used memory; set mem_alias', g.table('game.tsv').read_text())
 
-    def check_boot(self, name, log):   # a check on the derived profile, whose boot writes this log; the profile after it
-        logs = self.tmp / 'logs'; logs.mkdir(exist_ok=True); patched = self.tmp / 'work/patched_v65536'
-        def boot(*args): (logs / f'{name}_check.log').write_text(log); return 0
-        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
-            if name == 'heap': return nsp.heap_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
-            return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
 
-    def test_a_check_boot_sets_the_depth_mode_the_game_calls(self):   # before the prebuild reads it (Super Mario RPG: 0 of 34 lookups hit an archive made at the default mode)
-        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x80000000\nmem_reserve\t0x140000000\nmem_stack\t0x10000000\napp_pool\t0x40000000\n')
-        for name in ('heap', 'region'):
-            with self.subTest(check=name):
-                self.derive()
-                self.assertEqual(self.check_boot(name, '>>> nnMain\n').get('depth_mode', 'none'), 'none')   # no call: unknown, not GL
-                g = self.check_boot(name, '>>> nnMain\n[dm] [nvn] depth mode near=0 (as D3D / Metal)\n')
-                self.assertEqual(g.get('depth_mode'), 'zero')
-                self.assertEqual(g.get('mem_alias'), '0x80000000')   # the keys around it stay
-                g = self.check_boot(name, '>>> nnMain\n')   # a later boot that stops earlier keeps what an earlier one saw
-                self.assertEqual(g.get('depth_mode'), 'zero')
-                self.assertEqual([k for k, _ in g.rows].count('depth_mode'), 1)
-                (self.pdir / 'game.tsv').unlink()   # the next check derives afresh
 
     def test_depth_mode_is_no_shader_input(self):   # a check that sets it must not schedule the game's shaders again
         self.derive(); before = dmsh_chain.inputs(game.Game(self.pdir))
@@ -377,61 +332,8 @@ class DeriveProfile(Base):
         (moved / 'game.tsv').write_text('\n'.join(text) + '\n')
         self.assertEqual(dmsh_chain.inputs(game.Game(moved)), dmsh_chain.inputs(g))
 
-    def test_region_stamp_follows_the_rewrite(self):   # a derived build is checked once per rewrite: a new cut checks again, a reused derivation keeps the stamp
-        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x80000000\n')   # every profile has one (the host is built with it)
-        self.derive(); patched = self.tmp / 'work/patched_v65536'
-        logs = self.tmp / 'logs'; logs.mkdir()
-        def boot(*args): (logs / 'region_check.log').write_text('>>> nnMain\n'); (logs / 'regions.tsv').write_text('# table\n'); return 0
-        def check(key):
-            patched.with_name(patched.name + '.key').parent.mkdir(parents=True, exist_ok=True); patched.with_name(patched.name + '.key').write_text(key + '\n')
-            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
-                return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
-        g = check('a' * 64)
-        self.assertTrue(nsp.region_checked(g, patched))
-        self.derive(); self.assertTrue(nsp.region_checked(game.Game(self.pdir), patched))   # the derivation's inputs are unchanged: its stamp stays
-        patched.with_name(patched.name + '.key').write_text('b' * 64 + '\n')
-        self.assertFalse(nsp.region_checked(game.Game(self.pdir), patched))
-        g = check('b' * 64)
-        stamps = [l for l in g.table('game.tsv').read_text().splitlines() if l.startswith('# address regions: ')]
-        self.assertEqual(len(stamps), 1); self.assertTrue(stamps[0].endswith(f'(rewrite {"b" * 12})'))
-        self.assertNotIn('\n\n\n', g.table('game.tsv').read_text())
 
-    def test_region_check_sets_stdalloc_cap(self):   # set when the regions need it, worked out again by a later check, never over a value set by hand
-        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x118000000\n')
-        self.derive(); patched = self.tmp / 'work/patched_v65536'; key = patched.with_name(patched.name + '.key')
-        key.parent.mkdir(parents=True); key.write_text('a' * 64 + '\n')
-        logs = self.tmp / 'logs'; logs.mkdir()
-        def boot(*args): (logs / 'region_check.log').write_text('>>> nnMain\n'); (logs / 'regions.tsv').write_text('0x4000000\t0xa00000000\tmain+0x10\t0\t-\t-\t0\n'); return 0
-        def check(need):
-            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), \
-                 mock.patch.object(nsp.pg, 'stdalloc_cap_needed', return_value=need) if not isinstance(need, Exception) else mock.patch.object(nsp.pg, 'stdalloc_cap_needed', side_effect=need):
-                return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
-        g = check(0xa4000000)
-        self.assertEqual(g.get('stdalloc_cap'), '0xa4000000'); self.assertTrue(nsp.checked_cap(g))
-        self.derive(); self.assertEqual(game.Game(self.pdir).get('stdalloc_cap'), '0xa4000000')   # a reused derivation keeps it
-        g = check(0xa2000000); self.assertEqual(g.get('stdalloc_cap'), '0xa2000000')
-        self.assertEqual(sum(l.startswith('stdalloc_cap\t') for l in g.table('game.tsv').read_text().splitlines()), 1)
-        g = check(None); self.assertFalse(g.values('stdalloc_cap'))   # no longer needed: the value it set goes
-        g = nsp.set_keys(g, {'stdalloc_cap': ('0xa0000000', 'by hand')}, 'Memory')
-        g = check(AssertionError('a value set by hand is checked, not worked out again'))
-        self.assertEqual(g.get('stdalloc_cap'), '0xa0000000')
 
-    def test_provisional_run_invalidates_derivation(self):
-        self.derive()
-        key = nsp.derived_key(self.pdir)
-        self.assertTrue(key.is_file())
-        nsp.set_keys(game.Game(self.pdir), {'mem_alias': ('0x80000000', '')}, 'Heap check')
-        keys = self.tmp / 'prod.keys'; keys.write_text('test')
-        fam = {'base': self.tmp / 'base.nsp', 'updates': [], 'dlc': []}
-        args = nsp.parse_args([str(self.tmp), '-k', str(keys), '--platform', 'mac', '--provisional', '--profile-out', str(self.pdir.parent)])
-        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
-             mock.patch.object(nsp, '_importable', return_value=True), mock.patch.object(nsp.shutil, 'which', return_value='/dotnet'), \
-             mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), mock.patch.object(nsp, 'decompress_nsz', return_value=fam), \
-             mock.patch.object(nsp, 'nsp_versions', side_effect=RuntimeError('profile selected')):
-            with self.assertRaisesRegex(RuntimeError, 'profile selected'): nsp.main(args)
-        self.assertFalse(key.exists())
-        self.derive()
-        self.assertFalse(game.Game(self.pdir).values('mem_alias'))
 
 
 class ProvisionalModules(Base):
@@ -960,103 +862,12 @@ class LayerShaders(Base):
                             go(); self.assertEqual(len(runs), before + int(own))
 
 
-class MacApp(Base):
-    def test_packer_reports_reuse_and_first_pack_steps(self):
-        t = self.tmp; out = t / 'Game.app'; packs = []
-        def pack(cmd, log, env=None, on_line=None):
-            if not on_line: return   # the launcher settings (dm/games/settings.py)
-            packs.append(cmd)
-            (out / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)
-            (out / 'Contents/MacOS/dmhost').write_bytes(b'host')
-            if len(packs) == 1: on_line('step: launcher and host (clones of the game files)')
-            on_line(f'app: {out}' + (', reused (inputs unchanged)' if len(packs) > 1 else ''))
-        with mock.patch.object(nsp, 'run', side_effect=pack):
-            for i in range(2):
-                result = nsp.mac_app(sys.executable, REPO, out, TID, t, self.ex, t / 'patched', t / 'host', t / 'font', t / 'shader', None, 'vulkan', 'en-US',
-                                     game.Game(self.src), 'Game', '1.0.0', 'org.nxnative.test', None, '', {}, t)
-                self.assertIsNone(result)
-                if i: nsp.PROG.end.assert_called_with('Game.app, reused (inputs unchanged)')
-                else: nsp.PROG.set.assert_called_with(step='launcher and host (clones of the game files)')
-        self.assertEqual(len(packs), 2)   # pack_app owns the reuse decision and sidecar key
 
 
-class GlslcCapture(Base):
-    def test_the_capture_boot_presses_a(self):   # Crash Team Racing Nitro-Fueled compiles its run-time programs only after its title screen has had a button press
-        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
-        out = bytearray(0x48); out[:4] = b'\x91\x68\x86\x19'; out[0x44:0x48] = (0x48).to_bytes(4, 'little')   # a whole GLSLC output: its magic and its own length
-        seen = {}
-        def boot(host, patched, henv, rd, log, secs, done):
-            seen.update(henv); cap = Path(henv['DM_GLSLC_CAPTURE']); cap.mkdir(parents=True); (cap / '0123456789abcdef.glslc').write_bytes(out); return None
-        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'):
-            nsp.capture_glslc(REPO, {'v0': ex}, 'v0', self.tmp / 'patched', self.tmp / 'work', {}, logs, g)
-        self.assertEqual(seen['DM_KEYS'], nsp.GLSLC_KEYS)
-        self.assertTrue(nsp.GLSLC_KEYS.startswith('5:A'))   # the first press comes well within the run (GLSLC_SECS)
-        self.assertEqual(sorted(p.name for p in (ex / 'glslc_capture').iterdir()), ['0123456789abcdef.glslc'])
 
 
-class GlslcCacheCoverage(Base):
-    KEY = '0123456789abcdef'
-
-    def capture(self, rc=None, observed=True, required=False, partial=False, capture_error=False):
-        work, logs = self.tmp / 'work', self.tmp / 'logs'; logs.mkdir(exist_ok=True)
-        def boot(host, patched, env, rd, log, secs, done):
-            shmap = Path(env['DM_NVN_SHMAP'])
-            if required:
-                self.assertEqual(shmap, self.src / 'shader_map.tsv')
-            else:
-                self.assertEqual(shmap.read_text(), '# GLSLC capture: observe submitted shaders\n')
-            if partial:
-                cap = Path(env['DM_GLSLC_CAPTURE'])
-                cap.mkdir()
-                (cap / 'aaaaaaaaaaaaaaaa.glslc').write_bytes(b'partial output')
-            text = f'[dm] [nvn-mtl] [RED] shader {self.KEY} is not in the shader map\n' if observed else ''
-            if capture_error:
-                text += '[dm] [RED] glslc: unknown output header\n'
-            log.write_text(text)
-            return rc
-        with mock.patch.object(nsp, 'build_mac_host', return_value=work / 'dmhost'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
-            return nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', work / 'patched', work, {}, logs, game.Game(self.src))
-
-    def test_surviving_boot_defers_to_offline_coverage(self):
-        observed = self.capture()
-        self.assertEqual(observed, {self.KEY})
-        (self.src / 'shader_map.tsv').write_text(f'pkg.bin\t0\tvertex\t{self.KEY}\t/cache#GLSLC@0x80\n')
-        nsp.check_glslc_coverage(observed, game.Game(self.src))
-
-    def test_empty_capture_still_fails_without_boot_evidence(self):
-        for rc in (139, 0):
-            with self.subTest(rc=rc), self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
-                self.capture(rc=rc)
-        for kwargs in ({'observed': False}, {'partial': True}, {'capture_error': True}):
-            with self.subTest(**kwargs), self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
-                self.capture(**kwargs)
-
-    def test_registered_capture_requirements_are_not_relaxed(self):
-        (self.src / 'shader_map.tsv').write_text(f'pkg.bin\t0\tvertex\t{self.KEY}\t/glslc_capture/aaaaaaaaaaaaaaaa.glslc#GLSLC@0x0\n')
-        with self.assertRaisesRegex(nsp.BuildError, 'profile needs 1'):
-            self.capture(required=True)
-
-    def test_missing_offline_key_and_no_observations_fail(self):
-        for observed, msg in (({self.KEY}, 'observed shaders absent'), (set(), 'no submitted shader keys')):
-            with self.subTest(observed=observed), self.assertRaisesRegex(nsp.BuildError, msg):
-                nsp.check_glslc_coverage(observed, game.Game(self.src))
 
 
-class JitBootDone(unittest.TestCase):
-    def test_needs_the_boot_code_and_ten_seconds_with_nothing_new(self):
-        with tempfile.TemporaryDirectory() as t, mock.patch.object(nsp.time, 'time', return_value=100.0) as now:
-            part = Path(t); done = nsp.jit_boot_done(part)
-            self.assertFalse(done())   # nothing captured yet
-            (part / 'small.jit').write_bytes(b'x'); now.return_value = 200.0
-            self.assertFalse(done())   # a request, but not the boot code
-            (part / 'boot.jit').write_bytes(bytes((1 << 20) + 1)); now.return_value = 201.0
-            self.assertFalse(done())   # the boot code, just now
-            now.return_value = 211.0
-            self.assertFalse(done())
-            now.return_value = 211.5
-            self.assertTrue(done())
-            (part / 'late.jit').write_bytes(b'x')
-            self.assertFalse(done())   # something new starts the wait again
 
 
 class ShaderProfileKey(Base):   # the shader step's key takes the profile's shader inputs (dmsh_chain.py --inputs), not every file's bytes

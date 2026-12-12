@@ -63,7 +63,7 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     if (!cfg) return -1;
     vk->validation = cfg->enable_validation;
 
-    const char *exts[16];
+    const char *exts[32];
     uint32_t next = 0;
     if (has_instance_ext(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
         exts[next++] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
@@ -72,24 +72,35 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         exts[next++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
         debug_ext = 1;
     }
-    for (uint32_t i = 0; i < cfg->instance_extension_count && next < 15; i++)
-        if (cfg->instance_extensions[i] && has_instance_ext(cfg->instance_extensions[i])) exts[next++] = cfg->instance_extensions[i];
-    // SDL's offscreen driver creates a headless surface; enabling the extension
-    // when the loader has it also gives CI a real VkSurfaceKHR to present to.
-    if (next < 15 && has_instance_ext(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME))
-        exts[next++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
+    for (uint32_t i = 0; i < cfg->instance_extension_count && next < 30; i++) {
+        const char *name = cfg->instance_extensions[i];
+        if (!name || !has_instance_ext(name)) continue;
+        uint32_t j = 0;
+        while (j < next && strcmp(name, exts[j])) j++;
+        if (j == next) exts[next++] = name;
+    }
+    // A headless surface still requires VK_KHR_surface at instance creation.
+    if (next < 31 && has_instance_ext(VK_KHR_SURFACE_EXTENSION_NAME) &&
+        has_instance_ext(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME)) {
+        uint32_t j = 0;
+        while (j < next && strcmp(exts[j], VK_KHR_SURFACE_EXTENSION_NAME)) j++;
+        if (j == next) exts[next++] = VK_KHR_SURFACE_EXTENSION_NAME;
+        j = 0;
+        while (j < next && strcmp(exts[j], VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME)) j++;
+        if (j == next && next < 32) exts[next++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
+    }
     int surface_maintenance = 0;
     if (cfg->window) {
         unsigned nw = 0;
         const char *const *wn = NULL;
         if (nx_window_vulkan_extensions((NxWindow *)cfg->window, &nw, &wn) == 0) {
-            for (unsigned i = 0; i < nw && next < 16; i++) {
+            for (unsigned i = 0; i < nw && next < 32; i++) {
                 if (!wn[i] || !has_instance_ext(wn[i])) continue;
                 uint32_t j = 0;
                 while (j < next && strcmp(wn[i], exts[j])) j++;
                 if (j == next) exts[next++] = wn[i];
             }
-            if (next <= 14 && has_instance_ext(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&
+            if (next <= 30 && has_instance_ext(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&
                 has_instance_ext(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)) {
                 exts[next++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
                 exts[next++] = VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
@@ -111,7 +122,10 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     ai.applicationVersion = cfg->app_version ? cfg->app_version : 1;
     ai.pEngineName = "nxnative";
     ai.engineVersion = 1;
-    ai.apiVersion = VK_API_VERSION_1_1;
+    // Prefer Vulkan 1.2: below it the loader's dispatch table has no slot for
+    // 1.2 entry points such as vkGetBufferDeviceAddress (calling the global
+    // trampoline jumps to null), even with the extension enabled.
+    ai.apiVersion = VK_API_VERSION_1_2;
 
     VkInstanceCreateInfo ici = {0};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -121,6 +135,10 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     ici.enabledLayerCount = nlayers;
     ici.ppEnabledLayerNames = layers;
     VkResult r = vkCreateInstance(&ici, NULL, &vk->instance);
+    if (r != VK_SUCCESS) {
+        ai.apiVersion = VK_API_VERSION_1_1;
+        r = vkCreateInstance(&ici, NULL, &vk->instance);
+    }
     if (r != VK_SUCCESS) {
         NX_LOGE("vkCreateInstance failed: %d", (int)r);
         return -1;
@@ -215,6 +233,39 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     } else {
         vkGetPhysicalDeviceFeatures(vk->physical, &vk->caps.features);
     }
+    // Buffer device addresses (translated shaders declare
+    // PhysicalStorageBufferAddresses for raw global-memory accesses) and
+    // maintenance9 (a vertex input the guest program leaves unbound reads as
+    // zero, as it does on NVN) are queried here and enabled below when the
+    // device offers them.
+    VkBool32 want_bda = VK_FALSE, want_m9 = VK_FALSE, bda_ext = VK_FALSE;
+    if (vk->caps.props.apiVersion >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceVulkan12Features v12 = {0};
+        v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceMaintenance9FeaturesKHR m9q = {0};
+        m9q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_9_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 q = {0};
+        q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        q.pNext = &v12;
+        if (has_device_ext(vk->physical, VK_KHR_MAINTENANCE_9_EXTENSION_NAME)) v12.pNext = &m9q;
+        vkGetPhysicalDeviceFeatures2(vk->physical, &q);
+        want_bda = v12.bufferDeviceAddress;
+        want_m9 = m9q.maintenance9;
+        if (has_device_ext(vk->physical, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
+            VkPhysicalDeviceBufferDeviceAddressFeaturesEXT extq = {0};
+            extq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT;
+            VkPhysicalDeviceFeatures2 q2 = {0};
+            q2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            q2.pNext = &extq;
+            vkGetPhysicalDeviceFeatures2(vk->physical, &q2);
+            bda_ext = extq.bufferDeviceAddress;
+            want_bda = want_bda || bda_ext;
+        }
+    }
+    vk->caps.buffer_device_address = want_bda;
+    vk->caps.maintenance9 = VK_FALSE;   // queried support is logged below; see the enable site
+    NX_LOGI("buffer device address: %d (extension path: %d), maintenance9: %d",
+            (int)want_bda, (int)bda_ext, (int)want_m9);
     vkGetPhysicalDeviceMemoryProperties(vk->physical, &vk->caps.memory);
     vk->caps.api_version = vk->caps.props.apiVersion;
     vk->caps.driver_version = vk->caps.props.driverVersion;
@@ -254,7 +305,7 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     vk->present_family = (uint32_t)qf;
 
     uint32_t next_ext = 0;
-    const char *dexts[18];
+    const char *dexts[24];
     static const char *const wanted[] = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
@@ -262,6 +313,8 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
         VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
         VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
+        VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME,
+        VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME,
         VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
         VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME,
         VK_KHR_MAINTENANCE_1_EXTENSION_NAME,
@@ -276,6 +329,8 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     };
     for (size_t i = 0; i < sizeof wanted / sizeof *wanted && next_ext < sizeof dexts / sizeof *dexts - 1; i++) {
         if (i == 0 && !cfg->enable_swapchain && !vk->surface) continue;
+        if (!strcmp(wanted[i], VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) &&
+            !has_device_ext(vk->physical, VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME)) continue;
         if (has_device_ext(vk->physical, wanted[i])) dexts[next_ext++] = wanted[i];
     }
 
@@ -334,6 +389,50 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         if (dci.pNext) image2d_enable.pNext = &adv_enable;
         else dci.pNext = &adv_enable;
     }
+    VkPhysicalDeviceShaderDrawParametersFeatures draw_parameters = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
+    };
+    if (vk->caps.api_version >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceFeatures2 features = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &draw_parameters,
+        };
+        vkGetPhysicalDeviceFeatures2(vk->physical, &features);
+        if (draw_parameters.shaderDrawParameters) {
+            draw_parameters.pNext = (void *)dci.pNext;
+            dci.pNext = &draw_parameters;
+        }
+    }
+    // Enable buffer device address (through the Vulkan 1.2 core struct on
+    // 1.2+ devices, which also carries the promoted descriptor-indexing
+    // features the extension list enables, VUID-...-02833; through the
+    // extension struct below that).
+    VkPhysicalDeviceBufferDeviceAddressFeaturesEXT bdaext = {0};
+    VkPhysicalDeviceVulkan12Features bda12 = {0};
+    if (want_bda && vk->caps.props.apiVersion < VK_API_VERSION_1_2 && bda_ext) {
+        bdaext.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT;
+        bdaext.bufferDeviceAddress = VK_TRUE;
+        bdaext.pNext = (void *)dci.pNext;
+        dci.pNext = &bdaext;
+    } else if (want_bda) {
+        bda12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        bda12.bufferDeviceAddress = VK_TRUE;
+        bda12.descriptorIndexing = vk->caps.descriptor_indexing.shaderSampledImageArrayNonUniformIndexing ||
+                                   vk->caps.descriptor_indexing.runtimeDescriptorArray;
+        bda12.runtimeDescriptorArray = vk->caps.descriptor_indexing.runtimeDescriptorArray;
+        bda12.shaderUniformBufferArrayNonUniformIndexing = vk->caps.descriptor_indexing.shaderUniformBufferArrayNonUniformIndexing;
+        bda12.shaderSampledImageArrayNonUniformIndexing = vk->caps.descriptor_indexing.shaderSampledImageArrayNonUniformIndexing;
+        bda12.shaderStorageBufferArrayNonUniformIndexing = vk->caps.descriptor_indexing.shaderStorageBufferArrayNonUniformIndexing;
+        bda12.shaderStorageImageArrayNonUniformIndexing = vk->caps.descriptor_indexing.shaderStorageImageArrayNonUniformIndexing;
+        bda12.shaderInputAttachmentArrayNonUniformIndexing = vk->caps.descriptor_indexing.shaderInputAttachmentArrayNonUniformIndexing;
+        bda12.pNext = (void *)dci.pNext;
+        dci.pNext = &bda12;
+    }
+    // maintenance9 is queried into caps above but deliberately not enabled:
+    // it changes how validation (and drivers) track the layouts of 3D
+    // array-compatible images, and this host's whole-image barriers for them
+    // do not satisfy its per-level model. Unbound vertex inputs are declared
+    // against a zero buffer in the NVN replay instead (nvn_vk_draw.inc).
     if (vk->swap_maintenance) {
         maintenance.pNext = (void *)dci.pNext;
         dci.pNext = &maintenance;
@@ -716,7 +815,22 @@ int nx_vk_pipeline_cache_save(NxVk *vk, const char *path) {
 // ---------------------------------------------------------------------------
 int nx_vk_has_surface(const NxVk *vk) { return vk && vk->surface != VK_NULL_HANDLE; }
 
-static int swap_create(NxVk *vk) {
+// Only the 8-bit window formats have interchangeable linear and sRGB views.
+static VkFormat present_srgb_format(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_SRGB;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_SRGB;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static VkFormat present_unorm_format(VkFormat srgb) {
+    return srgb == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+static int swap_create(NxVk *vk, int prefer_unorm) {
     if (!vk->surface) return 1;
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk->physical, vk->surface, &caps) != VK_SUCCESS) return -1;
@@ -728,9 +842,13 @@ static int swap_create(NxVk *vk) {
     static const VkFormat want[] = {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
                                     VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
     VkSurfaceFormatKHR chosen = nf ? fmts[0] : (VkSurfaceFormatKHR){VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
-    for (size_t w = 0; w < sizeof want / sizeof *want; w++)
+    for (size_t w = 0; w < sizeof want / sizeof *want; w++) {
+        VkFormat format = want[(w + (prefer_unorm ? 2 : 0)) % (sizeof want / sizeof *want)];
         for (uint32_t i = 0; i < nf; i++)
-            if (fmts[i].format == want[w] && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { chosen = fmts[i]; w = sizeof want / sizeof *want; break; }
+            if (fmts[i].format == format && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                chosen = fmts[i]; w = sizeof want / sizeof *want; break;
+            }
+    }
     free(fmts);
     uint32_t npm = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(vk->physical, vk->surface, &npm, NULL);
@@ -770,6 +888,8 @@ static int swap_create(NxVk *vk) {
     ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
         ci.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (nx_env("NX_VK_SWAP_DUMP") && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     vk->swap_usage = ci.imageUsage;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = caps.currentTransform;
@@ -794,6 +914,7 @@ static int swap_create(NxVk *vk) {
     vk->swap_count = n;
     vk->swap_format = chosen.format;
     vk->swap_color_space = chosen.colorSpace;
+    vk->swap_color_space = chosen.colorSpace;
     vk->swap_extent = extent;
     VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < n; i++) {
@@ -809,15 +930,15 @@ static int swap_create(NxVk *vk) {
 }
 
 
-// Exposure present: a shader blit replacing vkCmdBlitImage when the profile
-// (nvn_exposure) or NX_VK_EXPOSURE asks for a linear exposure other than 1.
-// The swapchain image is cleared black outside the letterbox rect, matching
-// what a surface shows around the blit. Any failure falls back to the blit.
+// A shader blit can read the compatible view required to preserve encoded
+// window pixels, or apply a linear exposure adjustment. Clear the swapchain
+// image black outside the letterbox rectangle.
 static void expo_teardown(NxVk *vk) {
     if (vk->expo_pipe) vkDestroyPipeline(vk->device, vk->expo_pipe, NULL);
     if (vk->expo_layout) vkDestroyPipelineLayout(vk->device, vk->expo_layout, NULL);
     if (vk->expo_rp) vkDestroyRenderPass(vk->device, vk->expo_rp, NULL);
     if (vk->expo_pool) vkDestroyDescriptorPool(vk->device, vk->expo_pool, NULL);
+    if (vk->expo_set_layout) vkDestroyDescriptorSetLayout(vk->device, vk->expo_set_layout, NULL);
     if (vk->expo_sampler) vkDestroySampler(vk->device, vk->expo_sampler, NULL);
     for (size_t i = 0; i < sizeof vk->expo_fbs / sizeof *vk->expo_fbs; i++) {
         if (vk->expo_fbs[i]) vkDestroyFramebuffer(vk->device, vk->expo_fbs[i], NULL);
@@ -834,6 +955,7 @@ static void expo_teardown(NxVk *vk) {
     vk->expo_layout = VK_NULL_HANDLE;
     vk->expo_rp = VK_NULL_HANDLE;
     vk->expo_pool = VK_NULL_HANDLE;
+    vk->expo_set_layout = VK_NULL_HANDLE;
     vk->expo_sampler = VK_NULL_HANDLE;
     vk->expo_sets[0] = vk->expo_sets[1] = VK_NULL_HANDLE;
     vk->expo_swapchain = VK_NULL_HANDLE;
@@ -883,14 +1005,15 @@ static int expo_setup(NxVk *vk) {
         bind.binding = 0;
         bind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bind.descriptorCount = 1;
-        bind.stageFlags = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         VkDescriptorSetLayoutCreateInfo dsl = {0};
         dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dsl.bindingCount = 1; dsl.pBindings = &bind;
         VkDescriptorSetLayout setl = VK_NULL_HANDLE;
         ok = vkCreateDescriptorSetLayout(dev, &dsl, NULL, &setl) == VK_SUCCESS;
+        if (ok) vk->expo_set_layout = setl;
         if (ok) {
-            VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 36};
+            VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 40};
             VkPipelineLayoutCreateInfo pli = {0};
             pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
             pli.setLayoutCount = 1; pli.pSetLayouts = &setl;
@@ -952,7 +1075,6 @@ static int expo_setup(NxVk *vk) {
                 ok = vkAllocateDescriptorSets(dev, &ai, &vk->expo_sets[0]) == VK_SUCCESS &&
                      vkAllocateDescriptorSets(dev, &ai, &vk->expo_sets[1]) == VK_SUCCESS;
             }
-            vkDestroyDescriptorSetLayout(dev, setl, NULL);
         }
     }
     if (ok) {
@@ -1032,12 +1154,14 @@ int nx_vk_present_wait(NxVk *vk, uint64_t ticket) {
 }
 
 int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayout src_layout, uint32_t width, uint32_t height,
-                        const int crop[4], int flip_y, uint64_t *copy_ticket) {
+                        const int crop[4], int flip_y, int encoded_window, uint64_t *copy_ticket) {
     if (copy_ticket) *copy_ticket = 0;
     if (!vk || !vk->surface || !src) return 1;
     if (!width || !height) return -1;
+    VkFormat src_srgb = present_srgb_format(src_format);
     if (!vk->swapchain || vk->swap_dirty) {
-        int result = swap_create(vk);
+        int prefer_unorm = encoded_window && src_srgb != VK_FORMAT_UNDEFINED && src_format != src_srgb;
+        int result = swap_create(vk, prefer_unorm);
         if (result) return result;
     }
     size_t slot_index = vk->present_ticket % (sizeof vk->present_slots / sizeof *vk->present_slots);
@@ -1085,16 +1209,31 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) goto fail;
-    int use_expo = vk->present_exposure != 1.0f && src_format != VK_FORMAT_UNDEFINED && expo_setup(vk) == 0;
+    VkFormat dst_srgb = present_srgb_format(vk->swap_format);
+    int preserve_encoded = encoded_window && src_srgb != VK_FORMAT_UNDEFINED && dst_srgb != VK_FORMAT_UNDEFINED &&
+                           vk->swap_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    int src_decodes = src_format == src_srgb;
+    int dst_encodes = vk->swap_format == dst_srgb;
+    int needs_view = preserve_encoded && src_decodes != dst_encodes;
+    int adjust_exposure = vk->present_exposure != 1.0f && src_format != VK_FORMAT_UNDEFINED;
+    VkFormat view_format = src_format;
+    if (preserve_encoded && (needs_view || adjust_exposure))
+        view_format = dst_encodes || adjust_exposure ? src_srgb : present_unorm_format(src_srgb);
+    int encode_output = preserve_encoded && adjust_exposure && !dst_encodes;
+    int use_expo = (needs_view || adjust_exposure) && expo_setup(vk) == 0;
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     if (use_expo) {
         size_t slot_idx = (size_t)(slot - vk->present_slots);
         if (!slot->expo_view) {
             VkImageViewCreateInfo vinfo = {0};
             vinfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            VkImageViewUsageCreateInfo sampled = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+            };
+            if (view_format != src_format) vinfo.pNext = &sampled;
             vinfo.image = src;
             vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            vinfo.format = src_format;
+            vinfo.format = view_format;
             vinfo.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             if (vkCreateImageView(vk->device, &vinfo, NULL, &slot->expo_view) != VK_SUCCESS) use_expo = 0;
         }
@@ -1110,6 +1249,7 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
             vkUpdateDescriptorSets(vk->device, 1, &wds, 0, NULL);
         }
     }
+    if (needs_view && !use_expo) goto fail;
     if (use_expo) {
         VkImageMemoryBarrier sb2 = {0};
         sb2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1136,62 +1276,14 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->expo_pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->expo_layout, 0, 1, &vk->expo_sets[(size_t)(slot - vk->present_slots)], 0, NULL);
         float va = (float)sy / (float)height, vb = (float)(sy + sh) / (float)height;
-        if (flip_y) { float tmp = va; va = 1.0f - vb; vb = 1.0f - tmp; }
-        float pc[9] = {(float)sx / (float)width, va, (float)(sx + sw) / (float)width, vb,
+        if (flip_y) { float tmp = va; va = vb; vb = tmp; }
+        float pc[10] = {(float)sx / (float)width, va, (float)(sx + sw) / (float)width, vb,
                        (float)dx / (float)vk->swap_extent.width, (float)dy / (float)vk->swap_extent.height,
                        (float)(dx + dw) / (float)vk->swap_extent.width, (float)(dy + dh) / (float)vk->swap_extent.height,
-                       vk->present_exposure};
+                       vk->present_exposure, (float)encode_output};
         vkCmdPushConstants(cb, vk->expo_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
         vkCmdDraw(cb, 3, 1, 0, 0);
         vkCmdEndRenderPass(cb);
-        // Verification aid (NX_VK_SWAP_DUMP=<dir>:<every>): copy the presented
-        // swapchain image to host memory so the exposure path can be checked
-        // pixel by pixel without a compositor.
-        {
-            static const char *sd_dir;
-            static int sd_every = 1;
-            static uint64_t sd_count;
-            if (!sd_dir) {
-                const char *e = nx_env("NX_VK_SWAP_DUMP");
-                if (e && *e) {
-                    static char dirbuf[512];
-                    const char *c = strchr(e, ':');
-                    if (c) { size_t n = (size_t)(c - e); if (n >= sizeof dirbuf) n = sizeof dirbuf - 1; memcpy(dirbuf, e, n); dirbuf[n] = 0; sd_every = atoi(c + 1); if (sd_every < 1) sd_every = 1; }
-                    else snprintf(dirbuf, sizeof dirbuf, "%s", e);
-                    sd_dir = dirbuf;
-                } else sd_dir = "";
-            }
-            if (*sd_dir && (sd_count++ % (uint64_t)sd_every) == 0) {
-                VkDeviceSize bytes = (VkDeviceSize)vk->swap_extent.width * vk->swap_extent.height * 4;
-                VkBuffer sbuf = VK_NULL_HANDLE; VkDeviceMemory smem = VK_NULL_HANDLE; void *smap = NULL;
-                if (nx_vk_create_buffer(vk, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                        &sbuf, &smem, &smap) == 0 && smap) {
-                    VkImageMemoryBarrier tb = {0};
-                    tb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    tb.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-                    tb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                    tb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; tb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    tb.image = vk->swap_images[index];
-                    tb.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    tb.srcAccessMask = 0;
-                    tb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &tb);
-                    VkBufferImageCopy region2 = {0};
-                    region2.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                    region2.imageExtent = (VkExtent3D){vk->swap_extent.width, vk->swap_extent.height, 1};
-                    vkCmdCopyImageToBuffer(cb, vk->swap_images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sbuf, 1, &region2);
-                    tb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                    tb.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-                    tb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                    tb.dstAccessMask = 0;
-                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &tb);
-                    // Read back after the submit below: stash for the wait.
-                    vk->expo_dump_buf = sbuf; vk->expo_dump_mem = smem; vk->expo_dump_map = smap;
-                    snprintf((char *)vk->expo_dump_path, sizeof vk->expo_dump_path, "%s/swap_%06llu.ppm", sd_dir, (unsigned long long)sd_count);
-                }
-            }
-        }
         if (src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             VkImageMemoryBarrier rb2 = sb2;
             rb2.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1200,7 +1292,7 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
             rb2.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &rb2);
         }
-        wait_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     } else {
     VkImageMemoryBarrier sb = {0};
     sb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1243,7 +1335,58 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
         rb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &rb);
     }
-    }   // exposure blit fallback branch
+    }
+    // Verification aid (NX_VK_SWAP_DUMP=<dir>:<every>): copy the presented
+    // swapchain image to host memory for a pixel comparison without a compositor.
+    {
+        static const char *sd_dir;
+        static int sd_every = 1;
+        static uint64_t sd_count;
+        if (!sd_dir) {
+            const char *e = nx_env("NX_VK_SWAP_DUMP");
+            if (e && *e) {
+                static char dirbuf[512];
+                const char *c = strchr(e, ':');
+                if (c) { size_t n = (size_t)(c - e); if (n >= sizeof dirbuf) n = sizeof dirbuf - 1; memcpy(dirbuf, e, n); dirbuf[n] = 0; sd_every = atoi(c + 1); if (sd_every < 1) sd_every = 1; }
+                else snprintf(dirbuf, sizeof dirbuf, "%s", e);
+                sd_dir = dirbuf;
+            } else sd_dir = "";
+        }
+        if (*sd_dir && (vk->swap_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+            dst_srgb != VK_FORMAT_UNDEFINED && (sd_count++ % (uint64_t)sd_every) == 0) {
+            VkDeviceSize bytes = (VkDeviceSize)vk->swap_extent.width * vk->swap_extent.height * 4;
+            VkBuffer sbuf = VK_NULL_HANDLE; VkDeviceMemory smem = VK_NULL_HANDLE; void *smap = NULL;
+            if (nx_vk_create_buffer(vk, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    &sbuf, &smem, &smap) == 0 && smap) {
+                VkImageMemoryBarrier tb = {0};
+                tb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                tb.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                tb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                tb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; tb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                tb.image = vk->swap_images[index];
+                tb.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                tb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                tb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &tb);
+                VkBufferImageCopy region2 = {0};
+                region2.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region2.imageExtent = (VkExtent3D){vk->swap_extent.width, vk->swap_extent.height, 1};
+                vkCmdCopyImageToBuffer(cb, vk->swap_images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sbuf, 1, &region2);
+                tb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                tb.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                tb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                tb.dstAccessMask = 0;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &tb);
+                // Read back after the submit below: stash for the wait.
+                vk->expo_dump_buf = sbuf; vk->expo_dump_mem = smem; vk->expo_dump_map = smap;
+                snprintf((char *)vk->expo_dump_path, sizeof vk->expo_dump_path, "%s/swap_%06llu.ppm", sd_dir, (unsigned long long)sd_count);
+            } else if (sbuf) {
+                nx_vk_destroy_buffer(vk, sbuf, smem);
+            }
+        }
+    }
     if (vkEndCommandBuffer(cb) != VK_SUCCESS) goto fail;
     if (vkResetFences(vk->device, 1, &slot->copied) != VK_SUCCESS) goto fail;
     VkPipelineStageFlags wait = wait_stage;

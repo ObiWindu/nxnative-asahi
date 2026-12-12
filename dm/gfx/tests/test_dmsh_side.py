@@ -3,7 +3,8 @@ plain entry points, which pso_offline.py keeps in the pipeline archive, and a si
 import pathlib, shutil, subprocess, sys, tempfile, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # its sibling test modules, also when the file runs alone (python -m unittest <file>, as CI does)
-import dmsh_side, pso_offline
+import dmsh_side
+import metallib_read as pso_offline
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'ios/tools'))
 import ios_metal   # noqa: E402  (the iPhone's deployment target and math mode)
 from test_dmsh_logic import BASE, MAIN   # noqa: E402

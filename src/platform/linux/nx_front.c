@@ -8,7 +8,6 @@
 #include "dm.h"
 #include <pthread.h>
 #include <stdatomic.h>
-#include <time.h>
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -47,9 +46,9 @@ void front_run(void (*guest)(void)) {
         guest();
         return;
     }
-    while (!atomic_load_explicit(&g_guest_done, memory_order_acquire) && nx_window_poll(g_run_window)) {
-        struct timespec ts = {0, 4000000};
-        nanosleep(&ts, NULL);
+    // Block in the event wait (16 ms cadence keeps keyboard/gamepad state
+    // fresh and feeds any modal prompt session a running applet opened).
+    while (!atomic_load_explicit(&g_guest_done, memory_order_acquire) && nx_window_wait(g_run_window, 16)) {
     }
     if (atomic_load_explicit(&g_guest_done, memory_order_acquire)) {
         pthread_join(th, NULL);
@@ -80,14 +79,21 @@ void front_progress(const char *title, long done, long total) {
     if (title) NX_LOGI("prepare: %s (%ld/%ld)", title, done, total);
 }
 int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
-    (void)title; (void)sub; (void)guide; (void)initial; (void)max_chars; (void)out; (void)out_cap;
-    NX_LOGW("software keyboard: no window front end yet");
-    return -1;
+    (void)sub; (void)guide; (void)max_chars;
+    if (!g_run_window) { NX_LOGW("software keyboard: no window"); return -1; }
+    // The window prompt is a plain text box: the title bar carries the
+    // prompt, Return confirms, Escape cancels (nx_window_text_input).
+    char prompt[192];
+    const char *t = title && *title ? title : "Text input";
+    snprintf(prompt, sizeof prompt, "%s: type, then Return (Escape cancels)", t);
+    return nx_window_text_input(g_run_window, prompt, initial, out, out_cap);
 }
 int front_ctrl_support(int min, int max) {
-    (void)min; (void)max;
-    NX_LOGW("controller applet: no window front end yet");
-    return -1;
+    if (!g_run_window) return -1; // no window: the host answers as the player closing it
+    NX_LOGI("controller applet: %d to %d players wanted; prompt open", min, max);
+    int r = nx_window_ctrl_prompt(g_run_window, min, max);
+    NX_LOGI("controller applet: prompt closed (%s)", r > 0 ? "done" : "canceled");
+    return r;
 }
 void front_save_failed(int err) { NX_LOGE("save write failed: errno %d", err); }
 void front_gpu_lost(void) { NX_LOGE("GPU lost; the graphics device stopped responding"); }

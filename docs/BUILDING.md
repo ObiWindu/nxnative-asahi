@@ -300,3 +300,8 @@ It is a local package, not a signed release repository.
 | `SDL_VIDEODRIVER=dummy` | Headless front end |
 | `DM_GAME` / `GAME` | Profile selection for the legacy tools |
 | `DM_NVN_*`, `DM_*` | Existing host diagnostic switches, where the corresponding service is linked |
+
+## Apple-only code removed; one helper remains
+
+- `scripts/nsp_build.py` is gone. The shared extraction, rewrite, profile-derivation and shader-split core lives in `scripts/nsp_build.py`, which `scripts/build_asahi_from_nsp.py` imports; the `ios`/`mac`/`mac-app` command paths, the Mac-host capture/heap-check boots and the IPA/app packaging left with the file. `dm/gfx/tools/pso_offline.py` (Metal pipeline archives via `metal-tt`) went with them; the Linux runtime builds Vulkan pipeline caches through `src/graphics/vulkan/nx_vk.c`.
+- `dm/gfx/tools/dmsh_pull.metal` remains: it is an MSL vertex-fetch helper that the Linux shader tool reads through `dmsh_pull.py` and converts to SPIR-V with SPIRV-Cross, and it is part of the shader-chain digest (`dmsh_chain.py`). Removing it means rewriting the pulling-vertex-input fetch in another shader dialect and regenerating every profile's shader caches.

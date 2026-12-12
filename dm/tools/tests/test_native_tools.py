@@ -25,7 +25,7 @@ def elf_arch(data):
 
 
 def nsp_script():
-    spec = importlib.util.spec_from_file_location('build_ipa_from_nsp_native', REPO / 'scripts/build_ipa_from_nsp.py')
+    spec = importlib.util.spec_from_file_location('nsp_build_native', REPO / 'scripts/nsp_build.py')
     assert spec and spec.loader
     m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
     return m

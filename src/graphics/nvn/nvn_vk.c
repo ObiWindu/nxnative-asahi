@@ -23,9 +23,11 @@
 #include "spv_smoke.h"
 #endif
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 
 extern int nvn_host_readable(uint64_t address, uint64_t size);
@@ -36,6 +38,11 @@ static uint64_t g_hbuf_bytes, g_hbuf_calls, g_hbuf_big;
 
 typedef struct {
     uint64_t lo, hi;
+    int addressed;   // the game holds a GPU address in this range (nvnBufferInitialize / nvnTextureGetTextureAddress): raw global memory may reach it
+    VkBuffer mbuf;   // raw-global-memory mirror of this pool (nvn_vk.c gmem_map), device-addressed
+    VkDeviceMemory mmem;
+    void *mmap;
+    uint64_t mgpu, msize;
 } pool_ent;
 
 typedef struct tex_ent {
@@ -61,6 +68,7 @@ typedef struct tex_ent {
     uint32_t layers, levels, samples;
     int can_attach;                   // the format supports this image's attachment aspect
     int can_sample;                   // the format supports sampled reads
+    int can_storage;                  // this image was created for storage access
     int block_attachment;             // an uncompressed attachment view may write the blocks
     uint8_t plain_view_state;         // 0 unknown, 1 sampled view matches e->view, 2 custom view needed
     VkImageLayout layout;
@@ -93,6 +101,7 @@ typedef struct {
     int id;
     samp_par p;
     VkSampler vk;
+    VkSampler vk_nocmp;   // same sampler with compare turned off (non-Dref sampling)
 } samp_ent;
 
 typedef struct {
@@ -101,6 +110,26 @@ typedef struct {
 } post_event;
 
 static NxVk g_vk;
+// Emit one image barrier for a texture. With maintenance9 enabled, a barrier
+// over a 3D array-compatible image may span several mip levels only when its
+// layer range is VK_REMAINING_ARRAY_LAYERS (VUID-VkImageMemoryBarrier-
+// maintenance9-10799); split such ranges into one barrier per level.
+static void tex_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                        const tex_ent *e, const VkImageMemoryBarrier *b) {
+    if (!g_vk.caps.maintenance9 || e->t.d.target != NVN_TEXTURE_TARGET_3D ||
+        b->subresourceRange.levelCount <= 1 ||
+        b->subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS) {
+        vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, b);
+        return;
+    }
+    VkImageMemoryBarrier one = *b;
+    one.subresourceRange.levelCount = 1;
+    for (uint32_t l = 0; l < b->subresourceRange.levelCount; l++) {
+        one.subresourceRange.baseMipLevel = b->subresourceRange.baseMipLevel + l;
+        vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &one);
+    }
+}
+
 static PFN_vkCmdPushDescriptorSetKHR g_push_descriptor_set;
 static uint32_t g_max_push_descriptors;
 static _Atomic int g_vk_ready;
@@ -277,6 +306,27 @@ static size_t g_npost, g_post_capacity;
 static _Atomic uint64_t g_vk_barriers;
 static uint64_t g_last_fence;
 static VkCommandBuffer g_cb;
+
+typedef struct sample_queue {
+    struct sample_queue *next;
+    uint64_t serial, total;
+    int valid;
+} sample_queue;
+typedef struct sample_event {
+    struct sample_event *next, *report_next;
+    sample_queue *queue;
+    VkQueryPool pool;
+    uint64_t address, timestamp, version;
+    int kind; // 0 query, 1 reset, 2 report, 3 failed query
+} sample_event;
+static sample_queue *g_sample_queues, *g_sample_queue;
+static sample_event *g_sample_events, **g_sample_tail = &g_sample_events;
+static VkQueryPool g_active_sample_query;
+static size_t g_sample_reports_pending;
+static sample_event *g_pending_sample_reports;
+static uint64_t g_sample_report_generation, g_sample_texture_generation;
+static void sample_events_retire(sample_event *events);
+static void sample_events_discard(sample_event *events);
 // ---------- Replay submission batching ----------
 // NVN submits a command list as one GPU submission. The replay used to end,
 // submit and wait every operation (draw, clear, copy, barrier); a Picross S
@@ -321,11 +371,13 @@ typedef struct sub_batch {
     size_t nposts;
     uint64_t compute_lo, compute_hi;
     VkQueryPool prof_qp;
+    sample_event *samples;
     size_t ncompute;
     compute_write compute[];
 } sub_batch;
 static sub_batch *g_batches_head, *g_batches_tail;
 static compute_write g_compute_writes[128];
+static uint64_t g_gmem_epoch;   // bumped per submitted batch (raw-global-memory mirror refresh)
 static size_t g_compute_write_count, g_submitted_compute_batches;
 static uint64_t g_compute_write_lo = UINT64_MAX, g_compute_write_hi;
 static uint64_t g_compute_tex_generation;
@@ -340,7 +392,17 @@ static int compute_range_overlaps(const compute_write *writes, size_t count,
     return 0;
 }
 
+static int sample_write_overlaps(uint64_t address, uint64_t bytes) {
+    if (!address || !bytes) return 0;
+    for (sample_event *e = g_pending_sample_reports; e; e = e->report_next)
+        if (e->address && (address >= e->address
+            ? address - e->address < sizeof(NVNcounterData)
+            : e->address - address < bytes)) return 1;
+    return 0;
+}
+
 static int compute_write_overlaps(uint64_t address, uint64_t bytes) {
+    if (sample_write_overlaps(address, bytes)) return 1;
     if (!address || !bytes || (!g_compute_write_count && !g_submitted_compute_batches)) return 0;
     if (nvn_sparse_gen()) return 1;
     if (address < g_compute_write_hi && (address >= g_compute_write_lo || bytes > g_compute_write_lo - address) &&
@@ -355,18 +417,21 @@ static int compute_write_overlaps(uint64_t address, uint64_t bytes) {
 // dispatch was recorded. Drain before any texture upload sees those bytes.
 static int compute_texture_ranges_changed(void) {
     if (nvn_sparse_gen()) return 1;
-    if (g_compute_tex_generation == atomic_load(&g_tex_generation)) return 0;
+    if (g_sample_texture_generation == g_sample_report_generation &&
+        g_compute_tex_generation == atomic_load(&g_tex_generation)) return 0;
     mu_lock();
     uint64_t generation = atomic_load(&g_tex_generation);
     for (int i = 0; i < g_nactive_tex; i++) {
         const tex_range *r = &g_active_range[i];
-        if (!r->hi || r->gen <= g_compute_tex_generation) continue;
+        if (!r->hi || (g_sample_texture_generation == g_sample_report_generation &&
+                       r->gen <= g_compute_tex_generation)) continue;
         if (compute_write_overlaps(r->lo, r->hi - r->lo)) {
             mu_unlock();
             return 1;
         }
     }
     g_compute_tex_generation = generation;
+    g_sample_texture_generation = g_sample_report_generation;
     mu_unlock();
     return 0;
 }
@@ -399,6 +464,7 @@ static uint64_t g_vertex_prefix_saved;
 static uint64_t g_prof_ubo_b, g_prof_c1_b, g_prof_drv_b, g_prof_idx_b, g_prof_vtx_b;
 static uint64_t g_prof_ubo_ext_b, g_prof_ubo_full_b, g_prof_ubo_full_n;
 static uint64_t g_prof_desc_pushed, g_prof_desc_skipped;
+static uint64_t g_prof_pipeline_created, g_prof_pipeline_evicted;
 static uint64_t g_prof_disp_chk, g_prof_disp_alloc, g_prof_disp_desc, g_prof_disp_out;
 static uint64_t g_prof_rp_barrier_close, g_prof_gpu_ns;
 static unsigned g_compute_readbacks, g_compute_deferred, g_compute_vertex_reads;
@@ -597,6 +663,9 @@ static int sub_submit(void) {
 
     b->cb = cb;
     b->prof_qp = g_prof_qp;
+    b->samples = g_sample_events;
+    g_sample_events = NULL;
+    g_sample_tail = &g_sample_events;
     g_prof_qp = VK_NULL_HANDLE;
     b->objs = g_sub_objs;
     b->uploads = g_recorded_uploads;
@@ -622,6 +691,7 @@ static int sub_submit(void) {
     if (g_profile) g_sub_batches++;
     if (g_batches_tail) g_batches_tail->next = b; else g_batches_head = b;
     g_batches_tail = b;
+    g_gmem_epoch++;
     if (g_debug) LOG("[nvn/vk] submit: %d ops (fence %llu)", g_sub_ops, (unsigned long long)b->fence_no);
     prof_add(PROF_SUBMIT, start);
     g_sub_ops = 0;
@@ -631,6 +701,9 @@ fail:
     g_compute_write_count = 0;
     g_compute_write_lo = UINT64_MAX;
     g_compute_write_hi = 0;
+    sample_events_discard(g_sample_events);
+    g_sample_events = NULL;
+    g_sample_tail = &g_sample_events;
     LOG("[RED] [nvn/vk] Vulkan batch submission failed: %d", (int)r);
     if (b && b->fence) vkDestroyFence(g_vk.device, b->fence, NULL);
     free(b);
@@ -668,6 +741,7 @@ static void sub_retire_oldest(void) {
         }
         g_submitted_compute_batches--;
     }
+    sample_events_retire(b->samples);
     for (size_t i = 0; i < b->nposts; i++) {
         const post_event *post = &b->posts[i];
         if (!post->val) continue;
@@ -728,7 +802,9 @@ static int sub_flush(void) {
 static p_set_rt g_rt;
 static int g_draw_warned, g_dispatch_warned;
 static int g_rc_skip;
-static uint64_t *g_unknown_counter_reports;
+typedef struct { uint64_t address, version; } unknown_counter;
+static unknown_counter *g_unknown_counter_reports;
+static uint64_t g_counter_version;
 static size_t g_unknown_counter_report_count, g_unknown_counter_report_capacity;
 static int g_unknown_counter_reports_all;
 static int g_counter_warned;
@@ -736,28 +812,133 @@ static unsigned g_samples_reports, g_conditions_unknown;
 static uint64_t g_present_count;
 static _Atomic uint64_t g_stat_draws, g_stat_passes;
 
+
 static int nvn_counter_report_unknown(uint64_t address) {
     if (g_unknown_counter_reports_all) return 1;
     for (size_t i = 0; i < g_unknown_counter_report_count; i++)
-        if (g_unknown_counter_reports[i] == address) return 1;
+        if (g_unknown_counter_reports[i].address == address) return 1;
     return 0;
 }
 
-static void nvn_counter_report_mark_unknown(uint64_t address) {
-    if (nvn_counter_report_unknown(address)) return;
+static uint64_t nvn_counter_report_mark_unknown(uint64_t address) {
+    uint64_t version = ++g_counter_version;
+    if (g_unknown_counter_reports_all) return version;
+    for (size_t i = 0; i < g_unknown_counter_report_count; i++) {
+        if (g_unknown_counter_reports[i].address == address) {
+            g_unknown_counter_reports[i].version = version;
+            return version;
+        }
+    }
     if (g_unknown_counter_report_count == g_unknown_counter_report_capacity) {
         size_t cap = g_unknown_counter_report_capacity ? g_unknown_counter_report_capacity * 2 : 64;
         if (cap < g_unknown_counter_report_capacity || cap > SIZE_MAX / sizeof *g_unknown_counter_reports) {
             g_unknown_counter_reports_all = 1;
-            return;
+            return version;
         }
         void *p = realloc(g_unknown_counter_reports, cap * sizeof *g_unknown_counter_reports);
-        if (!p) { g_unknown_counter_reports_all = 1; return; }
+        if (!p) { g_unknown_counter_reports_all = 1; return version; }
         g_unknown_counter_reports = p;
         g_unknown_counter_report_capacity = cap;
     }
-    g_unknown_counter_reports[g_unknown_counter_report_count++] = address;
+    g_unknown_counter_reports[g_unknown_counter_report_count++] = (unknown_counter){address, version};
+    return version;
 }
+
+static void nvn_counter_report_mark_known(uint64_t address, uint64_t version) {
+    for (size_t i = 0; i < g_unknown_counter_report_count; i++) {
+        if (g_unknown_counter_reports[i].address == address &&
+            (!version || g_unknown_counter_reports[i].version == version)) {
+            g_unknown_counter_reports[i] = g_unknown_counter_reports[--g_unknown_counter_report_count];
+            return;
+        }
+    }
+}
+
+static sample_event *sample_append(int kind) {
+    sample_event *e = calloc(1, sizeof *e);
+    if (!e) die("NVN Vulkan backend: sample query allocation failed");
+    e->kind = kind;
+    e->queue = g_sample_queue;
+    *g_sample_tail = e;
+    g_sample_tail = &e->next;
+    return e;
+}
+
+// Query resets must precede the render pass. Each pass gets its own query so
+// the accumulated count follows NVN resets and reports across Vulkan batches.
+static VkQueryPool sample_prepare_pass(VkCommandBuffer cb) {
+    if (!g_sample_queue) return VK_NULL_HANDLE;
+    sample_event *e = sample_append(0);
+    VkQueryPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
+    if (!g_vk.caps.features.occlusionQueryPrecise ||
+        vkCreateQueryPool(g_vk.device, &ci, NULL, &e->pool) != VK_SUCCESS) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            LOG("[RED] [nvn/vk] precise samples-passed queries are unavailable");
+        }
+        e->kind = 3;
+        return VK_NULL_HANDLE;
+    }
+    vkCmdResetQueryPool(cb, e->pool, 0, 1);
+    return e->pool;
+}
+static void sample_begin_pass(VkCommandBuffer cb, VkQueryPool pool) {
+    if (pool) vkCmdBeginQuery(cb, pool, 0, VK_QUERY_CONTROL_PRECISE_BIT);
+}
+static void sample_end_pass(VkCommandBuffer cb, VkQueryPool pool) {
+    if (pool) vkCmdEndQuery(cb, pool, 0);
+}
+
+static void sample_report_remove(sample_event *event) {
+    sample_event **link = &g_pending_sample_reports;
+    while (*link && *link != event) link = &(*link)->report_next;
+    if (*link) *link = event->report_next;
+    g_sample_reports_pending--;
+    g_sample_report_generation++;
+}
+
+static void sample_events_discard(sample_event *events) {
+    while (events) {
+        sample_event *e = events;
+        events = e->next;
+        e->queue->valid = 0;
+        if (e->kind == 2) sample_report_remove(e);
+        if (e->pool) vkDestroyQueryPool(g_vk.device, e->pool, NULL);
+        free(e);
+    }
+}
+static void sample_events_retire(sample_event *events) {
+    while (events) {
+        sample_event *e = events;
+        events = e->next;
+        if (e->kind == 0) {
+            uint64_t value = 0;
+            VkResult result = vkGetQueryPoolResults(g_vk.device, e->pool, 0, 1, sizeof value,
+                                                     &value, sizeof value, VK_QUERY_RESULT_64_BIT);
+            if (result == VK_SUCCESS) {
+                e->queue->total += value;
+            } else {
+                LOG("[RED] [nvn/vk] samples-passed query read failed: %d", (int)result);
+                e->queue->valid = 0;
+            }
+            vkDestroyQueryPool(g_vk.device, e->pool, NULL);
+        } else if (e->kind == 1) {
+            e->queue->total = 0;
+            e->queue->valid = 1;
+        } else if (e->kind == 2) {
+            sample_report_remove(e);
+            if (e->queue->valid && nvn_host_readable(e->address, sizeof(NVNcounterData))) {
+                NVNcounterData result = {e->queue->total, e->timestamp};
+                memcpy((void *)(uintptr_t)e->address, &result, sizeof result);
+                nvn_counter_report_mark_known(e->address, e->version);
+            }
+        } else e->queue->valid = 0;
+        free(e);
+    }
+}
+
 
 static void nvn_report_counter(const uint8_t *record) {
     uint64_t type = 0, address = 0;
@@ -775,9 +956,28 @@ static void nvn_report_counter(const uint8_t *record) {
         if (compute_write_overlaps(address, sizeof(NVNcounterData))) sub_flush();
         NVNcounterData result = {0, nvn_timestamp_from_ns(guest_ns())};
         memcpy((void *)(uintptr_t)address, &result, sizeof result);
+        nvn_counter_report_mark_known(address, 0);
         return;
     }
-    if (g_profile && type == NVN_COUNTER_TYPE_SAMPLES_PASSED) g_samples_reports++;
+    if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED && g_sample_queue) {
+        if (!address || !nvn_host_readable(address, sizeof(NVNcounterData))) {
+            LOG("[RED] [nvn/vk] samples-passed counter destination %#llx is not host-readable",
+                (unsigned long long)address);
+            return;
+        }
+        nvkd_rp_close();
+        if (!rp_cb()) return;
+        sample_event *e = sample_append(2);
+        e->address = address;
+        e->timestamp = nvn_timestamp_from_ns(guest_ns());
+        e->version = nvn_counter_report_mark_unknown(address);
+        e->report_next = g_pending_sample_reports;
+        g_pending_sample_reports = e;
+        g_sample_reports_pending++;
+        g_sample_report_generation++;
+        if (g_profile) g_samples_reports++;
+        return;
+    }
     if (address) nvn_counter_report_mark_unknown(address);
     if (!g_counter_warned) {
         g_counter_warned = 1;
@@ -791,6 +991,7 @@ static void nvn_render_condition(const p_render_cond *condition) {
         return;
     }
     uint64_t a = condition->addr, b = condition->addr + 16, x = 0, y = 0;
+    if (sample_write_overlaps(a, sizeof x) || sample_write_overlaps(b, sizeof y)) sub_flush();
     int known = a <= UINT64_MAX - 16 && b >= condition->addr &&
         nvn_host_readable(a, sizeof x) && nvn_host_readable(b, sizeof y) &&
         !nvn_counter_report_unknown(a) && !nvn_counter_report_unknown(b);
@@ -800,9 +1001,7 @@ static void nvn_render_condition(const p_render_cond *condition) {
         memcpy(&y, (const void *)(uintptr_t)b, sizeof y);
         g_rc_skip = condition->mode ? x == y : x != y;
     } else {
-        // Occlusion and other non-timestamp query results are not generated by
-        // this backend. Drawing is conservative and matches the guest's visible
-        // output; it only gives up the culling optimization.
+        // An unsupported or failed counter report leaves the condition unknown.
         g_rc_skip = 0;
         if (g_profile) g_conditions_unknown++;
     }
@@ -872,6 +1071,10 @@ static void vk_ready(void) {
     g_vk_ready = 1;
     // g_st is static zero-initialized. Do not clear it here: the guest may have
     // selected its depth mode before the first program forced Vulkan creation.
+    for (int i = 0; i < 8; i++)
+        g_st.blend[i] = (blend_st){.target = i, .src_rgb = NVN_BLEND_FUNC_ONE, .dst_rgb = NVN_BLEND_FUNC_ZERO,
+            .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ZERO,
+            .eq_rgb = NVN_BLEND_EQUATION_ADD, .eq_a = NVN_BLEND_EQUATION_ADD};
     g_st.chmask.mask = 0xffffffffu;
     g_st.color.logic_op = NVN_LOGIC_OP_COPY;
     g_st.poly.front = NVN_FRONT_FACE_CCW;
@@ -968,7 +1171,7 @@ static void copy_image_to_guest(const tex_t *t, tex_ent *e, VkCommandBuffer cb) 
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = e->img; b.subresourceRange = tex_subresources(e);
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, e, &b);
     size_t row = (size_t)w * 4, bytes = row * h;
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory bmem = VK_NULL_HANDLE; void *map = NULL;
     if (bytes && nx_vk_create_buffer(&g_vk, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &buf, &bmem, &map) == 0) {
@@ -983,7 +1186,7 @@ static void copy_image_to_guest(const tex_t *t, tex_ent *e, VkCommandBuffer cb) 
         VkImageMemoryBarrier back = b;
         back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; back.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; back.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &back);
+        tex_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, e, &back);
         nx_vk_oneshot_end(&g_vk, cb);
         if (map && t->mem) {
             size_t dst_row = t->L.layer_size ? (size_t)(t->L.layer_size / (t->d.height ? t->d.height : 1)) : row;
@@ -1313,7 +1516,9 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
     if (depth_fmt) {
         if (f & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) { usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; can_attach = 1; }
     } else if (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; can_attach = 1; }
-    if (f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if ((f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+        (samples == 1 || g_vk.caps.features.shaderStorageImageMultisample))
+        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     VkExtent3D extent = {w, h, is3d && t->d.depth ? t->d.depth : 1};
     // NVN views reinterpret a texture's format (an sRGB twin of a linear
@@ -1321,6 +1526,7 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
     // a view whose format differs from the image's with MUTABLE_FORMAT, and a
     // view registered after the image exists cannot add it then.
     VkImageCreateFlags image_flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (!is3d && samples == 1 && w == h && layers >= 6) image_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (is3d && g_vk.caps.api_version >= VK_API_VERSION_1_1 && g_vk.caps.image_2d_view_of_3d)
         image_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     VkImageType image_type = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
@@ -1367,6 +1573,7 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
     e->can_attach = can_attach;
     e->block_attachment = block_attachment;
     e->can_sample = (f & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    e->can_storage = (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     e->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_dbg_img_create++;
     e->gpu_dirty = 0;
@@ -1448,19 +1655,286 @@ static prog_ent *prog_find(uint64_t serial) {
 void mtl_init(void) { vk_ready(); }
 void mtl_prepare(void) { vk_ready(); }
 
+static uint64_t g_pool_gen;   // bumped whenever the pool list changes (the raw-global-memory table rebuilds then)
+
 void mtl_pool_add(const void *mem, uint64_t size) {
     if (!mem || !size) return;
     mu_lock();
-    pool_ent e = {(uint64_t)(uintptr_t)mem, (uint64_t)(uintptr_t)mem + size};
+    pool_ent e = {(uint64_t)(uintptr_t)mem, (uint64_t)(uintptr_t)mem + size, 0};
     if (g_npools == g_cpools) { g_cpools = g_cpools ? g_cpools * 2 : 16; g_pools = realloc(g_pools, (size_t)g_cpools * sizeof *g_pools); }
     g_pools[g_npools++] = e;
+    g_pool_gen++;
     mu_unlock();
 }
-void mtl_pool_addressed(const void *mem, uint64_t size) { mtl_pool_add(mem, size); }
+void mtl_pool_addressed(const void *mem, uint64_t size) {
+    if (!mem || !size) return;
+    mu_lock();
+    uint64_t lo = (uint64_t)(uintptr_t)mem, hi = lo + size;
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].lo == lo && g_pools[i].hi == hi) {
+        if (!g_pools[i].addressed) { g_pools[i].addressed = 1; g_pool_gen++; }
+        mu_unlock(); return;
+    }
+    pool_ent e = {lo, hi, 1};
+    if (g_npools == g_cpools) { g_cpools = g_cpools ? g_cpools * 2 : 16; g_pools = realloc(g_pools, (size_t)g_cpools * sizeof *g_pools); }
+    g_pools[g_npools++] = e;
+    g_pool_gen++;
+    mu_unlock();
+}
+// Mirrors of deleted or resized pools, freed into the current batch by the
+// table rebuild (the encode thread owns the batch free lists; guest threads
+// only enqueue here, under g_mu).
+typedef struct mirror_ret { struct mirror_ret *next; VkBuffer buf; VkDeviceMemory mem; } mirror_ret;
+static mirror_ret *g_mirror_retired;
+static void mirror_retire_locked(VkBuffer buf, VkDeviceMemory mem) {
+    if (!buf) return;
+    mirror_ret *r = malloc(sizeof *r);
+    if (!r) return;   // leak rather than free under a batch that may read it
+    r->buf = buf; r->mem = mem; r->next = g_mirror_retired; g_mirror_retired = r;
+}
+static void mirror_retired_drain(void) {
+    while (g_mirror_retired) {
+        mirror_ret *r = g_mirror_retired;
+        g_mirror_retired = r->next;
+        sub_free_buffer(r->buf, r->mem);
+        free(r);
+    }
+}
 void mtl_pool_del(const void *mem) {
     mu_lock();
-    for (int i = 0; i < g_npools; i++) if (g_pools[i].lo == (uint64_t)(uintptr_t)mem) { g_pools[i] = g_pools[--g_npools]; break; }
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].lo == (uint64_t)(uintptr_t)mem) {
+        mirror_retire_locked(g_pools[i].mbuf, g_pools[i].mmem);
+        g_pools[i] = g_pools[--g_npools]; g_pool_gen++; break;
+    }
     mu_unlock();
+}
+// Raw global memory (DMSH_KIND_GMEM_MAP / DMSH_KIND_GMEM_LOG): a shader that
+// loads or stores at an address it read from memory finds the pool holding the
+// address in a sorted table (start, end, delta = pool GPU address - guest
+// base; dmsh_abi.h DMSH_GMEM_MAP_*) and goes through a physical pointer. On
+// Metal the pool buffers wrap the guest pages in place; Vulkan has no such
+// zero-copy pool buffer on Honeykrisp, so each addressed pool gets a mirror
+// VkBuffer with a device address, refreshed from guest memory at map binds
+// and copied back (through the deferred compute-write landing) when a shader
+// with the write log is bound. Mirrors and replaced tables are never freed
+// (a submitted batch may still reference them); pool churn leaks them slowly.
+enum { GMEM_POOL_MAX = 512 * 1024 * 1024, GMEM_TOTAL_MAX = (uint64_t)2 << 30,
+       GMEM_LOG_BYTES = DMSH_GMEM_MAP_ENTRIES / 32 * 4 };
+static VkBuffer g_gmem_table, g_gmem_zero_log;
+static VkDeviceMemory g_gmem_table_mem;
+static void *g_gmem_table_map, *g_gmem_log_map;
+static uint64_t g_gmem_built_gen = UINT64_MAX, g_gmem_mirror_bytes, g_gmem_refresh_skip_logged, g_gmem_over_logged, g_gmem_nrebuild;
+static int g_gmem_table_ready;
+static uint64_t g_gmem_map_binds, g_gmem_log_binds;
+static int g_gmem_copyback_pending;   // a GMEM_LOG bind registered mirror copybacks not yet landed
+
+static int gmem_pool_cmp(const void *a, const void *b) {
+    const pool_ent *x = *(pool_ent *const *)a, *y = *(pool_ent *const *)b;
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+static uint64_t gmem_mirror_create(pool_ent *p, uint64_t size) {
+    // Manual create/allocate (nx_vk_create_buffer cannot): the memory must be
+    // allocated with the device-address flag for the buffer's usage to be legal.
+    VkBufferCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = size;
+    ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkMemoryRequirements mr;
+    uint32_t mt = 0;
+    VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,
+                                    VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &af, 0, 0};
+    if (vkCreateBuffer(g_vk.device, &ci, NULL, &p->mbuf) != VK_SUCCESS ||
+        (vkGetBufferMemoryRequirements(g_vk.device, p->mbuf, &mr),
+         nx_vk_memory_type(&g_vk, mr.memoryTypeBits,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) != 0) {
+        static int said; if (!said++) LOG("[RED] [nvn/vk] raw global memory: mirror buffer creation failed for a %llu-byte pool", (unsigned long long)size);
+        if (p->mbuf) { vkDestroyBuffer(g_vk.device, p->mbuf, NULL); p->mbuf = VK_NULL_HANDLE; }
+        return 0;
+    }
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mt;
+    if (vkAllocateMemory(g_vk.device, &mai, NULL, &p->mmem) != VK_SUCCESS ||
+        vkBindBufferMemory(g_vk.device, p->mbuf, p->mmem, 0) != VK_SUCCESS ||
+        vkMapMemory(g_vk.device, p->mmem, 0, size, 0, &p->mmap) != VK_SUCCESS) {
+        static int said; if (!said++) LOG("[RED] [nvn/vk] raw global memory: mirror allocation failed for a %llu-byte pool", (unsigned long long)size);
+        vkDestroyBuffer(g_vk.device, p->mbuf, NULL); p->mbuf = VK_NULL_HANDLE; p->mmap = NULL;
+        return 0;
+    }
+    // Not the PLT, and not vkGetDeviceProcAddr alone: the host's instance is
+    // created at Vulkan 1.1, where the loader hides this 1.2 entry point from
+    // device proc addr (verified against the system loader), and the direct
+    // PLT slot stayed null in this binary. The instance trampoline works.
+    static PFN_vkGetBufferDeviceAddress pfn_bda;
+    if (!pfn_bda) {
+        pfn_bda = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(g_vk.device, "vkGetBufferDeviceAddress");
+        if (!pfn_bda) pfn_bda = (PFN_vkGetBufferDeviceAddress)vkGetInstanceProcAddr(g_vk.instance, "vkGetBufferDeviceAddress");
+    }
+    if (!pfn_bda) { static int said2; if (!said2++) LOG("[RED] [nvn/vk] raw global memory: vkGetBufferDeviceAddress not found in the device dispatch table"); p->mbuf = VK_NULL_HANDLE; return 0; }
+    VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, p->mbuf};
+    p->mgpu = pfn_bda(g_vk.device, &ai);
+    p->msize = size;
+    memcpy(p->mmap, (const void *)(uintptr_t)p->lo, (size_t)size);
+    return p->mgpu;
+}
+// (Re)build the pool table from the addressed pools, creating mirrors for
+// pools that have none. Caller holds mu_lock.
+static void gmem_map_rebuild(void) {
+    mirror_retired_drain();
+    // A fresh table buffer per rebuild: batches in flight may still be
+    // reading the previous one through their descriptors.
+    {
+        VkBuffer nb = VK_NULL_HANDLE; VkDeviceMemory nmem = VK_NULL_HANDLE; void *nmap = NULL;
+        if (nx_vk_create_buffer(&g_vk, (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                &nb, &nmem, &nmap) == 0 && nmap) {
+            if (g_gmem_table) sub_free_buffer(g_gmem_table, g_gmem_table_mem);
+            g_gmem_table = nb; g_gmem_table_mem = nmem; g_gmem_table_map = nmap;
+        } else {
+            static int said; if (!said++) LOG("[RED] [nvn/vk] raw global memory: pool table buffer creation failed; keeping the previous table");
+        }
+    }
+    if (!g_gmem_table_map) return;
+    pool_ent **list = malloc((g_npools ? g_npools : 1) * sizeof *list);
+    if (!list) return;
+    int n = 0;
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].addressed) list[n++] = &g_pools[i];
+    qsort(list, n, sizeof *list, gmem_pool_cmp);
+    uint8_t *t = g_gmem_table_map;
+    memset(t, 0, (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY);
+    for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) memset(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
+    int m = 1, over = 0; uint64_t end = 0;
+    for (int i = 0; i < n; i++) {
+        pool_ent *p = list[i];
+        uint64_t size = p->hi - p->lo;
+        if (!size) continue;
+        if (!p->mbuf || p->msize != size) {
+            if (size > GMEM_POOL_MAX || g_gmem_mirror_bytes + size > GMEM_TOTAL_MAX) { over++; continue; }
+            if (p->mbuf) { g_gmem_mirror_bytes -= p->msize; mirror_retire_locked(p->mbuf, p->mmem); p->mbuf = VK_NULL_HANDLE; p->mmem = VK_NULL_HANDLE; p->mmap = NULL; }
+            if (!gmem_mirror_create(p, size)) { over++; continue; }
+            g_gmem_mirror_bytes += size;
+        }
+        uint64_t lo = p->lo > end ? p->lo : end, hi = p->hi;
+        if (lo >= hi) continue;
+        if (m == DMSH_GMEM_MAP_ENTRIES) { over++; continue; }
+        uint64_t e[3] = {lo, hi, p->mgpu - p->lo};
+        memcpy(t + (size_t)m * DMSH_GMEM_MAP_ENTRY, e, sizeof e);
+        // Hints for the 2 MiB chunks wholly inside this entry (dmsh_abi.h).
+        uint64_t chunk = 1ull << DMSH_GMEM_HINT_SHIFT;
+        for (uint64_t c = (lo + chunk - 1) >> DMSH_GMEM_HINT_SHIFT, last = hi >> DMSH_GMEM_HINT_SHIFT; c < last && c < (1ull << 19); c++) {
+            uint32_t hint = (uint32_t)(c << 13 | (unsigned)m);
+            memcpy(t + (size_t)(c % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, &hint, sizeof hint);
+        }
+        m++;
+        end = hi;
+    }
+    free(list);
+    if (over && !g_gmem_over_logged++)
+        LOG("[RED] [nvn/vk] raw global memory: %d addressed pools have no mirror (size or total cap, or no table slot); their addresses are not reached", over);
+    g_gmem_built_gen = g_pool_gen;
+    g_gmem_nrebuild++;
+    { static int said; if (!said++) LOG("[nvn/vk] raw global memory: pool table of %d ranges, %llu MiB of mirrors", m - 1, (unsigned long long)(g_gmem_mirror_bytes >> 20)); }
+}
+typedef struct { void *dst; uint64_t src, size; } refresh_ent;
+static uint64_t g_gmem_copy_bytes;
+// Refresh every mirror from guest memory. (Soft-dirty page tracking via
+// /proc/self/pagemap does not reach the guest mappings: they live above
+// TASK_SIZE, where pagemap reads return EOF, verified on this kernel; the
+// passes below therefore always copy whole pools.)
+static int gmem_refresh(void) {
+    // A mirror a submitted or recording batch still reads must not be
+    // overwritten, and one a GPU store is about to write must not be refreshed
+    // from stale guest bytes: wait for submitted batches, and skip the
+    // refresh while copybacks from a GMEM_LOG bind are unlanded.
+    if (g_gmem_copyback_pending || g_compute_write_count) {
+        if (!g_gmem_refresh_skip_logged++) LOG("[nvn/vk] raw global memory: mirror refresh skipped while store copybacks are pending");
+        return 0;
+    }
+    sub_poll();
+    if (g_batches_head && sub_wait_all() != 0) return 0;
+    refresh_ent *list = malloc((g_npools ? g_npools : 1) * sizeof *list);
+    if (!list) return 0;
+    int n = 0;
+    mu_lock();
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].mbuf) list[n++] = (refresh_ent){g_pools[i].mmap, g_pools[i].lo, g_pools[i].msize};
+    mu_unlock();
+    for (int i = 0; i < n; i++) { memcpy(list[i].dst, (const void *)(uintptr_t)list[i].src, (size_t)list[i].size); g_gmem_copy_bytes += list[i].size; }
+    free(list);
+    return 1;
+}
+static void gmem_copyback_register(int can_flush) {
+    // Every mirrored pool may have been stored to: land whole mirrors back to
+    // guest memory with the deferred compute writes. Capacity is bounded; on
+    // overflow flush what is registered and continue in the next batch (the
+    // landing still copies each pool whole before any later refresh).
+    mu_lock();
+    int nmir = 0;
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].mbuf) nmir++;
+    mu_unlock();
+    if (!nmir) return;
+    if (g_compute_write_count && g_compute_write_count + (size_t)nmir > sizeof g_compute_writes / sizeof *g_compute_writes) {
+        if (can_flush) sub_flush();
+        if (g_compute_write_count + (size_t)nmir > sizeof g_compute_writes / sizeof *g_compute_writes) {
+            LOG("[RED] [nvn/vk] raw global memory: %d mirror copybacks do not fit the deferred-write table; stores may not reach guest memory", nmir);
+            return;
+        }
+    }
+    mu_lock();
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].mbuf) {
+        pool_ent *p = &g_pools[i];
+        g_compute_writes[g_compute_write_count++] = (compute_write){p->lo, p->msize, p->mbuf, p->mmap};
+        if (p->lo < g_compute_write_lo) g_compute_write_lo = p->lo;
+        if (p->hi > g_compute_write_hi) g_compute_write_hi = p->hi;
+    }
+    mu_unlock();
+    g_gmem_copyback_pending = 1;
+}
+static VkBuffer gmem_bind_buffer(int is_map, int can_flush, int *ok) {
+    *ok = 1;
+    if (is_map) g_gmem_map_binds++; else g_gmem_log_binds++;
+    if ((g_gmem_map_binds + g_gmem_log_binds) % 4096 == 0) {
+        static uint64_t nbuild; (void)nbuild;
+        LOG("[nvn/vk] raw global memory binds so far: %llu map, %llu log, rebuilds %llu, pool gen %llu",
+            (unsigned long long)g_gmem_map_binds, (unsigned long long)g_gmem_log_binds,
+            (unsigned long long)g_gmem_nrebuild, (unsigned long long)g_pool_gen);
+    }
+    if (!g_vk.caps.buffer_device_address) {
+        // No device addresses: the empty table (loads read 0, stores dropped).
+        if (!g_gmem_zero_log) {
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            if (nx_vk_create_buffer(&g_vk, (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    &g_gmem_zero_log, &mem, &g_gmem_log_map) != 0) *ok = 0;
+            else if (g_gmem_log_map) memset(g_gmem_log_map, 0, (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY);
+        }
+        return g_gmem_zero_log;
+    }
+    if (!g_gmem_zero_log) {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (nx_vk_create_buffer(&g_vk, (size_t)GMEM_LOG_BYTES,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                &g_gmem_zero_log, &mem, &g_gmem_log_map) != 0) { *ok = 0; return VK_NULL_HANDLE; }
+    }
+    if (!is_map) {
+        if (g_gmem_table_ready) gmem_copyback_register(can_flush);
+        if (g_gmem_log_map) memset(g_gmem_log_map, 0, GMEM_LOG_BYTES);
+        return g_gmem_zero_log;
+    }
+    mu_lock();
+    if (g_pool_gen != g_gmem_built_gen) gmem_map_rebuild();
+    g_gmem_table_ready = 1;
+    mu_unlock();
+    // Refresh once per submitted batch: guest writes made before a submission
+    // are visible to its dispatches, and writes for the next submission are
+    // picked up at its first bind.
+    static uint64_t refreshed_epoch = UINT64_MAX;
+    if (g_gmem_copyback_pending && !g_compute_write_count && !g_submitted_compute_batches) g_gmem_copyback_pending = 0;
+    if (g_gmem_epoch != refreshed_epoch && !g_compute_write_count && !g_gmem_copyback_pending) {
+        if (gmem_refresh()) refreshed_epoch = g_gmem_epoch;
+    }
+    return g_gmem_table;
 }
 void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd) {
     for (int i = 0; i < ndel; i++) mtl_pool_del(del[i]);
@@ -1723,6 +2197,7 @@ void mtl_reg_samp(int id, const samp_par *p) {
     mu_lock();
     if (g_nsamp == g_csamp) { g_csamp = g_csamp ? g_csamp * 2 : 64; g_samps = realloc(g_samps, (size_t)g_csamp * sizeof *g_samps); }
     g_samps[g_nsamp++] = (samp_ent){id, *p, VK_NULL_HANDLE};
+    atomic_fetch_add_explicit(&g_samp_gen, 1, memory_order_release);
     mu_unlock();
 }
 void mtl_set_tex_pool_n(int n) { (void)n; }
@@ -1840,7 +2315,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = e->img; b.subresourceRange = whole;
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, e, &b);
     for (uint32_t z = 0; z < nz; z++) {
         VkImage copy_img = e->img;
         VkImageLayout copy_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -1888,7 +2363,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &bb, 0, NULL);
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    tex_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, e, &b);
     nx_vk_oneshot_end(&g_vk, cb);
     e->layout = VK_IMAGE_LAYOUT_GENERAL;
     if (map) {
@@ -1935,8 +2410,40 @@ void mtl_sub_begin(void) {
     // across submissions; only a recorded SetRenderTargets changes g_rt.
 }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }
-void mtl_queue_activate(uint64_t serial) { (void)serial; }
-void mtl_queue_forget(uint64_t serial) { (void)serial; }
+void mtl_queue_activate(uint64_t serial) {
+    replay_lock();
+    if (g_sample_queue && g_sample_queue->serial == serial) {
+        replay_unlock();
+        return;
+    }
+    nvkd_rp_close();
+    for (sample_queue *q = g_sample_queues; q; q = q->next) {
+        if (q->serial == serial) {
+            g_sample_queue = q;
+            replay_unlock();
+            return;
+        }
+    }
+    sample_queue *q = calloc(1, sizeof *q);
+    if (!q) die("NVN Vulkan backend: sample queue allocation failed");
+    q->serial = serial;
+    q->valid = 1;
+    q->next = g_sample_queues;
+    g_sample_queues = g_sample_queue = q;
+    replay_unlock();
+}
+void mtl_queue_forget(uint64_t serial) {
+    replay_lock();
+    sample_queue **link = &g_sample_queues;
+    while (*link && (*link)->serial != serial) link = &(*link)->next;
+    if (*link && sub_flush() == 0) {
+        sample_queue *q = *link;
+        *link = q->next;
+        if (g_sample_queue == q) g_sample_queue = NULL;
+        free(q);
+    }
+    replay_unlock();
+}
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     static int logged;
     if (g_profile && logged < 40) { logged++; LOG("[nvn/vk] sub copy %#llx -> %#llx (%llu bytes)", (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n); }
@@ -1989,6 +2496,8 @@ uint64_t mtl_sub_commit(void) {
             (unsigned long long)g_prof_desc_pushed, (unsigned long long)g_prof_desc_skipped,
             (unsigned long long)g_prof_rp_barrier_close);
         LOG("[nvn/vk] prof: texid fast hits %llu misses %llu", (unsigned long long)g_texid_fast_hits, (unsigned long long)g_texid_fast_misses);
+        LOG("[nvn/vk] prof: graphics pipelines created %llu evicted %llu",
+            (unsigned long long)g_prof_pipeline_created, (unsigned long long)g_prof_pipeline_evicted);
         if (g_sub_dispatches) {
             LOG("[nvn/vk] prof: dispatch ms: chk %.2f alloc %.2f desc %.2f out %.2f",
                 g_prof_disp_chk / 1e6, g_prof_disp_alloc / 1e6, g_prof_disp_desc / 1e6, g_prof_disp_out / 1e6);
@@ -1996,6 +2505,7 @@ uint64_t mtl_sub_commit(void) {
         g_prof_ubo_b = g_prof_c1_b = g_prof_drv_b = g_prof_idx_b = g_prof_vtx_b = 0;
         g_prof_ubo_ext_b = g_prof_ubo_full_b = g_prof_ubo_full_n = 0;
         g_prof_desc_pushed = g_prof_desc_skipped = 0;
+        g_prof_pipeline_created = g_prof_pipeline_evicted = 0;
         g_prof_disp_chk = g_prof_disp_alloc = g_prof_disp_desc = g_prof_disp_out = 0;
         g_prof_rp_barrier_close = g_prof_gpu_ns = 0;
         {
@@ -2238,11 +2748,11 @@ static int upload_guest_texture_impl(const tex_t *t, tex_ent *e) {
     b.image = e->img;
     b.subresourceRange = tex_subresources(e);
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, e, &b);
     vkCmdCopyBufferToImage(cb, buf, e->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, copies);
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    tex_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, e, &b);
     if (batched) {
         vkUnmapMemory(g_vk.device, mem);
         sub_free_buffer(buf, mem);   // the batch still reads it
@@ -2292,6 +2802,9 @@ static void tex_write_ppm(const tex_t *t, uint32_t index, const char *dir, const
     }
     int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     uint32_t w = t->d.width, h = t->d.height;
+    unsigned dump_level = 0;
+    { const char *dl = nx_env("NX_VK_DUMP_LEVEL"); if (dl && *dl) dump_level = (unsigned)atoi(dl); }
+    if (dump_level) { w >>= dump_level; h >>= dump_level; if (!w) w = 1; if (!h) h = 1; }
     int packed10 = t->d.format == NVN_FORMAT_RGB10A2 || t->d.format == NVN_FORMAT_RGB10A2SN;
     int r11g11b10 = t->d.format == NVN_FORMAT_R11G11B10F;
     int rg8 = t->d.format == NVN_FORMAT_RG8;
@@ -2315,7 +2828,7 @@ static void tex_write_ppm(const tex_t *t, uint32_t index, const char *dir, const
         unsigned nl = (e && e->layers > 1) ? e->layers : 1;
         for (unsigned lay = 0; lay < nl; lay++) {
             memset(px, 0, (size_t)w * h * bpb);
-            mtl_read_texels(t, 0, lay, &all, px, (size_t)w * bpb, (size_t)w * h * bpb);
+            mtl_read_texels(t, dump_level, lay, &all, px, (size_t)w * bpb, (size_t)w * h * bpb);
             char lpath[600];
             snprintf(lpath, sizeof lpath, "%s/%s_%08x_L%u.ppm", dir, prefix, index, lay);
             FILE *lf = fopen(lpath, "wb");
@@ -2336,7 +2849,7 @@ static void tex_write_ppm(const tex_t *t, uint32_t index, const char *dir, const
         free(px);
         return;
     }
-    mtl_read_texels(t, 0, dump_layer, &all, px, (size_t)w * bpb, (size_t)w * h * bpb);
+    mtl_read_texels(t, dump_level, dump_layer, &all, px, (size_t)w * bpb, (size_t)w * h * bpb);
     char path[600];
     snprintf(path, sizeof path, "%s/%s_%08x.ppm", dir, prefix, index);
     FILE *f = fopen(path, "wb");
@@ -2380,8 +2893,7 @@ static void tex_write_ppm(const tex_t *t, uint32_t index, const char *dir, const
                 rgb[0] = (uint8_t)(value >> 8); rgb[1] = (uint8_t)value; rgb[2] = 0;
             } else if (r16u) {
                 uint16_t hv; memcpy(&hv, p, sizeof hv);
-                uint8_t g8 = (uint8_t)(hv >> 8);
-                rgb[0] = rgb[1] = rgb[2] = g8;
+                rgb[0] = (uint8_t)(hv >> 8); rgb[1] = (uint8_t)(hv & 0xff); rgb[2] = 0;
             } else if (r16f) {
                 uint16_t hv; memcpy(&hv, p, sizeof hv);
                 float value = nx_half_to_float(hv);
@@ -2526,7 +3038,10 @@ static uint64_t mtl_present_locked(const tex_t *t, double period_s, const int cr
     serial_dump_at_present();
     present_dump(t, g_present_count);
     uint64_t p2 = prof_start();
-    int r = nx_vk_present_image(&g_vk, e->img, e->fmt, e->layout, t->d.width ? t->d.width : 1, t->d.height ? t->d.height : 1, crop, g_origin_ll, copy);
+    // NVN scans out the window texture's encoded bytes even when the image
+    // was declared RGBA8 and the game rendered through an sRGB view.
+    int r = nx_vk_present_image(&g_vk, e->img, e->fmt, e->layout, t->d.width ? t->d.width : 1,
+                                t->d.height ? t->d.height : 1, crop, g_origin_ll, 1, copy);
     if (g_profile)
         LOG("[nvn/vk] present: gpu wait %.2f ms, present %.2f ms", (double)(p1 - p0) / 1e6, (double)(nx_monotonic_ns() - p2) / 1e6);
     if (r == 1) {
@@ -2602,6 +3117,14 @@ void mtl_exec(const uint8_t *p) {
             g_rt = rt;
             break;
         }
+        case OP_RESET_COUNTER: {
+            uint64_t type; memcpy(&type, a, sizeof type);
+            if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED && g_sample_queue) {
+                nvkd_rp_close();
+                if (rp_cb()) sample_append(1);
+            }
+            break;
+        }
         case OP_REPORT_COUNTER: nvn_report_counter(a); break;
         case OP_SET_TEX_POOL: g_st.tex_base = nvn_dpool_base(((const p_set_pool *)a)->pool, 1); break;
         case OP_SET_SAMP_POOL: g_st.samp_base = nvn_dpool_base(((const p_set_pool *)a)->pool, 0); break;
@@ -2670,7 +3193,14 @@ void mtl_exec(const uint8_t *p) {
         case OP_BIND_STATE: {
             const p_bind_state *b = (const p_bind_state *)a;
             switch (b->kind) {
-            case 0: if (h.size - 8 >= 4 + sizeof(blend_st)) memcpy(&g_st.blend, b->bytes, sizeof g_st.blend); break;
+            case 0: {
+                if (h.size - 8 >= 4 + sizeof(blend_st)) {
+                    blend_st blend;
+                    memcpy(&blend, b->bytes, sizeof blend);
+                    g_st.blend[blend.target] = blend;
+                }
+                break;
+            }
             case 1: if (h.size - 8 >= 4 + sizeof(color_st)) memcpy(&g_st.color, b->bytes, sizeof g_st.color); break;
             case 2: if (h.size - 8 >= 4 + sizeof(chmask_st)) memcpy(&g_st.chmask, b->bytes, sizeof g_st.chmask); break;
             case 3: if (h.size - 8 >= 4 + sizeof(ms_st)) memcpy(&g_st.ms, b->bytes, sizeof g_st.ms); break;
@@ -2789,11 +3319,10 @@ void mtl_exec(const uint8_t *p) {
                 b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
                 b.oldLayout = e->layout; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
                 b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                b.image = e->img; b.subresourceRange = range;
+                b.image = e->img; b.subresourceRange = tex_subresources(e);
                 b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
                 b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-                                     0, 0, NULL, 0, NULL, 1, &b);
+                tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, e, &b);
                 uint32_t slices = is_3d ? slice_count : (partial_stencil ? layer_count : 1);
                 int clear_ok = 1;
                 for (uint32_t slice = 0; slice < slices; slice++) {
@@ -2849,16 +3378,14 @@ void mtl_exec(const uint8_t *p) {
                 b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
                 b.oldLayout = e->layout; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                 b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                b.image = e->img; b.subresourceRange = range;
+                b.image = e->img; b.subresourceRange = tex_subresources(e);
                 b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     0, 0, NULL, 0, NULL, 1, &b);
+                tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, e, &b);
                 vkCmdClearDepthStencilImage(cb, e->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
                 b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
                 b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-                                     0, 0, NULL, 0, NULL, 1, &b);
+                tex_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, e, &b);
                 e->layout = VK_IMAGE_LAYOUT_GENERAL;
             }
             rp_done(cb);
@@ -2895,7 +3422,7 @@ void mtl_exec(const uint8_t *p) {
         case OP_DRAW_TEX: if (!g_rc_skip) draw_tex_record((const p_draw_tex *)a); break;
         case OP_MULTI_DRAW: if (!g_rc_skip) nvkd_multi_draw((const p_multi_draw *)a); break;
         case OP_TF_BIND: case OP_TF_STATE: warn_once(&g_draw_warned, "NVN transform feedback"); break;
-        case OP_WAIT_EVENT: case OP_WAIT_SYNC: warn_once(&g_draw_warned, "NVN wait on an event or sync"); break;
+        case OP_WAIT_EVENT: case OP_WAIT_SYNC: warn_once(&g_draw_warned, "NVN wait record inside a command segment (waits cut segments and are enforced by the queue worker)"); break;
         case OP_RENDER_COND: nvn_render_condition((const p_render_cond *)a); break;
         case OP_DLSS: warn_once(&g_draw_warned, "NVN DLSS evaluation"); break;
         case OP_DISPATCH: {

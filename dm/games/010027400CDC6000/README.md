@@ -41,7 +41,7 @@ The shader archives are `Engine.pak`, `EngineShaders.pak`, `CommunityMods.pak` a
 
 ## Driving it on the Mac
 
-`scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac-app` makes a self-contained, double-clickable `Divinity Original Sin 2.app` beside the NSPs. The tested build is 11.9 GB, with all shaders, the M6's pipeline archive and the recorded prewarm pipelines; its ad-hoc signature verifies with `codesign --verify --deep --strict`. The app uses its normal per-title save and log locations in the player's Library.
+`scripts/nsp_build.py <NSP folder> -k <prod.keys> --platform mac-app` makes a self-contained, double-clickable `Divinity Original Sin 2.app` beside the NSPs. The tested build is 11.9 GB, with all shaders, the M6's pipeline archive and the recorded prewarm pipelines; its ad-hoc signature verifies with `codesign --verify --deep --strict`. The app uses its normal per-title save and log locations in the player's Library.
 
 The work folder `010027400CDC6000-work` beside the NSPs holds `run/boot.sh <log> [seconds]` (window and Metal HUD, sound, cloud save sync off). It uses the NSP script's build beside it, a separately named `dos2host`, and `DM_CTL=run/ctl.txt`. Append button presses or `shot <absolute PNG path>` to that file while the host runs. Saves and logs stay under `run/`.
 

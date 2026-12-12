@@ -144,6 +144,65 @@ int main(void) {
     CHECK(mid[0] >= 55 && mid[0] <= 72 && mid[1] < 20 && mid[2] < 20,
           "near=-w rewrite put the centre at z=0.25: %u %u %u", mid[0], mid[1], mid[2]);
 
+    // A depth-only pass derives its default viewport and framebuffer size from
+    // the selected mip, not the size of the underlying level-zero image.
+    NVNtexture mip_depth;
+    NVNtextureBuilder mip_builder;
+    NVNF(nvnTextureBuilderSetDefaults)(&mip_builder);
+    NVNF(nvnTextureBuilderSetDevice)(&mip_builder, &dev);
+    NVNF(nvnTextureBuilderSetTarget)(&mip_builder, NVN_TEXTURE_TARGET_2D);
+    NVNF(nvnTextureBuilderSetSize2D)(&mip_builder, 64, 64);
+    NVNF(nvnTextureBuilderSetLevels)(&mip_builder, 2);
+    NVNF(nvnTextureBuilderSetFormat)(&mip_builder, NVN_FORMAT_DEPTH32F);
+    NVNF(nvnTextureBuilderSetStorage)(&mip_builder, &pool, 0xe0000);
+    CHECK(NVNF(nvnTextureInitialize)(&mip_depth, &mip_builder) == 1, "mipmapped depth texture initializes");
+    NVNtextureView mip_view;
+    NVNF(nvnTextureViewSetDefaults)(&mip_view);
+    // An attachment selects its base mip even when its view count is zero.
+    NVNF(nvnTextureViewSetLevels)(&mip_view, 1, 0);
+    NVNdepthStencilState mip_ds;
+    NVNF(nvnDepthStencilStateSetDefaults)(&mip_ds);
+    NVNF(nvnDepthStencilStateSetDepthTestEnable)(&mip_ds, 1);
+    NVNF(nvnDepthStencilStateSetDepthWriteEnable)(&mip_ds, 1);
+    NVNF(nvnDepthStencilStateSetDepthFunc)(&mip_ds, NVN_DEPTH_FUNC_LESS);
+    NVNcommandBuffer mip_cb;
+    CHECK(NVNF(nvnCommandBufferInitialize)(&mip_cb, &dev) == 1, "depth-only mip command buffer initializes");
+    NVNF(nvnCommandBufferAddCommandMemory)(&mip_cb, &pool, 0xd0000, 0x10000);
+    NVNF(nvnCommandBufferBeginRecording)(&mip_cb);
+    NVNF(nvnCommandBufferSetRenderTargets)(&mip_cb, 0, NULL, NULL, &mip_depth, &mip_view);
+    NVNF(nvnCommandBufferClearDepthStencil)(&mip_cb, 1.0f, 1, 0, 0);
+    NVNF(nvnCommandBufferBindDepthStencilState)(&mip_cb, &mip_ds);
+    NVNF(nvnCommandBufferBindProgram)(&mip_cb, &prog, 3);
+    NVNF(nvnCommandBufferBindVertexAttribState)(&mip_cb, 1, &va);
+    NVNF(nvnCommandBufferBindVertexStreamState)(&mip_cb, 1, &vs);
+    NVNF(nvnCommandBufferBindVertexBuffer)(&mip_cb, 0, (NVNbufferAddress)(uintptr_t)verts, 24);
+    NVNF(nvnCommandBufferDrawArrays)(&mip_cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNcommandHandle mip_h = NVNF(nvnCommandBufferEndRecording)(&mip_cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &mip_h);
+    NVNF(nvnQueueFinish)(&q);
+    float mip_pixels[32 * 32];
+    NVNcopyRegion mip_region = {0, 0, 0, 32, 32, 1};
+    mtl_read_texels(&mip_depth, 1, 0, &mip_region, (uint8_t *)mip_pixels, 32 * sizeof(float), sizeof mip_pixels);
+    CHECK(mip_pixels[20 * 32 + 16] > 0.24f && mip_pixels[20 * 32 + 16] < 0.26f && mip_pixels[0] > 0.99f,
+          "depth-only draw uses the selected mip dimensions: inside %.3f corner %.3f",
+          mip_pixels[20 * 32 + 16], mip_pixels[0]);
+
+    // With no explicit view, a mipmapped attachment uses level zero only.
+    NVNF(nvnCommandBufferBeginRecording)(&mip_cb);
+    NVNF(nvnCommandBufferSetRenderTargets)(&mip_cb, 0, NULL, NULL, &mip_depth, NULL);
+    NVNF(nvnCommandBufferClearDepthStencil)(&mip_cb, 1.0f, 1, 0, 0);
+    NVNF(nvnCommandBufferDrawArrays)(&mip_cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    mip_h = NVNF(nvnCommandBufferEndRecording)(&mip_cb);
+    NVNF(nvnQueueSubmitCommands)(&q, 1, &mip_h);
+    NVNF(nvnQueueFinish)(&q);
+    float level0_pixels[64 * 64];
+    NVNcopyRegion level0_region = {0, 0, 0, 64, 64, 1};
+    mtl_read_texels(&mip_depth, 0, 0, &level0_region, (uint8_t *)level0_pixels,
+                    64 * sizeof(float), sizeof level0_pixels);
+    CHECK(level0_pixels[40 * 64 + 32] > 0.24f && level0_pixels[40 * 64 + 32] < 0.26f &&
+          level0_pixels[0] > 0.99f, "default depth attachment selects mip zero: inside %.3f corner %.3f",
+          level0_pixels[40 * 64 + 32], level0_pixels[0]);
+
     NVNcommandBuffer cb_zero_color_mask;
     CHECK(NVNF(nvnCommandBufferInitialize)(&cb_zero_color_mask, &dev) == 1, "zero color-mask command buffer initializes");
     NVNF(nvnCommandBufferAddCommandMemory)(&cb_zero_color_mask, &pool, 0x28000, 0x10000);

@@ -48,6 +48,50 @@ typedef struct {
 
 static void spv_free(spv_mod *m);
 
+// The translator can declare Float64 and fragment interlock in every module.
+// A capability is needed only if its corresponding types or instructions are
+// present. Preserve it whenever the module actually uses the feature.
+static void spv_drop_unused_capabilities(uint32_t *words, size_t *count) {
+    enum {
+        OP_EXTENSION = 10, OP_EXECUTION_MODE = 16, OP_CAPABILITY = 17,
+        OP_TYPE_FLOAT = 22, OP_EXECUTION_MODE_ID = 331,
+        OP_BEGIN_INTERLOCK = 5364, OP_END_INTERLOCK = 5365,
+        CAP_FLOAT64 = 10, CAP_SAMPLE_INTERLOCK = 5363,
+        CAP_RATE_INTERLOCK = 5372, CAP_PIXEL_INTERLOCK = 5378,
+        FIRST_INTERLOCK_MODE = 5366, LAST_INTERLOCK_MODE = 5371
+    };
+    int uses_float64 = 0, uses_interlock = 0;
+    for (size_t i = 5; i < *count; ) {
+        uint32_t wc = words[i] >> 16, op = words[i] & 0xffff;
+        if (op == OP_TYPE_FLOAT && wc >= 3 && words[i + 2] == 64) uses_float64 = 1;
+        if (op == OP_BEGIN_INTERLOCK || op == OP_END_INTERLOCK ||
+            ((op == OP_EXECUTION_MODE || op == OP_EXECUTION_MODE_ID) && wc >= 3 &&
+             words[i + 2] >= FIRST_INTERLOCK_MODE && words[i + 2] <= LAST_INTERLOCK_MODE))
+            uses_interlock = 1;
+        i += wc;
+    }
+    static const char interlock_name[] = "SPV_EXT_fragment_shader_interlock";
+    size_t dst = 5;
+    for (size_t i = 5; i < *count; ) {
+        uint32_t wc = words[i] >> 16, op = words[i] & 0xffff;
+        int drop = op == OP_CAPABILITY && wc >= 2 &&
+            ((!uses_float64 && words[i + 1] == CAP_FLOAT64) ||
+             (!uses_interlock && (words[i + 1] == CAP_SAMPLE_INTERLOCK ||
+                                  words[i + 1] == CAP_RATE_INTERLOCK ||
+                                  words[i + 1] == CAP_PIXEL_INTERLOCK)));
+        if (op == OP_EXTENSION && !uses_interlock &&
+            (wc - 1) * sizeof(uint32_t) >= sizeof interlock_name &&
+            memcmp(&words[i + 1], interlock_name, sizeof interlock_name) == 0)
+            drop = 1;
+        if (!drop) {
+            if (dst != i) memmove(&words[dst], &words[i], wc * sizeof *words);
+            dst += wc;
+        }
+        i += wc;
+    }
+    *count = dst;
+}
+
 static int spv_id_valid(const spv_mod *m, uint32_t id) {
     return id > 0 && id < m->bound;
 }
@@ -182,6 +226,8 @@ static VkDescriptorType spv_descriptor(const spv_mod *m, uint32_t type_id, uint3
             const spv_type *t = &m->types[image];
             if (t->dim == 1)  // SPIR-V Dim2D
                 *view_type = t->arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+            if (t->dim == 3)  // SPIR-V DimCube
+                *view_type = t->arrayed ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
             if (t->dim == 5)
                 return t->sampled == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             if (k == SPV_OP_TYPE_SAMPLED_IMAGE) return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -218,6 +264,55 @@ static void spv_var_name(const spv_mod *m, uint32_t id, char *out, size_t n) {
     }
 }
 
+// Mark each descriptor variable the module samples with a depth reference
+// (OpImageSampleDref* / OpImageDrefGather). The replay binds a compare-free
+// sampler twin for every other binding: a guest sampler carries compare state
+// for shadow sampling, but Vulkan would turn every regular sample through it
+// into a comparison, which non-depth formats (a terrain height map sampled in
+// the vertex shader) cannot legally do (VUID-vkCmdDraw-None-06479).
+static void spv_mark_dref(const spv_mod *m, nvn_desc_bind *out, int n) {
+    enum { OP_LOAD = 61, OP_SAMPLED_IMAGE = 86,
+           OP_DREF_IMPLICIT = 89, OP_DREF_EXPLICIT = 90,
+           OP_PROJ_DREF_IMPLICIT = 93, OP_PROJ_DREF_EXPLICIT = 94,
+           OP_DREF_GATHER = 97 };
+    int32_t *load_var = malloc(m->bound * sizeof *load_var);   // OpLoad result -> variable
+    int32_t *samp_img = malloc(m->bound * sizeof *samp_img);   // OpSampledImage result -> image variable
+    int32_t *samp_smp = malloc(m->bound * sizeof *samp_smp);   // OpSampledImage result -> sampler variable
+    if (!load_var || !samp_img || !samp_smp) { free(load_var); free(samp_img); free(samp_smp); return; }
+    for (uint32_t i = 0; i < m->bound; i++) load_var[i] = samp_img[i] = samp_smp[i] = -1;
+    for (size_t i = 5; i < m->n; ) {
+        uint32_t wc = m->words[i] >> 16, op = m->words[i] & 0xffff;
+        if (!wc || i + wc > m->n) break;
+        const uint32_t *o = m->words + i + 1;
+        if (op == OP_LOAD && wc >= 4 && spv_id_valid(m, o[1])) load_var[o[1]] = (int32_t)o[2];
+        else if (op == OP_SAMPLED_IMAGE && wc >= 5 && spv_id_valid(m, o[1])) {
+            uint32_t img = o[2], smp = o[3];
+            samp_img[o[1]] = spv_id_valid(m, img) && load_var[img] >= 0 ? load_var[img] : (int32_t)img;
+            samp_smp[o[1]] = spv_id_valid(m, smp) && load_var[smp] >= 0 ? load_var[smp] : (int32_t)smp;
+        }
+        i += wc;
+    }
+    for (size_t i = 5; i < m->n; ) {
+        uint32_t wc = m->words[i] >> 16, op = m->words[i] & 0xffff;
+        if (!wc || i + wc > m->n) break;
+        if ((op == OP_DREF_IMPLICIT || op == OP_DREF_EXPLICIT || op == OP_PROJ_DREF_IMPLICIT ||
+             op == OP_PROJ_DREF_EXPLICIT || op == OP_DREF_GATHER) && wc >= 4) {
+            uint32_t sampled = m->words[i + 3];
+            if (spv_id_valid(m, sampled)) {
+                // A combined image sampler reaches the Dref instruction as the
+                // OpLoad of its variable, with no OpSampledImage between.
+                int32_t img = samp_img[sampled] >= 0 ? samp_img[sampled] : load_var[sampled];
+                int32_t smp = samp_smp[sampled] >= 0 ? samp_smp[sampled] : load_var[sampled];
+                for (int k = 0; k < n; k++)
+                    if (out[k].variable_id == (uint32_t)img || out[k].variable_id == (uint32_t)smp)
+                        out[k].dref = 1;
+            }
+        }
+        i += wc;
+    }
+    free(load_var); free(samp_img); free(samp_smp);
+}
+
 static int spv_reflect(const spv_mod *m, nvn_desc_bind *out, int max) {
     int n = 0;
     size_t i = 5;
@@ -247,7 +342,7 @@ static int spv_reflect(const spv_mod *m, nvn_desc_bind *out, int max) {
                 for (int j = 0; j < n; j++)
                     if (out[j].binding == (uint32_t)binding && out[j].set == desc_set) return -1;
                 out[n] = (nvn_desc_bind){
-                    .binding = (uint32_t)binding, .set = desc_set, .type = dt,
+                    .binding = (uint32_t)binding, .set = desc_set, .variable_id = id, .type = dt,
                     .count = count, .refl = -1, .view_type = view_type,
                 };
                 spv_var_name(m, id, out[n].name, sizeof out[n].name);
@@ -256,7 +351,70 @@ static int spv_reflect(const spv_mod *m, nvn_desc_bind *out, int max) {
         }
         i += wc;
     }
+    spv_mark_dref(m, out, n);
     return n;
+}
+
+// Prove that a storage-buffer variable is only used as the base of access
+// chains followed by loads. Any pointer escape, store, atomic, or instruction
+// we cannot classify keeps the original writable declaration.
+static int spv_buffer_load_only(const spv_mod *m, uint32_t variable, uint8_t *derived) {
+    enum { OP_FUNCTION = 54, OP_FUNCTION_END = 56, OP_LOAD = 61,
+           OP_ACCESS_CHAIN = 65, OP_IN_BOUNDS_ACCESS_CHAIN = 66 };
+    memset(derived, 0, m->bound);
+    derived[variable] = 1;
+    int changed;
+    do {
+        changed = 0;
+        for (size_t i = 5; i < m->n; ) {
+            uint32_t wc = m->words[i] >> 16, op = m->words[i] & 0xffff;
+            if ((op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 4) {
+                uint32_t result = m->words[i + 2], base = m->words[i + 3];
+                if (!spv_id_valid(m, result) || !spv_id_valid(m, base)) return 0;
+                if (derived[base] && !derived[result]) { derived[result] = 1; changed = 1; }
+            }
+            i += wc;
+        }
+    } while (changed);
+    int in_function = 0;
+    for (size_t i = 5; i < m->n; ) {
+        uint32_t wc = m->words[i] >> 16, op = m->words[i] & 0xffff;
+        if (op == OP_FUNCTION) in_function = 1;
+        if (in_function) for (uint32_t j = 1; j < wc; j++) {
+            uint32_t word = m->words[i + j];
+            if (word >= m->bound || !derived[word]) continue;
+            if ((op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && (j == 2 || j == 3)) continue;
+            if (op == OP_LOAD && j == 3 && wc >= 4 && spv_id_valid(m, m->words[i + 1]) &&
+                m->type_of[m->words[i + 1]] != SPV_OP_TYPE_POINTER) continue;
+            return 0;
+        }
+        if (op == OP_FUNCTION_END) in_function = 0;
+        i += wc;
+    }
+    return 1;
+}
+
+static int spv_add_readonly_buffer_decorations(nvn_shader *shader, const uint32_t *ids, size_t count) {
+    if (!count) return 0;
+    if (count > (SIZE_MAX / sizeof(uint32_t) - shader->spv_words) / 3) return -1;
+    size_t pos = 5;
+    while (pos < shader->spv_words) {
+        uint32_t op = shader->spv[pos] & 0xffff;
+        if (op >= 19 && op <= 39) break; // first type declaration, after annotations
+        pos += shader->spv[pos] >> 16;
+    }
+    if (pos == shader->spv_words) return -1;
+    uint32_t *words = realloc(shader->spv, (shader->spv_words + 3 * count) * sizeof *words);
+    if (!words) return -1;
+    shader->spv = words;
+    memmove(words + pos + 3 * count, words + pos, (shader->spv_words - pos) * sizeof *words);
+    for (size_t i = 0; i < count; i++) {
+        words[pos++] = (3u << 16) | SPV_OP_DECORATE;
+        words[pos++] = ids[i];
+        words[pos++] = 24; // NonWritable
+    }
+    shader->spv_words += 3 * count;
+    return 0;
 }
 
 // The module's own entry point name (SPIR-V OpEntryPoint), which is what
@@ -621,7 +779,38 @@ static int shader_load_impl(const char *dir, const char *key, int geo, nvn_shade
     }
     out->push_size = spv_push_size(&m);
     spv_entry_name(&m, out->entry, sizeof out->entry);
+    uint32_t readonly_ids[64];
+    size_t readonly_count = 0;
+    uint8_t *derived = NULL;
+    for (int i = 0; i < out->ndesc; i++) {
+        nvn_desc_bind *desc = &out->desc[i];
+        if (desc->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) continue;
+        if (!derived) {
+            derived = calloc(m.bound, 1);
+            if (!derived) {
+                snprintf(out->load_error, sizeof out->load_error, "cannot analyze storage-buffer access");
+                spv_free(&m);
+                free(out->spv); out->spv = NULL; out->spv_words = 0;
+                return -1;
+            }
+        }
+        int decorated = 0;
+        for (size_t j = 5; j < m.n; j += m.words[j] >> 16) {
+            uint32_t wc = m.words[j] >> 16;
+            if ((m.words[j] & 0xffff) == SPV_OP_DECORATE && wc >= 3 &&
+                m.words[j + 1] == desc->variable_id && m.words[j + 2] == 24) decorated = 1;
+        }
+        if (!decorated && spv_buffer_load_only(&m, desc->variable_id, derived))
+            readonly_ids[readonly_count++] = desc->variable_id;
+    }
+    free(derived);
     spv_free(&m);
+    spv_drop_unused_capabilities(out->spv, &out->spv_words);
+    if (spv_add_readonly_buffer_decorations(out, readonly_ids, readonly_count) != 0) {
+        snprintf(out->load_error, sizeof out->load_error, "cannot mark read-only storage buffers");
+        free(out->spv); out->spv = NULL; out->spv_words = 0;
+        return -1;
+    }
     if (!out->entry[0]) snprintf(out->entry, sizeof out->entry, "main");
 
     snprintf(path, sizeof path, "%s%s.json", key, suffix);

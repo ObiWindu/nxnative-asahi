@@ -39,7 +39,8 @@ static int put_shader(const char *dir, const char *key, const char *stage, const
     char path[512]; snprintf(path, sizeof path, "%s/%s_b.spv", dir, key);
     if (put(path, spv, n)) return -1;
     snprintf(path, sizeof path, "%s/%s_b.json", dir, key);
-    char json[256]; snprintf(json, sizeof json, "{\"stage\":\"%s\",\"entry\":\"%s\",\"bindings\":[],\"vertex_inputs\":[]}\n", stage, entry);
+    const char *inputs = !strcmp(stage, "vertex") ? "[{\"location\":0,\"msl_type\":\"float2\"}]" : "[]";
+    char json[256]; snprintf(json, sizeof json, "{\"stage\":\"%s\",\"entry\":\"%s\",\"bindings\":[],\"vertex_inputs\":%s}\n", stage, entry, inputs);
     return put(path, json, strlen(json));
 }
 int main(void) {

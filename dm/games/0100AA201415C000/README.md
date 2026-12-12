@@ -34,7 +34,7 @@ There are no game-specific patches, frame-rate overrides or graphics switches. T
 
 ## Mac routes
 
-Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac-app` for the app, or omit `--platform` for an unsigned IPA.
+Build with `scripts/nsp_build.py <NSP folder> -k <prod.keys> --platform mac-app` for the app, or omit `--platform` for an unsigned IPA.
 
 - From a fresh save, A advances the title and selects New Game. The opening visits Tycoon Castle, the pirate ship and Bartz's camp before player control on the world map. A advances dialogue; Plus closes the first controls tutorial.
 - D-pad or left stick moves Boko. X opens the menu; from Items, Up twice selects Save, then A enters the slot list and A saves into an empty first slot. A closes the completion message, B returns and X closes the menu.

@@ -27,6 +27,8 @@ typedef struct {
     VkPhysicalDeviceBlendOperationAdvancedFeaturesEXT advanced_blend_features;
     VkPhysicalDeviceBlendOperationAdvancedPropertiesEXT advanced_blend_properties;
     VkBool32 image_2d_view_of_3d;
+    VkBool32 buffer_device_address;
+    VkBool32 maintenance9;
     uint32_t queue_family;
     uint32_t queue_count;
     VkQueueFlags queue_flags;
@@ -73,12 +75,13 @@ typedef struct {
     uint64_t present_ticket;
     int swap_dirty;
     VkImageUsageFlags swap_usage;
-    // Exposure present (shader blit at present_exposure != 1.0; see nx_vk.c).
+    // Shader presentation for color conversion and exposure.
     float present_exposure;
     VkPipeline expo_pipe;
     VkPipelineLayout expo_layout;
     VkRenderPass expo_rp;
     VkDescriptorPool expo_pool;
+    VkDescriptorSetLayout expo_set_layout;
     VkDescriptorSet expo_sets[2];
     VkSampler expo_sampler;
     VkFramebuffer expo_fbs[8];
@@ -134,9 +137,10 @@ int nx_vk_wait_idle(NxVk *vk);
 // Presentation: blit an image into the window's swapchain and present it. The
 // image is left in `src_layout`. A returned copy ticket protects the source
 // image until the blit completes. Returns 0 on success, 1 when presentation
-// is unavailable, or -1 on a Vulkan failure.
+// is unavailable, or -1 on a Vulkan failure. encoded_window indicates that
+// the 8-bit image stores display-ready sRGB values and allows compatible views.
 int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayout src_layout, uint32_t width, uint32_t height,
-                        const int crop[4], int flip_y, uint64_t *copy_ticket);
+                        const int crop[4], int flip_y, int encoded_window, uint64_t *copy_ticket);
 void nx_vk_set_present_exposure(NxVk *vk, float exposure);
 int nx_vk_present_wait(NxVk *vk, uint64_t ticket);
 int nx_vk_has_surface(const NxVk *vk);

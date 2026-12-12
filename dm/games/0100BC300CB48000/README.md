@@ -33,7 +33,7 @@ No game-specific rewriter cuts or fixed host addresses are needed.
 
 ## Mac routes
 
-Run the command printed by `scripts/build_ipa_from_nsp.py --platform mac`. Use `DM_CTL` for menu navigation; `DM_KEYS` can automate a repeatable route.
+Run the command printed by `scripts/nsp_build.py --platform mac`. Use `DM_CTL` for menu navigation; `DM_KEYS` can automate a repeatable route.
 
 - Fresh launch: logos, then the collection menu in roughly 10–15 seconds. `A` selects FFX. Its opening sequence reaches the ruined Zanarkand scene with characters and music.
 - From the collection menu: `Down`, `Down`, `A` selects X-2. The title initially selects Load; with no save it reports “There is no saved data.” Dismiss it, select New Game with `Up`, and confirm.

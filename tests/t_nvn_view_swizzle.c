@@ -60,7 +60,7 @@ int main(void) {
         "#version 450\n"
         "layout(set=0,binding=2) uniform sampler2D tex;\n"
         "layout(location=0) out vec4 outColor;\n"
-        "void main(){ outColor=texture(tex, vec2(0.5)); }\n";
+        "void main(){ outColor=texture(tex, gl_FragCoord.x < 2.0 ? vec2(-2.0, 0.5) : vec2(0.5)); }\n";
     uint8_t *vsp = NULL, *fsp = NULL; size_t vsn = 0, fsn = 0;
     if (compile_shader(lib, vs_src, 0, "t.vert", &vsp, &vsn) || compile_shader(lib, fs_src, 1, "t.frag", &fsp, &fsn)) {
         printf("FAIL: shaderc compile\n"); return 1;
@@ -110,7 +110,7 @@ int main(void) {
     put_texture(storage, 0x9000, texel3);
     put_texture(storage, 0xa000, texel4);
     memcpy(storage + 0xb000, packed_high, sizeof packed_high);
-    NVNtextureBuilder tb; NVNtexture src1, src2, src3, src4, src5;
+    NVNtextureBuilder tb; NVNtexture src1, src2, src3, src4, src5, alias, srgb_alias;
     NVNF(nvnTextureBuilderSetDefaults)(&tb); NVNF(nvnTextureBuilderSetDevice)(&tb, &dev);
     NVNF(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
     NVNF(nvnTextureBuilderSetSize2D)(&tb, 1, 1);
@@ -122,6 +122,10 @@ int main(void) {
     NVNF(nvnTextureBuilderSetSwizzle)(&tb, NVN_TEXTURE_SWIZZLE_ZERO, NVN_TEXTURE_SWIZZLE_ONE,
                                       NVN_TEXTURE_SWIZZLE_R, NVN_TEXTURE_SWIZZLE_A);
     CHECK(NVNF(nvnTextureInitialize)(&src2, &tb) == 1, "second source texture initializes");
+    NVNF(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1000);
+    NVNF(nvnTextureBuilderSetSwizzle)(&tb, NVN_TEXTURE_SWIZZLE_ONE, NVN_TEXTURE_SWIZZLE_ONE,
+                                      NVN_TEXTURE_SWIZZLE_ONE, NVN_TEXTURE_SWIZZLE_R);
+    CHECK(NVNF(nvnTextureInitialize)(&alias, &tb) == 1, "texture sharing storage with a new mapping initializes");
     NVNF(nvnTextureBuilderSetDefaults)(&tb); NVNF(nvnTextureBuilderSetDevice)(&tb, &dev);
     NVNF(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
     NVNF(nvnTextureBuilderSetSize2D)(&tb, 1, 1);
@@ -129,6 +133,8 @@ int main(void) {
     NVNF(nvnTextureBuilderSetFlags)(&tb, NVN_TEXTURE_FLAGS_LINEAR);
     NVNF(nvnTextureBuilderSetStorage)(&tb, &pool, 0x9000);
     CHECK(NVNF(nvnTextureInitialize)(&src3, &tb) == 1, "sRGB-twin source texture initializes");
+    NVNF(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8_SRGB);
+    CHECK(NVNF(nvnTextureInitialize)(&srgb_alias, &tb) == 1, "sRGB alias over the same texture bytes initializes");
     NVNF(nvnTextureBuilderSetDefaults)(&tb); NVNF(nvnTextureBuilderSetDevice)(&tb, &dev);
     NVNF(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
     NVNF(nvnTextureBuilderSetSize2D)(&tb, 1, 1);
@@ -156,6 +162,8 @@ int main(void) {
     NVNF(nvnTexturePoolRegisterTexture)(&tpool, 3, &src3, &srgb_view);
     NVNF(nvnTexturePoolRegisterTexture)(&tpool, 4, &src4, NULL);
     NVNF(nvnTexturePoolRegisterTexture)(&tpool, 5, &src5, NULL);
+    NVNF(nvnTexturePoolRegisterTexture)(&tpool, 6, &alias, NULL);
+    NVNF(nvnTexturePoolRegisterTexture)(&tpool, 7, &srgb_alias, NULL);
 
     NVNsamplerBuilder sb; NVNsampler smp;
     NVNF(nvnSamplerBuilderSetDefaults)(&sb); NVNF(nvnSamplerBuilderSetDevice)(&sb, &dev);
@@ -163,6 +171,15 @@ int main(void) {
     NVNF(nvnSamplerBuilderSetLodClamp)(&sb, 0.0f, 0.0f);
     CHECK(NVNF(nvnSamplerInitialize)(&smp, &sb) == 1, "sampler initializes");
     NVNF(nvnSamplerPoolRegisterSampler)(&spool, 1, &smp);
+    NVNsampler border_sampler[3];
+    const float borders[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
+    NVNF(nvnSamplerBuilderSetWrapMode)(&sb, NVN_WRAP_MODE_CLAMP_TO_BORDER,
+                                      NVN_WRAP_MODE_CLAMP_TO_BORDER, NVN_WRAP_MODE_CLAMP_TO_BORDER);
+    for (int i = 0; i < 3; i++) {
+        NVNF(nvnSamplerBuilderSetBorderColor)(&sb, borders[i]);
+        CHECK(NVNF(nvnSamplerInitialize)(&border_sampler[i], &sb) == 1, "border sampler %d initializes", i);
+        NVNF(nvnSamplerPoolRegisterSampler)(&spool, i + 2, &border_sampler[i]);
+    }
 
     NVNtextureBuilder rtb; NVNtexture target;
     NVNF(nvnTextureBuilderSetDefaults)(&rtb); NVNF(nvnTextureBuilderSetDevice)(&rtb, &dev);
@@ -189,12 +206,14 @@ int main(void) {
     NVNcopyRegion all = {0, 0, 0, 8, 8, 1};
     uint8_t px[8 * 8 * 4];
 
-    for (int pass = 0; pass < 6; pass++) {
-        int id = pass == 5 ? 1 : pass + 1;
-        if (pass == 5) NVNF(nvnTexturePoolRegisterTexture)(&tpool, id, &src1, NULL);
+    for (int pass = 0; pass < 14; pass++) {
+        int id = pass >= 7 ? 1 : pass + 1;
+        if (pass == 7) NVNF(nvnTexturePoolRegisterTexture)(&tpool, id, &src1, NULL);
+        if (pass == 12) NVNF(nvnSamplerPoolRegisterSampler)(&spool, 1, &border_sampler[2]);
+        if (pass == 13) NVNF(nvnSamplerPoolRegisterSampler)(&spool, 1, &smp);
         NVNcommandBuffer cb;
         CHECK(NVNF(nvnCommandBufferInitialize)(&cb, &dev) == 1, "swizzle command buffer %d initializes", pass);
-        NVNF(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0x50000 + pass * 0x10000, 0x10000);
+        NVNF(nvnCommandBufferAddCommandMemory)(&cb, &pool, 0x50000 + (pass % 8) * 0x10000, 0x10000);
         NVNF(nvnCommandBufferSetTexturePool)(&cb, &tpool);
         NVNF(nvnCommandBufferSetSamplerPool)(&cb, &spool);
         NVNF(nvnCommandBufferBeginRecording)(&cb);
@@ -203,7 +222,7 @@ int main(void) {
         NVNF(nvnCommandBufferClearColor)(&cb, 0, black, 0xf);
         NVNF(nvnCommandBufferBindProgram)(&cb, &prog, 3);
         NVNF(nvnCommandBufferBindTexture)(&cb, NVN_SHADER_STAGE_FRAGMENT, 0,
-                                          (NVNtextureHandle)((uint64_t)id | (UINT64_C(1) << 20)));
+                                          (NVNtextureHandle)((uint64_t)id | ((uint64_t)(pass >= 8 && pass <= 10 ? pass - 6 : 1) << 20)));
         NVNvertexAttribState va;
         NVNF(nvnVertexAttribStateSetDefaults)(&va);
         NVNF(nvnVertexAttribStateSetFormat)(&va, NVN_FORMAT_RG32F, 0);
@@ -236,7 +255,26 @@ int main(void) {
         else if (pass == 4)
             CHECK(mid[0] == 0 && mid[1] == 0 && mid[2] == 255 && mid[3] == 255,
                   "BGR565 maps blue to the high bits: %u %u %u %u", mid[0], mid[1], mid[2], mid[3]);
-        else
+        else if (pass == 5)
+            CHECK(mid[0] == 255 && mid[1] == 255 && mid[2] == 255 && mid[3] == 10,
+                  "a texture alias keeps its own alpha mapping: %u %u %u %u", mid[0], mid[1], mid[2], mid[3]);
+        else if (pass == 6)
+            CHECK(mid[0] >= 50 && mid[0] <= 60 && mid[1] == mid[0] && mid[2] == mid[0] && mid[3] == 255,
+                  "an sRGB texture sharing UNORM storage decodes its own format: %u %u %u %u", mid[0], mid[1], mid[2], mid[3]);
+        else if (pass >= 11) {
+            const uint8_t *edge = px + (4 * 8) * 4;
+            int white = pass == 12;
+            CHECK(edge[0] == (white ? 255 : 10) && edge[1] == (white ? 255 : 20) &&
+                  edge[2] == (white ? 255 : 30) && edge[3] == (white ? 255 : 40),
+                  "sampler ID 1 uses its current registration on pass %d: %u %u %u %u",
+                  pass, edge[0], edge[1], edge[2], edge[3]);
+        } else if (pass >= 8) {
+            const uint8_t *edge = px + (4 * 8) * 4;
+            const int white = pass == 10 ? 255 : 0;
+            const int alpha = pass == 8 ? 0 : 255;
+            CHECK(edge[0] == white && edge[1] == white && edge[2] == white && edge[3] == alpha,
+                  "border color %d reads %u %u %u %u", pass - 8, edge[0], edge[1], edge[2], edge[3]);
+        } else
             CHECK(mid[0] == 10 && mid[1] == 20 && mid[2] == 30 && mid[3] == 40,
                   "re-registering an ID without a view removes its swizzle: %u %u %u %u",
                   mid[0], mid[1], mid[2], mid[3]);

@@ -60,6 +60,22 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md): panes tagged `CaptureOn` (about 140 layouts, e.g. `PaGuideKeySmoke_00`; user data `A8`, `CaptureScale` 0.5, `MultiFilter`) are drawn into a target, blurred at half size and copied into a capture texture that the layout's materials sample in place of the placeholder `FBLayout_00`. The game creates it with its per-format default mapping (one call site, `main+0xecb0bc`: R8 → (R, 0, 0, 1), RG8 → (R, G, 0, 1), and so on), then rebuilds it with the capture's own mapping: `main+0xf597dc` picks (1, 1, 1, R) for an `A8` capture (the material colour kept, the mask as alpha) and alpha 1 when the pane says `CaptureOutputAlpha` 255 (read at `main+0xf58e98`; an RGB10A2 capture then reads (R, G, B, 1)); `main+0xecacf0` stores the mapping and rebuilds the texture (`main+0xecabe8`), and `main+0xec33f0` replaces the descriptor only on a difference. The captures kept (R, 0, 0, 1), whose alpha is always 1: hard-edged dark boxes behind every prompt (the shadow pane `e6a88e12dbae9743`: black, alpha = capture alpha × vertex alpha 180/255) and rectangles filled with cream cloud (the glow `aa209f57b133e862`: alpha = min(cloud alpha, capture alpha)). Checked on the Mac by the PR's author (M4 Pro, unchanged shader libraries): green stamina, the purple noise meter and the game's own blurred System menu background. [Super Mario Odyssey](../../dm/games/0100000000010000/README.md): its layouts rebuild their captures through the same agl code (`main+0x982320` replaces the registered descriptor only if `nvnTextureCompare` reports a difference), so the fix covers them too.
 - **Note:** before the cause was known, a profile key, `alpha_from_red`, listed the layout library's pixel shaders and bound such render targets through a view mapped (R, 0, 0, R). In BotW (all 26 pixel-shader variants, `main`'s BNSH at 0x1d83000) that fixed the alpha but zeroed green and blue, so tinted panes such as the stamina wheel came out black, and the System menu background (a capture with alpha forced to 1) stayed black. In Odyssey (all 26 layout pixel shaders, `main`'s BNSH at 0x132c000) it had turned the coin counters' solid white cards into the right shapes. With the comparison fixed it found no (R, 0, 0, 1) target on either game (the mapping a capture is rebuilt with replaces it, on the Mac and the iPhone alike), so the key and its host code (`tex_alpha_red`, DM_NVN_ALPHA_RED) were removed (c76f6798); Odyssey's note has the A/B runs.
 
+### Vulkan sampled aliases keep their own format and channel mapping
+
+- **Symptom:** HUD capture masks are drawn as opaque rectangles when a texture rebuilt with a new channel mapping shares image storage with the original texture.
+- **Cause:** Vulkan resolved the registered texture to the shared image owner before looking up the builder swizzle. The owner’s old mapping supplied a constant alpha in place of the capture’s red channel. The same lookup also ignored the registered format, so an sRGB texture sharing UNORM storage read encoded values as linear.
+- **Fix:** Resolve image storage separately from the registered texture’s format and builder mapping. An explicit texture view takes precedence. Invalidate cached descriptor views when the Vulkan view cache evicts an entry.
+- **Check:** `t_nvn_view_swizzle` registers two textures at the same pool offset. A sample from the alias returns `(255, 255, 255, 10)` for `(ONE, ONE, ONE, R)`, versus `(10, 20, 30, 40)` before the fix. A separate alias uses an sRGB format on UNORM storage and samples byte 128 as linear byte 55.
+- **Found on:** [Breath of the Wild on Asahi Linux](../../dm/games/01007EF00011E000/README.md).
+
+### Vulkan blend state follows its render target index
+
+- **Symptom:** A draw uses blending configured for a different color target, even when that other target is disabled.
+- **Cause:** `BindBlendState` includes a target index, but Vulkan replay stored one blend state for all attachments. The most recent bind overwrote the state for every target.
+- **Fix:** Store blend state by target, include enabled targets’ blend settings in the pipeline key, and build each Vulkan attachment state from its own settings.
+- **Check:** `t_nvn_texture` binds source replacement to target zero and destination-only blending to target one. With both states bound, target zero still receives the shader’s output. Before the fix both tested draws left the blue clear untouched.
+- **Found on:** [Breath of the Wild on Asahi Linux](../../dm/games/01007EF00011E000/README.md).
+
 ### Sampling a depth attachment through a red texture view
 
 - **Symptom:** Metal validation aborts in `tex_by_id` with `MTLPixelFormatDepth32Float` not compatible with `MTLPixelFormatR32Float`.
@@ -181,6 +197,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** with a handle in a uniform buffer the build has no descriptor to ask, so a buffer texture there is declared 2D and read [in rows](#buffer-textures-read-by-1d-integer-fetches-row-wrap); only slots the translator recorded got the row form. And the rows were kept with the texture object, while Unreal Engine 5.4 finalizes its buffer texture objects and keeps using the registered IDs, as the API allows. Comparing the texture's address in the cache missed as well, as new descriptors view the same memory.
 - **Fix:** any `NVN_RB_TEXU` declared 2D takes the row form for a buffer texture. Rows are kept with the buffer texture while the owner holds it (a live or ghost entry, the sharing table; [Texture views re-made for finalized textures every submission](#texture-views-re-made-for-finalized-textures-every-submission)), and those of a texture it no longer holds by what they view (`g_tb2_gone`: buffer, offset, length, format), emptied with the pools.
 - **Found on:** [Yoshi and the Mysterious Book](../../dm/games/0400245021D2C000/README.md): 13.1 million views made for 13.2 million binds became 1.08 million, with frame times unchanged at 16.7 ms.
+
+### Vulkan presentation encodes the window colors twice
+
+- **Symptom:** The Linux window shows pale colors and lifted shadows even though the game’s backbuffer capture has darker colors and visible detail.
+- **Cause:** NVN displays the stored window pixels. A game can write sRGB-encoded colors through an sRGB attachment view of an `RGBA8` image. A Vulkan blit follows the base image format, so blitting that UNORM image into an sRGB swapchain encoded the pixels a second time.
+- **Fix:** Prefer a swapchain format with the same transfer behavior as the source for the ordinary blit. When the formats differ, sample through the compatible source view that preserves the encoded output. Apply optional exposure in linear light.
+- **Check:** `t_vk_present` reads back a midtone. The encoded red byte 128 stays 128 through an sRGB or UNORM swapchain, and half exposure maps it to 92.
+- **Found on:** [Breath of the Wild on Asahi Linux](../../dm/games/01007EF00011E000/README.md).
 
 ### sRGB textures loaded and stored raw through an image
 
@@ -1939,6 +1963,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ## Conditional rendering and queries
 
+### A timestamp reuses an unknown counter report
+
+- **Symptom:** a conditional clear or draw executes after a timestamp overwrites an unsupported counter report, even though the timestamp makes the condition false.
+- **Cause:** the Vulkan replay retained the report address in its unknown-counter table after writing the timestamp.
+- **Fix:** a timestamp report removes the unknown mark at its destination after writing its counter and timestamp. Unsupported counters still remain unknown until replaced.
+- **Found on:** a synthetic NVN counter and conditional-clear regression in `tests/t_nvn_indexed.c` on M2 Pro Honeykrisp. Zelda reports samples-passed counters, but this particular storage reuse has not been observed in its trace.
+
 ### Conditional rendering evaluated at replay
 
 - **Symptom:** the 3D scene black (targets cleared again before they are read); `[RED] SetRenderEnableConditional: the host draws anyway`; with a game that skips clears under render conditions, scenes black behind the HUD (Mario vs. Donkey Kong's levels, 1.0.1).
@@ -1991,6 +2022,66 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** Red Dead Redemption (`01007820196A6000`): `rage::CharacterVisQueries::TestVisiblity` takes each character's result from `GetOcclusionQueryData`, end − begin of two reports around its box (about 35 queries and 324 reports a frame, no reset), and puts a character at or below its threshold in the occluded list, which `renDrawBucketContainer::AddToDrawList` uses to drop its low-detail body.
 
 ## Vulkan layer
+
+### Vulkan extension and presentation descriptor setup
+
+- **Symptom:** Vulkan validation reports missing dependencies for `VK_EXT_headless_surface` or `VK_EXT_host_image_copy`, a fragment descriptor with the wrong shader stage, and descriptor sets whose layout was destroyed.
+- **Cause:** instance and device creation enabled extensions without their dependencies. The presentation shader used a pipeline-stage bit where a shader-stage bit was required, and its descriptor set layout was destroyed while the allocated sets still used it.
+- **Fix:** enable the required available dependencies, enable supported shader draw parameters, use `VK_SHADER_STAGE_FRAGMENT_BIT`, and retain the descriptor set layout until its pool is destroyed. The window test creates its sampled source image with sampled-image usage.
+- **Found on:** Khronos validation during the [Breath of the Wild Asahi investigation](../../dm/games/01007EF00011E000/README.md#asahi-linux). `vk_window` and `vk_present` exercise presentation and swapchain recreation.
+
+### Vulkan texture and buffer uses match their resources
+
+- **Symptom:** validation rejects a cube image view, a multisampled image with storage usage, a texel-buffer view, or a depth draw after clearing a selected mip.
+- **Cause:** cube images lacked cube-compatible creation flags, unsupported multisampled storage was requested, staging buffers lacked texel-buffer usage, and a depth clear changed one subresource while the replay tracked the whole image layout.
+- **Fix:** create compatible cube images with the cube flag, request multisampled storage only when supported and reject unsupported storage bindings, include texel-buffer usage on staging buffers, and transition the whole tracked image while clearing only the requested depth or stencil subresources. `nvn_cube`, `nvn_msaa`, `nvn_tbuf` and `nvn_depth` cover the affected paths.
+- **Found on:** Khronos validation on M2 Pro Honeykrisp while testing the [Breath of the Wild Asahi port](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
+### Vulkan attachment views and shader descriptor ranges
+
+- **Symptom:** Zelda validation reports an attachment view with zero mip levels, a cube view bound to a cube-array shader, or a uniform-buffer descriptor range larger than the device limit.
+- **Cause:** framebuffer attachments inherited the sampling view level count, SPIR-V reflection omitted cube-array dimensions, and compute uniform descriptors used the entire reused staging allocation instead of the shader binding size.
+- **Fix:** framebuffer views select one mip, including the default level-zero attachment; SPIR-V reflection retains cube and cube-array types; compute uniform descriptors use their staged binding size and reject a size beyond the device limit. `nvn_depth`, `nvn_cube` and `shader_cache` exercise these paths.
+- **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux), update 1.5.0 on M2 Pro Honeykrisp. The listed validation errors disappeared from the subsequent shrine run.
+
+
+### Vulkan samples-passed reports
+
+- **Symptom:** `[RED] [nvn/vk] non-timestamp counter reports are unsupported` when a game requests a samples-passed counter; its report storage remains unwritten and a conditional draw using it takes the unknown path.
+- **Cause:** the Vulkan replay implemented timestamps but did not count fragments passing depth and stencil tests or process sample-counter resets.
+- **Fix:** precise Vulkan occlusion queries span each guest draw pass. Ordered query, reset and report events accumulate per NVN queue when their GPU batches retire, before their fence signals. A pending report is synchronized before an overlapping guest-buffer read or a conditional render decision. A device without precise occlusion queries keeps affected reports unknown and logs a red line. `t_nvn_indexed` checks depth-rejected and depth-passing counts across render passes, counts across submissions, reset, independent queues, a report before reset, same-submission conditional rendering and timestamp reuse.
+- **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux) reports samples passed on its shrine route. Its traced shrine and outdoor reports were zero, and their expected console values and visual effect remain unverified. The local M2 Pro run lacks the Khronos Vulkan validation layer.
+
+### Depth-only Vulkan passes use the selected mip dimensions
+
+- **Symptom:** A depth-only draw into a nonzero mip uses an oversized default viewport and framebuffer, displacing its depth writes.
+- **Cause:** The replay derived dimensions from the depth texture's level zero even when its attachment view selected a smaller mip.
+- **Fix:** Derive depth-only framebuffer and default viewport dimensions from the selected mip after validating the level. `t_nvn_depth` renders into mip 1 and reads back a pixel that differs between the two viewport sizes.
+- **Found on:** Code review during the [Breath of the Wild Asahi investigation](../../dm/games/01007EF00011E000/README.md#asahi-linux). No game-visible symptom has been attributed to this case.
+
+### Texture lookup counters ran without profiling
+
+- **Symptom:** Every sampled texture lookup performs an atomic increment in normal gameplay.
+- **Cause:** The fast-path hit and miss counters were updated unconditionally, although only `NX_VK_PROF` reads them.
+- **Fix:** Update those counters only while profiling is enabled.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux). Its note records the workload and comparison.
+
+### Vulkan graphics pipeline variants churn each frame
+
+- **Symptom:** A program repeatedly creates and evicts graphics pipelines during gameplay.
+- **Cause:** Its working set of render states exceeds the eight entries kept per program, so the least recently used pipeline is rebuilt when it recurs. The key also included vertex attributes and streams unused by the vertex shader, as well as alpha-test state for shaders without alpha-test specialization.
+- **Fix:** Key vertex input state by the attributes the vertex shader declares and their streams, and include alpha-test state when its fragment shader specializes it. Retain 64 variants per program. The existing deferred destruction keeps an evicted pipeline alive until its submission completes. `NX_VK_PROF` reports pipeline creations and evictions per frame.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux). The profile and frame-time measurements are in its note.
+
+### Sampler registration after a cached lookup
+
+**Symptom:** A draw can retain an earlier sampler for an ID after the guest registers that ID again.
+
+**Cause:** The Vulkan replay's fast sampler cache used a generation that registration did not advance. A concurrent registration could also occur between lookup and recording the generation.
+
+**Fix:** Registration advances the generation under the sampler lock, and lookups record the generation observed under that lock. Unregistered IDs share one fallback sampler, avoiding repeated Vulkan allocations when cache entries are displaced.
+
+**Found on:** Code review during [Breath of the Wild Asahi investigation](../../dm/games/01007EF00011E000/README.md#asahi-linux). A game-visible effect has not been isolated.
 
 The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades; Super Mario Galaxy needed the additions below, each found from a red line or a screenshot on the route to the Star Festival.
 
@@ -2193,6 +2284,20 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades; Super Mario Galax
 - **Symptom:** GX points and lines drawn as one-pixel points and lines.
 - **Cause:** two geometry shaders (GX points and lines expanded to quads) are not translated (Metal has no geometry stage).
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md).
+
+### A sampler's compare mode applies only to depth-reference sampling
+
+- **Symptom:** validation reports `VUID-vkCmdDraw*-None-06479` (and the dispatch form): a combined image sampler with a compare-enabled guest sampler is bound to an `R16_UNORM` (or `R32_SFLOAT`) texture, which lacks `VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT`. The bound shaders sampled those textures normally (the vertex shader reads a terrain height map; the guest sampler objects carry compare state for shadow sampling).
+- **Cause:** NVN sampler compare state affects only shadow (depth-reference) sampling instructions; Vulkan's `compareEnable` instead turns every fetch through the sampler into a comparison result, and is legal only on formats with depth-comparison support. The replay created one sampler per guest sampler, compare mode included, for every binding.
+- **Fix:** shader reflection marks each descriptor variable the module samples with `OpImage*Dref*` (through `OpSampledImage` or a direct `OpLoad` of the combined variable). The replay keeps a compare-free twin of each sampler and binds it for unmarked bindings; marked bindings keep the guest compare mode. `t_shader_cache` covers the marking for a shadow sampler next to a plain one. A marked binding sampled against a colour format is made legal with a depth twin: for `R16_UNORM`/`R32_SFLOAT` (texel bits identical in `D16_UNORM`/`D32_SFLOAT`, so the numeric comparison is the same) the replay keeps a depth-format copy of the texture, refreshed through a staging buffer in the current command buffer whenever the source generation (GPU-write generation or CPU-upload flush stamp) moves — at most once per submitted batch, and without closing the render pass unless the source is one of its attachments — and binds the twin's view, including on the direct-array (bindless array) path. Other colour formats keep the guest sampler and the validation error.
+- **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux), update 1.5.0 on M2 Pro Honeykrisp, in the `resurrection-controls` validation route.
+
+### Vertex inputs the guest program leaves unbound read as zero
+
+- **Symptom:** validation reports `VUID-vkCmdDrawIndexed-Input-07904`: the vertex shader consumes location 9, but the pipeline declares no attribute for it because the guest program bound no attribute there.
+- **Cause:** NVN reads an unbound vertex attribute as zero. Vulkan forbids omitting a consumed input unless the `maintenance9` feature is enabled.
+- **Fix:** the pipeline declares each unbound input (`R32G32B32A32_SFLOAT`, offset 0) against a zero buffer bound at draw time on the first stream binding no real attribute uses; the pipeline key mixes a marker for the unbound case. `maintenance9` is deliberately not enabled: with it on, validation's layout tracking for 3D array-compatible images rejects this host's whole-image barriers (`...-00128`, `...-00900`, `...-09600` on BOTW), while the declaration needs no feature. If all sixteen stream bindings are in use the input is omitted as before.
+- **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux), update 1.5.0 on M2 Pro Honeykrisp.
 
 ## OpenGL layer
 

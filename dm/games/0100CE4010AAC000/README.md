@@ -9,7 +9,7 @@ Build IDs (first 16 hex digits, as cheat files name them): 1.0.0 `DF154E1D08E396
 | Setting | Where | Why |
 |---|---|---|
 | ThreadedStreamBuffer load-acquires (8 sites) | the engine-wide rule in `dm/tools/engine_patches.py` (Unity 2018), matched by function in any build | without them the boot deadlocks in 3 of 5 runs: [Unity's stream buffer handshake loses a wake-up on Apple cores](../../../docs/reference/threads.md#unitys-stream-buffer-handshake-loses-a-wake-up-on-apple-cores) |
-| the profile's other keys | [`game.tsv`](game.tsv) | the provisional profile's static guesses (`build_ipa_from_nsp.py` / `profile_guess.py`), unchanged: they boot and play |
+| the profile's other keys | [`game.tsv`](game.tsv) | the provisional profile's static guesses (`nsp_build.py` / `profile_guess.py`), unchanged: they boot and play |
 | default present interval (30 fps) | none | the game logic counts frames: see [Frame rate](#frame-rate) |
 
 `dm/tools/sdk_patches.py`'s SDK-wide rules cut its `sdk` build (`5fd4f531c1195e9e5510c9e73f22cd39`, Super Smash Bros. Ultimate's).
@@ -39,7 +39,7 @@ Build IDs (first 16 hex digits, as cheat files name them): 1.0.0 `DF154E1D08E396
 General changes first needed here; each applies to every game:
 
 - **Jump tables masked in the predecessor block** (`jump_masked_pred`, `dm/tools/patch_nso.py`).
-- **`patches.py` of profiles in `DM_GAMES_DIR`** (a provisional profile can carry cuts; `patch_nso.py`, `build_ipa_from_nsp.py` `patch_files`).
+- **`patches.py` of profiles in `DM_GAMES_DIR`** (a provisional profile can carry cuts; `patch_nso.py`, `nsp_build.py` `patch_files`).
 - **Unity ThreadedStreamBuffer memory order:** [threads reference](../../../docs/reference/threads.md#unitys-stream-buffer-handshake-loses-a-wake-up-on-apple-cores).
 - **GLSLC outputs in Unity TextAssets** (`unity_text_glslc`, `unityfs.text_assets`): [shaders reference](../../../docs/reference/shaders.md).
 
