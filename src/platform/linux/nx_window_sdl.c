@@ -30,7 +30,7 @@ typedef uint64_t SDL_WindowFlags;
 typedef uint32_t SDL_JoystickID;
 
 enum { SDL_INIT_VIDEO = 0x00000020u, SDL_INIT_JOYSTICK = 0x00000200u, SDL_INIT_GAMEPAD = 0x00002000u, SDL_INIT_AUDIO = 0x00000010u };
-enum { SDL_WINDOW_VULKAN = 0x10000000ull, SDL_WINDOW_RESIZABLE = 0x00000020ull };
+enum { SDL_WINDOW_VULKAN = 0x10000000ull, SDL_WINDOW_RESIZABLE = 0x00000020ull, SDL_WINDOW_FULLSCREEN = 0x00000001ull };
 enum { SDL_EVENT_QUIT = 0x100, SDL_EVENT_WINDOW_CLOSE_REQUESTED = 0x210 };
 enum { SDL_EVENT_WINDOW_FOCUS_GAINED = 0x20C, SDL_EVENT_WINDOW_FOCUS_LOST = 0x20D };
 enum { SDL_EVENT_KEY_DOWN = 0x300, SDL_EVENT_TEXT_INPUT = 0x303 };
@@ -184,6 +184,7 @@ NxWindow *nx_window_create(const char *title, int width, int height, int vulkan,
         g_sdl_refs = 1;
     }
     SDL_WindowFlags flags = (vulkan ? SDL_WINDOW_VULKAN : 0) | (resizable ? SDL_WINDOW_RESIZABLE : 0);
+    { const char *fs = getenv("DM_FULLSCREEN"); if (fs && *fs && strcmp(fs, "0")) flags |= SDL_WINDOW_FULLSCREEN; }   // DM_FULLSCREEN=1 starts fullscreen (front_mac.m's knob; the desktop mode is the display's own)
     SDL_Window *win = p_SDL_CreateWindow(title, width, height, flags);
     if (!win) {
         NX_LOGE("SDL_CreateWindow(%dx%d) failed: %s", width, height, p_SDL_GetError());
