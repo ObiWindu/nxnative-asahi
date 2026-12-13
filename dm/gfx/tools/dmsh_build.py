@@ -13,7 +13,7 @@
 # Final summary: success / failure counts and the distribution of reasons; distribution of driver segment read offsets (those outside the range the replay layer can fill are listed separately);
 # a [RED] line per shader that built but lost something (shader_regressions.report_losses), which does not change the exit status
 import atexit, inspect, multiprocessing, os, re, sys, json, mmap, struct, hashlib, shutil, subprocess, tempfile, time, collections, threading, concurrent.futures as cf
-import dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_abi as abi   # abi: the driver segment layout and the binding kinds the host shares (dm/gfx/nvn/dmsh_abi.h)
+import dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_abi as abi   # abi: the driver segment layout and the binding kinds the host shares (dm/gfx/nvn/dmsh_abi.h)
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HOME = os.path.expanduser('~')
 dm_dir, out = sys.argv[1:3]; want = set(sys.argv[3:]); cache_root = out
@@ -334,8 +334,10 @@ for raw in open(MAP, 'rb'):
 for raw in open(MAP + '.conflicts.tsv', 'rb'):
     c = raw.rstrip(b'\n').split(b'\t')
     if len(c) > 1 and not raw.startswith((b'#', b'dm_')): MAP_CONFLICT_ROWS.setdefault(c[0].decode(), raw)
+RT_KEYS = set()
 for ln in open(MAP):
     c = ln.rstrip('\n').split('\t')
+    if len(c) > 3 and c[2] in ('rt', 'raytracing'): RT_KEYS.add(c[3])   # stage-8 modules: the universal RT library (dmsh_rt_compile) links them
     if len(c) > 4 and c[0].endswith('.bin'): pc_of.setdefault(c[3], c[4]); loc.setdefault(c[3], (c[0], int(c[1])))
 for ln in open(MAP + '.conflicts.tsv'):
     c = ln.rstrip('\n').split('\t')
@@ -493,7 +495,7 @@ RULES = []   # MSL rewrite rules attached by shader name (function, applicabilit
 # dmsh_side.py is in it: dmsh_entry's fs_uint and fs_dual write main0's shared body (shared_body).
 # dmsh_fetch.py is not, but for screen_varyings (raster_facts), nor are the other side libraries' modules: they are made again from the restored MSL on every build (ps_libraries;
 # test_dmsh_code_fp.py checks this list).
-CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, abi))
+CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, abi))
                          + b'\0' + inspect.getsource(dmsh_fetch.screen_varyings).encode()
                          + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()).hexdigest()
 TOOL_FP = tool_fingerprint().encode()
@@ -1083,6 +1085,23 @@ def mesh_finish(pair):
 _mesh = sorted(dmsh_chain.mesh_pairs(GAME))
 if _mesh:
     with cf.ThreadPoolExecutor(NJ) as ex: list(ex.map(mesh_finish, _mesh))
+# The universal RT library (dmsh_rt_compile, route B): when the map names stage-8 modules, link them into
+# the one offline library the host traces with. This chain publishes its SPIR-V (rt_library_b.spv) beside
+# the ordinary shaders; the Metal text build_library also writes is unused here. A partial build only
+# builds it when it builds every RT key itself.
+RT_STATS = collections.Counter()
+if RT_KEYS and RT_KEYS <= set(keys):
+    try:
+        records = [dmsh_rt_compile.package_record(key, rec_of(key)[1]) for key in sorted(RT_KEYS)]
+        plan = dmsh_rt_build.make_job(records)
+        dmsh_rt_compile.build_library(plan, work=w, outputs={'vk': out}, targets=set(), xlate=XLATE, cross=SPIRV_CROSS, chain=dmsh_chain.version(),
+                                      debug=os.environ.get('XLATE_DEBUG', '1') != '0', reduced=os.environ.get('XLATE_REDUCED', '1') == '1',
+                                      compile_metal=lambda *a: None, with_compiler=lambda t, r: r)
+        shutil.copyfile(os.path.join(w, dmsh_rt_compile.KEY, dmsh_rt_compile.KEY + '.spv'), os.path.join(out, dmsh_rt_compile.KEY + '_b.spv'))
+        commit(names=[dmsh_rt_compile.KEY + '_b.spv', dmsh_rt_compile.KEY + '_b.metal', dmsh_rt_compile.KEY + '_b.json'])
+        RT_STATS['built'] += 1
+    except Exception as e: RT_STATS['failed'] += 1; print(f'[RED] RT library: {e}', flush=True)
+elif RT_KEYS: print(f'RT library: skipped ({len(RT_KEYS)} stage-8 modules not all in this build)', flush=True)
 shutil.rmtree(w, ignore_errors=True)
 st = collections.Counter(r[1] for r in res)
 print(f'shaders {len(res)}: ok {st["ok"]}, ' + ', '.join(f'{k} {v}' for k, v in st.items() if k != 'ok'))
@@ -1096,6 +1115,7 @@ print(f'alpha test and logic operation libraries (<key>_bx, dmsh_side.py): {SIDE
 print(f'pulling libraries (<key>_bp, dmsh_pull.py): {PULL_STATS["generated"]} generated, {PULL_STATS["failed"]} failed to compile, {PULL_STATS["not generated"]} not generated, '
       f'{PULL_STATS["no stage input"]} vertex shaders without stage inputs (none needed)')
 print('mesh libraries (<vertex>_<geometry>_m3, dmsh_mesh.py): ' + (', '.join(f'{k} {v}' for k, v in MESH_STATS.items()) or 'none'))
+print('RT library (dmsh_rt_compile): ' + (', '.join(f'{k} {v}' for k, v in RT_STATS.items()) or ('not needed' if not RT_KEYS else 'skipped')))
 print(MTL.summary())
 for lvl in [k for k in st if k != 'ok']:
     for e, n in collections.Counter(r[2] for r in res if r[1] == lvl).most_common(10): print(f'  [{lvl}] {n:5d}  {e}')

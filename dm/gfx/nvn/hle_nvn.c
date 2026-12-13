@@ -3357,13 +3357,54 @@ NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const sha
 // NVN2 (Switch 2) creates programs from a builder: SetDefaults, SetDevice, SetShaders(count, NVNshaderData[]) and then nvnProgramInitializeFromBuilder (Donkey Kong Bananza). The stages are
 // 16-byte {data, control} pairs as in NVN, so initializing from the builder is nvnProgramInitialize + nvnProgramSetShaders. The builder only keeps the caller's array, which the game keeps
 // until it initializes the program (its stack frame), as other NVN builders keep their pointers
-typedef struct { NVNdevice *dev; const NVNshaderData *sd; int n; } prog_builder_t;
+// The Vulkan backend's RT registration (nvn_vk.c): weak so graphics-lib unit tests link without it; the app always has it.
+__attribute__((weak)) int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules, uint32_t trace_depth, uint32_t callable_depth, uint32_t flags);
+__attribute__((weak)) void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *out16);
+typedef struct { NVNdevice *dev; const NVNshaderData *sd; int n; const NVNshaderData *rt; int nrt; uint32_t trace_depth, callable_depth, flags; } prog_builder_t;
 NVN_NOPROTO(nvnProgramBuilderSetDefaults, void, void *b) { memset(b, 0, sizeof(prog_builder_t)); }
 NVN_NOPROTO(nvnProgramBuilderSetDevice, void, void *b, NVNdevice *d) { ((prog_builder_t *)b)->dev = d; }
 NVN_NOPROTO(nvnProgramBuilderSetShaders, void, void *b, int n, const NVNshaderData *sd) { ((prog_builder_t *)b)->n = n; ((prog_builder_t *)b)->sd = sd; }
 NVN_NOPROTO(nvnProgramInitializeFromBuilder, NVNboolean, NVNprogram *p, const void *b) {
     const prog_builder_t *o = (const prog_builder_t *)b;
-    return h_nvnProgramInitialize(p, o->dev) && (!o->n || h_nvnProgramSetShaders(p, o->n, o->sd));
+    if (!h_nvnProgramInitialize(p, o->dev) || (o->n && !h_nvnProgramSetShaders(p, o->n, o->sd))) return 0;
+    if (o->nrt) {
+        int ok = !mtl_rt_program_set ? 0 : mtl_rt_program_set((prog_t *)p, o->nrt, o->rt, o->trace_depth, o->callable_depth, o->flags);
+        if (!ok) { LOG("[RED] nvnProgramInitializeFromBuilder: ray-tracing program registration failed"); return 0; }
+    }
+    return 1;
+}
+// NVN2 ray tracing (nvn_raytrace.h): the builder's RT modules and depths, and the dispatch recorders
+NVN_NOPROTO(nvnProgramBuilderSetRayTracingModules, void, void *b, int n, const NVNshaderData *sd) { ((prog_builder_t *)b)->nrt = n; ((prog_builder_t *)b)->rt = sd; }
+NVN_NOPROTO(nvnProgramBuilderGetRayTracingModuleCount, int, const void *b) { return ((const prog_builder_t *)b)->nrt; }
+NVN_NOPROTO(nvnProgramBuilderGetRayTracingModuleData, const NVNshaderData *, const void *b) { return ((const prog_builder_t *)b)->rt; }
+NVN_NOPROTO(nvnProgramBuilderSetMaxTraceRecursionDepth, void, void *b, uint32_t v) { ((prog_builder_t *)b)->trace_depth = v; }
+NVN_NOPROTO(nvnProgramBuilderGetMaxTraceRecursionDepth, uint32_t, const void *b) { return ((const prog_builder_t *)b)->trace_depth; }
+NVN_NOPROTO(nvnProgramBuilderSetMaxCallableRecursionDepth, void, void *b, uint32_t v) { ((prog_builder_t *)b)->callable_depth = v; }
+NVN_NOPROTO(nvnProgramBuilderGetMaxCallableRecursionDepth, uint32_t, const void *b) { return ((const prog_builder_t *)b)->callable_depth; }
+NVN_NOPROTO(nvnProgramBuilderSetProgramRayTracingFlags, void, void *b, uint32_t v) { ((prog_builder_t *)b)->flags = v; }
+NVN_NOPROTO(nvnProgramBuilderGetProgramRayTracingFlags, uint32_t, const void *b) { return ((const prog_builder_t *)b)->flags; }
+NVN_NOPROTO(nvnProgramGetShaderGroupHandle, void, const void *p, nvn_rt_group group, void *out) {
+    if (mtl_rt_group_handle) mtl_rt_group_handle((const prog_t *)p, group.indices, out);
+    else memset(out, 0, 16);
+}
+static unsigned rt_ceil_log2(uint32_t n) { return n <= 1 ? 0 : 32u - (unsigned)__builtin_clz(n - 1); }
+static void rt_dispatch_dimensions(uint32_t w, uint32_t h, uint32_t d) {
+    if (!w || !h || !d) return;   // the recorded zero dispatch becomes a replay no-op (upstream's rule)
+    const uint64_t limit = UINT64_C(0x40000000);
+    uint64_t xy = (uint64_t)w * h;
+    if (w > limit || h > limit || d > limit || xy > limit || xy * d > limit ||
+        rt_ceil_log2(w) + rt_ceil_log2(h) + rt_ceil_log2(d) > 32)
+        die("[RED] unsupported RT dispatch dimensions %u x %u x %u", w, h, d);
+}
+NVN_NOPROTO(nvnCommandBufferDispatchRays, void, void *c, uint64_t raygen, const nvn_rt_table *miss, const nvn_rt_table *hit, const nvn_rt_table *callable, uint32_t w, uint32_t h, uint32_t d) {
+    rt_dispatch_dimensions(w, h, d);
+    if (!miss || !hit || !callable) die("[RED] RT dispatch requires three CPU table descriptions");
+    p_rt_dispatch *p = REC(c, OP_RT_DISPATCH, p_rt_dispatch);
+    *p = (p_rt_dispatch){ raygen, *miss, *hit, *callable, w, h, d, 0 };
+}
+NVN_NOPROTO(nvnCommandBufferDispatchRaysIndirect, void, void *c, uint64_t raygen, const nvn_rt_table *miss, const nvn_rt_table *hit, const nvn_rt_table *callable, uint64_t indirect) {
+    (void)c; (void)raygen; (void)miss; (void)hit; (void)callable; (void)indirect;
+    die("[RED] RT indirect-dispatch GPU command payload is not implemented");
 }
 // A queue NVN2 ties to a primary queue (Donkey Kong Bananza's second queue): the host executes every queue's submits in order on its one Metal queue, so the tie needs no work
 NVN_NOPROTO(nvnQueueBuilderSetPrimaryQueue, void, NVNqueueBuilder *b, NVNqueue *primary) { (void)b; (void)primary; }

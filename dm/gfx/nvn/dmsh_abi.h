@@ -131,6 +131,26 @@
 
 #define DMSH_KIND_GMEM_MAP "gmem_map"    // the memory pool table for global memory the translator traced to no storage buffer (an address the shader loaded from memory): the host binds its table (nvn_mtl.m gmem_map)
 
+// Native RT kernels use their own descriptor arena and scheduler resources;
+// these are not ordinary game UBO slots. Handles remain opaque16-byte tokens.
+#define DMSH_KIND_RT_SCENE "rt_scene"
+#define DMSH_KIND_RT_PARAMETERS "rt_parameters"
+#define DMSH_KIND_RT_ERRORS "rt_errors"
+#define DMSH_KIND_RT_INSTANCE_SBT "rt_instance_sbt"
+#define DMSH_KIND_RT_BANK0 "rt_bank0"
+#define DMSH_KIND_RT_BANK3 "rt_bank3"
+#define DMSH_RT_CORE_BYTES 0x140
+#define DMSH_RT_DESCRIPTOR_BYTES 0x1430
+#define DMSH_RT_DESCRIPTOR_C0_BYTES 0x430
+#define DMSH_RT_DESCRIPTOR_HANDLES 0x430
+#define DMSH_RT_DESCRIPTOR_PUSH 0xB98
+#define DMSH_RT_HANDLE_BYTES 16
+#define DMSH_RT_RECORD_ALIGN 32
+#define DMSH_RT_LOCAL_BIAS 0x10000
+#define DMSH_RT_IMAGE_CLASSES 16
+#define DMSH_RT_IMAGE_SLOTS 8
+#define DMSH_RT_MEMBERSHIP 24
+
 // Raw global memory: the translator reserves that table as a storage buffer under this constant buffer slot, which no game has (Ryujinx GlobalToStorage.GmemMapCbSlot), finds the pool
 // holding an address by a binary search over the table's starts and accesses the address plus the pool's delta through a physical storage buffer pointer
 #define DMSH_GMEM_MAP_CB_SLOT 0xFF

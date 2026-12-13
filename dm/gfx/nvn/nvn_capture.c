@@ -32,7 +32,7 @@ CAP_SIZE(p_render_cond, 16); CAP_OFF(p_render_cond, mode, 0); CAP_OFF(p_render_c
 CAP_SIZE(p_multi_draw, 48); CAP_OFF(p_multi_draw, ind, 0); CAP_OFF(p_multi_draw, cnt, 8); CAP_OFF(p_multi_draw, ibuf, 16);
 CAP_OFF(p_multi_draw, stride, 24); CAP_OFF(p_multi_draw, max, 32); CAP_OFF(p_multi_draw, prim, 36); CAP_OFF(p_multi_draw, itype, 40);
 _Static_assert(OP_MULTI_DRAW == 55, "keep existing capture op numbers stable");
-_Static_assert(OP_COUNT_ == 60, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
+_Static_assert(OP_COUNT_ == 61, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
 
 #define MULTI_DRAW_LAYOUT "op 55 p_multi_draw 48 ind 0 cnt 8 ibuf 16 stride 24 max 32 prim 36 itype 40\n"
 // Copy strides travel after a copy's texture snapshot (p_copy_strides) instead of as OP_COPY_STRIDE records; the replay still takes OP_COPY_STRIDE from older captures
@@ -120,6 +120,15 @@ int cap_rec_fields(uint32_t op, uint8_t *payload, uint32_t size, const cap_ops *
             int32_t n = i32_at(payload + 8), defer = i32_at(payload + 12);
             if (!defer || !u64_at(payload + 16)) return 1;
             return ops->addr(ctx, F(16), n > 0 && n <= 32 ? 8 * (uint64_t)n : 0, 0);
+        }
+        case OP_RT_DISPATCH: {
+            if (!HAS(offsetof(p_rt_dispatch, width) + 12)) return 0;
+            p_rt_dispatch d; memcpy(&d, payload, sizeof d);
+            ok = ops->addr(ctx, F(0), 16, 0);
+            const nvn_rt_table tabs[3] = { d.miss, d.hit, d.callable };
+            for (int i = 0; i < 3; i++)
+                if (tabs[i].size) ok &= ops->addr(ctx, F(offsetof(p_rt_dispatch, miss) + i * sizeof(nvn_rt_table)), tabs[i].size, 0);
+            return ok;
         }
         case OP_MULTI_DRAW: {
             if (plen < sizeof(p_multi_draw)) return 0;

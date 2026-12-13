@@ -3080,6 +3080,141 @@ static void shot_capture(const tex_t *t, const int crop[4], const char *path) {
     if (bad) LOG("[RED] [nvn/vk] shot: writing %s failed", path);
     else LOG("[nvn/vk] shot: %s (%ux%u)", path, w, h);
 }
+// DM_CTL "bufsnap <key> <addr> <bytes> <path>": guest memory as the GPU left it right after the next
+// dispatch of the shader whose key (the 16 hex digits of its prog_key, prefix-matched) is given
+// (nvn_mtl.m dm_gfx_bufsnap). The snapshot flushes the submission and waits it out, then copies from the
+// guest pool mapping: a diagnostic, so the stall is acceptable, and the copy is ordered by the wait.
+static pthread_mutex_t g_bs_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_bs_key[32], g_bs_path[512];
+static uint64_t g_bs_addr;
+static size_t g_bs_n;
+static int g_bs_on;
+void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path) {
+    pthread_mutex_lock(&g_bs_mu);
+    snprintf(g_bs_key, sizeof g_bs_key, "%s", key);
+    snprintf(g_bs_path, sizeof g_bs_path, "%s", path);
+    g_bs_addr = a;
+    g_bs_n = n;
+    g_bs_on = 1;
+    pthread_mutex_unlock(&g_bs_mu);
+    LOG("DM_CTL: bufsnap of %#llx + %zu bytes after the next dispatch of %s -> %s", (unsigned long long)a, n, key, path);
+}
+static void bufsnap_after(const prog_t *p) {
+    if (!atomic_load(&g_bs_on)) return;
+    uint8_t kb[8];
+    if (!prog_key(p, 5, kb)) return;
+    char hex[17];
+    for (int i = 0; i < 8; i++) snprintf(hex + i * 2, 3, "%02x", kb[i]);
+    hex[16] = 0;
+    pthread_mutex_lock(&g_bs_mu);
+    if (!g_bs_on || strncmp(hex, g_bs_key, strlen(g_bs_key))) { pthread_mutex_unlock(&g_bs_mu); return; }
+    uint64_t a = g_bs_addr;
+    size_t n = g_bs_n;
+    char path[512];
+    snprintf(path, sizeof path, "%s", g_bs_path);
+    g_bs_on = 0;
+    pthread_mutex_unlock(&g_bs_mu);
+    sub_flush();
+    sub_wait_all();
+    const void *src = NULL;
+    for (int i = 0; i < g_npools; i++) {
+        pool_ent *pl = &g_pools[i];
+        if (pl->mmap && a >= pl->lo && a + n <= pl->hi) { src = (const uint8_t *)pl->mmap + (a - pl->lo); break; }
+    }
+    if (!src || !n) { LOG("[RED] [nvn/vk] bufsnap: %#llx + %zu bytes is in no memory pool", (unsigned long long)a, n); return; }
+    FILE *f = fopen(path, "wb");
+    int ok = f && fwrite(src, 1, n, f) == n;
+    if (f) fclose(f);
+    LOG("bufsnap after %s: %zu bytes %s %s", hex, n, ok ? "saved to" : "could not be written to", path);
+}
+
+// NVN2 ray tracing, registration half (hle_nvn.c's builder setters and dispatch recorders call these):
+// programs register their RT modules by serial; shader-group handles encode the serial and module index.
+// Execution (acceleration-structure building and the route-B library dispatch) is NOT implemented on this
+// backend yet: dispatches are validated and dropped with one log line, so an RT title runs without its RT
+// passes instead of dying on an unbound import. See docs/reference/rendering.md (NVN2 ray tracing).
+typedef struct { uint64_t serial; int nmod; uint32_t trace_depth, callable_depth, flags; } rt_prog_t;
+static rt_prog_t g_rt_progs[64];
+static int g_nrt_prog;
+static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
+static int rt_addr_in_pools(uint64_t a, uint64_t size) {
+    for (int i = 0; i < g_npools; i++) {
+        pool_ent *pl = &g_pools[i];
+        if (a >= pl->lo && a + size <= pl->hi) return 1;
+    }
+    return 0;
+}
+int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules, uint32_t trace_depth, uint32_t callable_depth, uint32_t flags) {
+    if (!program || !program->serial || count <= 0 || !modules) {
+        LOG("[RED] [nvn/vk] ray-tracing program set with no modules or no serial");
+        return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        uint64_t a = modules[i].data;
+        uint32_t nctl = 0, ncode = 0;
+        if (modules[i].control) nvn_ctl_lens(modules[i].control, &nctl, &ncode);
+        uint64_t sz = ncode ? ncode : 1;
+        if (!a || !rt_addr_in_pools(a, sz)) {
+            LOG("[RED] [nvn/vk] ray-tracing module %d at %#llx + %#llx is in no memory pool", i, (unsigned long long)a, (unsigned long long)sz);
+            return 0;
+        }
+    }
+    pthread_mutex_lock(&g_rt_mu);
+    if (g_nrt_prog < 64) {
+        g_rt_progs[g_nrt_prog++] = (rt_prog_t){ program->serial, count, trace_depth, callable_depth, flags };
+    }
+    pthread_mutex_unlock(&g_rt_mu);
+    static int logged;
+    if (!logged++) LOG("[nvn/vk] ray tracing: RT program registered (%d modules, trace depth %u); RT execution is not implemented on the Vulkan backend yet (docs/reference/rendering.md)", count, trace_depth);
+    return 1;
+}
+void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *out16) {
+    uint32_t *w = out16;
+    if (!out16) return;
+    memset(out16, 0, 16);
+    if (!program || !program->serial || !indices || indices[0] < 0) {
+        static int logged;
+        if (!logged++) LOG("[RED] [nvn/vk] shader-group handle for an unregistered RT program or bad tuple");
+        return;
+    }
+    pthread_mutex_lock(&g_rt_mu);
+    int nmod = 0;
+    for (int i = 0; i < g_nrt_prog; i++) if (g_rt_progs[i].serial == program->serial) nmod = g_rt_progs[i].nmod;
+    pthread_mutex_unlock(&g_rt_mu);
+    if (indices[0] >= nmod) {
+        static int logged;
+        if (!logged++) LOG("[RED] [nvn/vk] shader-group module index %d of %d", indices[0], nmod);
+        return;
+    }
+    // Token layout (ours, no library metadata yet): module index, 0, program serial lo/hi. Dispatches do
+    // not execute, so nothing parses these beyond round-tripping through the game's SBT records.
+    w[0] = (uint32_t)indices[0];
+    w[1] = 0;
+    w[2] = (uint32_t)program->serial;
+    w[3] = (uint32_t)(program->serial >> 32);
+}
+static void rt_dispatch_validate(const p_rt_dispatch *dp) {
+    if (!dp->width || !dp->height || !dp->depth) return;
+    const nvn_rt_table *tabs[3] = { &dp->miss, &dp->hit, &dp->callable };
+    const char *names[3] = { "miss", "hit", "callable" };
+    for (int i = 0; i < 3; i++) {
+        const nvn_rt_table *t = tabs[i];
+        if (!t->size) continue;
+        if ((t->address & 31) || t->stride < 32 || (t->stride & 31) || t->size < 16 || !rt_addr_in_pools(t->address, t->size)) {
+            static int logged;
+            if (!logged++) LOG("[RED] [nvn/vk] ray-tracing %s table %#llx + %#llx (stride %#llx) is invalid or outside a memory pool", names[i], (unsigned long long)t->address, (unsigned long long)t->size, (unsigned long long)t->stride);
+            return;
+        }
+    }
+    if (dp->callable.size) {
+        static int logged;
+        if (!logged++) LOG("[RED] [nvn/vk] ray-tracing callable shaders are not supported");
+        return;
+    }
+    static int logged;
+    if (!logged++) LOG("[nvn/vk] ray tracing: dispatch %ux%ux%u validated but not executed (no RT execution on the Vulkan backend yet)", dp->width, dp->height, dp->depth);
+}
+
 static void present_requests(const tex_t *t, const int crop[4]) {
     char path[512], dir[512];
     int shot = 0, td = 0, pd = 0;
@@ -3658,10 +3793,11 @@ void mtl_exec(const uint8_t *p) {
         case OP_DLSS: warn_once(&g_draw_warned, "NVN DLSS evaluation"); break;
         case OP_DISPATCH: {
             const p_dispatch *d = (const p_dispatch *)a;
-            if (g_bound_stage[5]) nvkd_dispatch(d);
+            if (g_bound_stage[5]) { nvkd_dispatch(d); bufsnap_after(g_bound_stage[5]); }
             else warn_once(&g_dispatch_warned, "NVN compute dispatch without a bound program");
             break;
         }
+        case OP_RT_DISPATCH: rt_dispatch_validate((const p_rt_dispatch *)a); break;
         default: break;
         }
         if (prof) { g_op_ns[h.op] += nx_monotonic_ns() - t0; g_op_n[h.op]++; }
