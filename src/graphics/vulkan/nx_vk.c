@@ -3,6 +3,8 @@
 #include "platform/linux/nx_platform.h"
 #include "platform/linux/nx_window.h"
 
+#include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -326,6 +328,7 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         VK_EXT_BLEND_OPERATION_ADVANCED_EXTENSION_NAME,
         VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME,
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+        VK_EXT_HDR_METADATA_EXTENSION_NAME,
     };
     for (size_t i = 0; i < sizeof wanted / sizeof *wanted && next_ext < sizeof dexts / sizeof *dexts - 1; i++) {
         if (i == 0 && !cfg->enable_swapchain && !vk->surface) continue;
@@ -444,6 +447,7 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         return -1;
     }
     vkGetDeviceQueue(vk->device, vk->queue_family, 0, &vk->queue);
+    vk->hdr_set_metadata = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(vk->device, "vkSetHdrMetadataEXT");
 
     VkCommandPoolCreateInfo pci = {0};
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -830,6 +834,88 @@ static VkFormat present_unorm_format(VkFormat srgb) {
     return srgb == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
 }
 
+// ---------------------------------------------------------------- HDR output (DM_HDR)
+// The mode state machine of nvn_mtl.m's mtl_hdr_* (DM_HDR 0 off, 1 BT.2446 inverse tone map, 2 Game's HDR),
+// with the Linux screen capability in place of EDR headroom: the surface offering a BT.2020 ST 2084 (PQ)
+// format, and a peak from DM_HDR_PEAK (nits, default 1000). Only Game's HDR (mode 2, a game that renders PQ
+// itself) has a present route here: the swapchain is created BT.2020/PQ and the present blit passes the
+// guest's PQ codes through. BT.2446 (mode 1) has no shader route yet and presents SDR (logged once).
+extern int dm_game_imports(const char *prefix);   // loader.c (core); weak below so vk-only tests link without it
+#pragma weak dm_game_imports
+static _Atomic int g_hdr_req = -1;
+static _Atomic int g_hdr_vi_on;
+static _Atomic int g_hdr_capable = -1;   // -1 unknown until probed at swapchain creation
+static _Atomic int g_hdr_game_native = -1;
+static float g_hdr_peak_nits;
+static int hdr_mode_parse(const char *e) { return e && (!strcmp(e, "1") || !strcmp(e, "2")) ? e[0] - '0' : 0; }
+static int hdr_mode(void) { int m = atomic_load_explicit(&g_hdr_req, memory_order_relaxed); return m >= 0 ? m : hdr_mode_parse(getenv("DM_HDR")); }
+void mtl_hdr_set_requested(int mode) { atomic_store_explicit(&g_hdr_req, mode >= 0 && mode <= 2 ? mode : 0, memory_order_relaxed); }
+int mtl_hdr_requested(void) { return hdr_mode(); }
+int mtl_hdr_game_native(void) {
+    int v = atomic_load(&g_hdr_game_native);
+    if (v >= 0) return v;
+    v = dm_game_imports && dm_game_imports("_ZN2nn2vi21QueryDisplayHdrStatus") != 0;
+    int was = -1;
+    atomic_compare_exchange_strong(&g_hdr_game_native, &was, v);
+    return atomic_load(&g_hdr_game_native);
+}
+int mtl_hdr_mode_shown(int requested, int game_native) { return requested == 2 && !game_native ? 1 : requested >= 0 && requested <= 2 ? requested : 0; }
+int mtl_hdr_mode_allowed(int mode, int game_native, int screen_edr) { return mode == 0 || (screen_edr && (mode == 1 || (mode == 2 && game_native))); }
+int mtl_hdr_mode_next(int shown, int game_native, int screen_edr) {
+    if (!screen_edr) return shown;
+    for (int i = 1; i <= 3; i++) { int m = (shown + i) % 3; if (mtl_hdr_mode_allowed(m, game_native, screen_edr)) return m; }
+    return shown;
+}
+int mtl_hdr_vi_answer(void) { return atomic_load_explicit(&g_hdr_vi_on, memory_order_relaxed); }
+static float hdr_peak_nits(void) {
+    if (!g_hdr_peak_nits) {
+        const char *e = getenv("DM_HDR_PEAK");
+        float v = e ? strtof(e, NULL) : 1000.0f;
+        g_hdr_peak_nits = v >= 100 && v <= 10000 ? v : 1000.0f;
+    }
+    return g_hdr_peak_nits;
+}
+int mtl_hdr_vi(uint16_t *peak) {
+    *peak = 0;
+    int capable = atomic_load(&g_hdr_capable) == 1;
+    int edr = capable && hdr_mode() == 2;
+    atomic_store_explicit(&g_hdr_vi_on, edr, memory_order_relaxed);
+    if (edr) *peak = (uint16_t)fmin(fmax(round(hdr_peak_nits()), 1), 10000);
+    return edr;
+}
+static int hdr_shown_now(void) { return mtl_hdr_mode_shown(hdr_mode(), mtl_hdr_game_native()); }
+static int hdr_capable_probe(NxVk *vk) {
+    int cap = atomic_load(&g_hdr_capable);
+    if (cap >= 0) return cap;
+    cap = 0;
+    if (vk && vk->surface) {
+        uint32_t nf = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(vk->physical, vk->surface, &nf, NULL);
+        VkSurfaceFormatKHR *fmts = calloc(nf ? nf : 1, sizeof *fmts);
+        if (fmts) {
+            vkGetPhysicalDeviceSurfaceFormatsKHR(vk->physical, vk->surface, &nf, fmts);
+            for (uint32_t i = 0; i < nf; i++)
+                if (fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) { cap = 1; break; }
+            free(fmts);
+        }
+    }
+    atomic_store(&g_hdr_capable, cap);
+    return cap;
+}
+static void hdr_set_metadata(NxVk *vk) {
+    if (!vk->hdr_set_metadata || vk->swap_color_space != VK_COLOR_SPACE_HDR10_ST2084_EXT) return;
+    VkHdrMetadataEXT md = {
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .displayPrimaryRed = { 0.708f, 0.292f },
+        .displayPrimaryGreen = { 0.170f, 0.797f },
+        .displayPrimaryBlue = { 0.131f, 0.046f },
+        .whitePoint = { 0.3127f, 0.3290f },
+        .maxLuminance = hdr_peak_nits(),
+        .minLuminance = 0.0f,
+    };
+    vk->hdr_set_metadata(vk->device, 1, &vk->swapchain, &md);
+}
+
 static int swap_create(NxVk *vk, int prefer_unorm) {
     if (!vk->surface) return 1;
     VkSurfaceCapabilitiesKHR caps;
@@ -842,7 +928,20 @@ static int swap_create(NxVk *vk, int prefer_unorm) {
     static const VkFormat want[] = {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
                                     VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
     VkSurfaceFormatKHR chosen = nf ? fmts[0] : (VkSurfaceFormatKHR){VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
-    for (size_t w = 0; w < sizeof want / sizeof *want; w++) {
+    int shown = hdr_shown_now();
+    if (shown == 1) {
+        static int logged;
+        if (!logged++) NX_LOGW("HDR: BT.2446 inverse tone mapping is not ported; presenting SDR (DM_HDR=2 needs a game that renders PQ itself)");
+    }
+    int want_hdr = 0;
+    if (shown == 2 && hdr_capable_probe(vk)) {
+        static const VkFormat hdr_want[] = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32 };
+        for (size_t w = 0; w < sizeof hdr_want / sizeof *hdr_want && !want_hdr; w++)
+            for (uint32_t i = 0; i < nf; i++)
+                if (fmts[i].format == hdr_want[w] && fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) { chosen = fmts[i]; want_hdr = 1; break; }
+        if (!want_hdr) atomic_store(&g_hdr_capable, 0);   // no usable PQ format under this surface after all
+    }
+    for (size_t w = 0; !want_hdr && w < sizeof want / sizeof *want; w++) {
         VkFormat format = want[(w + (prefer_unorm ? 2 : 0)) % (sizeof want / sizeof *want)];
         for (uint32_t i = 0; i < nf; i++)
             if (fmts[i].format == format && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
@@ -924,6 +1023,8 @@ static int swap_create(NxVk *vk, int prefer_unorm) {
         }
     }
     vk->swap_dirty = 0;
+    vk->hdr_mode_applied = shown;
+    hdr_set_metadata(vk);
     NX_LOGI("swapchain: %ux%u, format %d, %u images, mode %d, present fences %s",
             extent.width, extent.height, (int)chosen.format, n, (int)mode, vk->swap_maintenance ? "enabled" : "unavailable");
     return 0;
@@ -1159,6 +1260,7 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
     if (!vk || !vk->surface || !src) return 1;
     if (!width || !height) return -1;
     VkFormat src_srgb = present_srgb_format(src_format);
+    if (hdr_shown_now() != vk->hdr_mode_applied) vk->swap_dirty = 1;   // DM_HDR mode changed since creation: recreate
     if (!vk->swapchain || vk->swap_dirty) {
         int prefer_unorm = encoded_window && src_srgb != VK_FORMAT_UNDEFINED && src_format != src_srgb;
         int result = swap_create(vk, prefer_unorm);

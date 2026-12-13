@@ -30,9 +30,6 @@ static pthread_mutex_t g_blank_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { void *p; size_t n; } g_blank[32];
 
 // Linux replacements for Metal-only helpers referenced by the shared host code.
-__attribute__((weak)) int mtl_hdr_vi(uint16_t *peak) { if (peak) *peak = 0; return 0; }
-__attribute__((weak)) int mtl_hdr_vi_answer(void) { return 0; }
-__attribute__((weak)) int mtl_hdr_requested(void) { return 0; }
 __attribute__((weak)) int mtl_gpu_done(uint64_t f, uint64_t *t1) { (void)f; if (t1) *t1 = 0; return -1; }
 __attribute__((weak)) void dm_gfx_memtrim(void) {}
 __attribute__((weak)) void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path) { (void)key; (void)a; (void)n; (void)path; }   // no post-dispatch memory hook on this backend yet

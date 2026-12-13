@@ -93,6 +93,8 @@ typedef struct {
     VkDeviceMemory expo_dump_mem;
     void *expo_dump_map;
     char expo_dump_path[600];
+    int hdr_mode_applied;   // DM_HDR mode (0/1/2) the current swapchain was created for (nx_vk.c HDR state)
+    PFN_vkSetHdrMetadataEXT hdr_set_metadata;
 } NxVk;
 
 typedef struct {
