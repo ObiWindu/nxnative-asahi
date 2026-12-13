@@ -74,6 +74,7 @@ add_library(nxnative_platform STATIC
   src/platform/linux/nx_audio_sdl.c
   src/platform/linux/nx_audio_in_sdl.c
   src/platform/linux/nx_memstat.c
+  src/platform/linux/nx_web_webkit.c
   src/platform/linux/nx_window_sdl.c
 )
 target_compile_definitions(nxnative_platform PRIVATE DM_AUDIO_INPUT_SDL=1)

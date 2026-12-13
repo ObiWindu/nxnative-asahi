@@ -45,6 +45,7 @@ void front_run(void (*guest)(void)) {
     }
     nx_vkapi_set_window(g_run_window);
     nx_vkapi_set_present_hook(dm_guest_frame_tick);
+    nx_web_prepare();   // WebKitGTK for the web applet (no-op stand-in when the libraries or display are absent)
     g_window = g_run_window;
     atomic_store(&g_guest_done, 0);
     pthread_t th;
@@ -57,7 +58,9 @@ void front_run(void (*guest)(void)) {
     // Block in the event wait (16 ms cadence keeps keyboard/gamepad state
     // fresh and feeds any modal prompt session a running applet opened).
     while (!atomic_load_explicit(&g_guest_done, memory_order_acquire) && nx_window_wait(g_run_window, 16)) {
+        nx_web_pump();
     }
+    nx_web_pump();
     if (atomic_load_explicit(&g_guest_done, memory_order_acquire)) {
         pthread_join(th, NULL);
         NX_LOGI("frontend: guest returned; shutting the host down");
@@ -111,15 +114,6 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
 void front_save_failed(int err) { NX_LOGE("save write failed: errno %d", err); }
 void front_gpu_lost(void) { NX_LOGE("GPU lost; the graphics device stopped responding"); }
 
-int front_web_open(const char *dir, const char *path, const char *callback, int hidden, const dm_web_opts *opts) {
-    (void)dir; (void)path; (void)callback; (void)hidden; (void)opts;
-    NX_LOGW("web applet: no web engine on this build");
-    return -1;
-}
-void front_web_show(void) {}
-void front_web_send(const char *msg, size_t n) { (void)msg; (void)n; }
-void front_web_close(void) {}
-void front_web_shot(const char *path) { (void)path; }
 void front_program_handoff(int index, const char *name) { NX_LOGI("program handoff: %d (%s)", index, name ? name : "?"); }
 
 // Graphics hooks used by the service layer before the NVN backend is linked.

@@ -21,6 +21,11 @@ int nx_window_ctrl_prompt(NxWindow *w, int min_players, int max_players);
 // Account picker (front_user_select): returns a user slot, FRONT_USER_CREATE, FRONT_USER_SKIP or
 // FRONT_USER_CANCEL; -1 when no session was possible (busy, nothing to offer), which the caller maps to cancel.
 int nx_window_user_select(NxWindow *w, const front_user *users, int count, int allow_create, int allow_skip);
+// Web applet (nx_web_webkit.c): prepare once on the front thread before the guest starts (0 = WebKitGTK
+// ready), available without a window check by callers, and pump each front_run loop turn.
+int nx_web_prepare(void);
+int nx_web_available(void);
+void nx_web_pump(void);
 void nx_window_size(NxWindow *w, int *width, int *height);
 void nx_window_resize(NxWindow *w, int width, int height);
 void nx_window_set_title(NxWindow *w, const char *title);
