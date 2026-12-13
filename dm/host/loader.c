@@ -944,3 +944,5 @@ void run_module_inits(void) {
         ((void (*)(void))(m->base + m->init))();
     }
 }
+
+uint8_t *dm_mod_rtld_slot(size_t *page_out) { (void)page_out; return NULL; }   // no contiguous module span on Linux: hle_exl.c falls back to mapping below the lowest module

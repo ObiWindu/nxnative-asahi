@@ -53,13 +53,10 @@
 //   DM_CHEATS_DEBUG=1       log every applied write (cheat name, where, value)
 #include "dm.h"
 #include "dm_input.h"   // dm_cheats_keys, the key mask the type-8 conditional reads
-#include <libkern/OSCacheControl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <mach/mach.h>       // vm_read_overwrite / vm_write: guest pages the game maps and unmaps while a pass runs (guest_page_read / _write)
-#include <mach/mach_vm.h>    // the alias mapping of main's pages (mach_vm_remap), below; the iPhone SDK has no mach_vm.h
-#include <mach/vm_prot.h>
-#include <dispatch/dispatch.h>   // the state files are written off the presenting thread (files_queue)
+#include "code_write.h"
+#include <fcntl.h>   // dm_code_alias_map: the writable alias of main's pages, below (Linux: main made RWX)
 #include <errno.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -172,20 +169,7 @@ static uint8_t *g_alias;       // the alias mapping of main's image (same layout
 // loader's per-page protections never change after load. Not on the iPhone: its SDK has no mach_vm.h, and its code pages
 // are the app's signed pages, which no mapping can make writable; cheats write only data there
 static void alias_setup(void) {
-    module_t *m = g_main_mod;
-    long pg = sysconf(_SC_PAGESIZE); if (pg <= 0) pg = 0x4000;   // 16 KB on Apple Silicon, a safe floor elsewhere
-    uint64_t size = ((uint64_t)m->size + (uint64_t)pg - 1) & ~((uint64_t)pg - 1);   // mach_vm_remap wants whole pages
-    mach_vm_address_t dst = 0;
-    vm_prot_t cur = 0, mx = 0;
-    kern_return_t kr = mach_vm_remap(mach_task_self(), &dst, size, 0, VM_FLAGS_ANYWHERE,
-                                     mach_task_self(), (mach_vm_address_t)(uintptr_t)m->base, FALSE,
-                                     &cur, &mx, VM_INHERIT_SHARE);
-    if (kr) { g_alias = NULL; return; }
-    // The alias's protections are independent of the original mapping's: make everything writable once. The key page
-    // stays refused by the write path; the alias is only ever used by a check-passing write
-    kr = mach_vm_protect(mach_task_self(), dst, size, 0, VM_PROT_READ | VM_PROT_WRITE);
-    if (kr) { mach_vm_deallocate(mach_task_self(), dst, size); g_alias = NULL; return; }
-    g_alias = (uint8_t *)(uintptr_t)dst;
+    g_alias = dm_code_alias_map(g_main_mod);
 }
 
 // The cheats list, the toggles and one VM pass at a time
@@ -497,9 +481,10 @@ static int where_get(uint64_t addr, uint64_t len, where_t *w) {
 
 // Copy len bytes of a WH_GUEST page out (0) or fail (-1) without faulting: the kernel's copy refuses an unmapped or
 // PROT_NONE page (KERN_INVALID_ADDRESS / KERN_PROTECTION_FAILURE) where a memcpy would take the signal
+static int guest_mem_fd(void) { static int fd = -2; if (fd == -2) fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC); return fd; }
 static int guest_page_read(uint64_t addr, void *out, uint64_t len) {
-    vm_size_t got = 0;
-    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, (vm_size_t)len, (vm_address_t)(uintptr_t)out, &got) == KERN_SUCCESS && got == len ? 0 : -1;
+    int fd = guest_mem_fd();
+    return fd >= 0 && pread(fd, out, len, (off_t)addr) == (ssize_t)len ? 0 : -1;
 }
 
 // The counterpart for a write: the write-protect dirty tracking of the graphics layer is told first (a page it holds
@@ -507,7 +492,8 @@ static int guest_page_read(uint64_t addr, void *out, uint64_t len) {
 // that is not mapped writable right now
 static int guest_page_write(uint64_t addr, const void *src, uint64_t len) {
     dm_guest_write_prepare((void *)(uintptr_t)addr, (size_t)len);
-    return vm_write(mach_task_self(), (vm_address_t)addr, (vm_offset_t)(uintptr_t)src, (mach_msg_type_number_t)len) == KERN_SUCCESS ? 0 : -1;
+    int fd = guest_mem_fd();
+    return fd >= 0 && pwrite(fd, src, len, (off_t)addr) == (ssize_t)len ? 0 : -1;
 }
 
 // Read len bytes at a guest address into a zero-extended little-endian value: 0, or -1 when the range is not readable
@@ -599,7 +585,7 @@ static void main_write_pages(uint64_t addr, uint64_t len, const void *src) {
     uint64_t off = addr - (uint64_t)(uintptr_t)g_main_mod->base; int code = off < main_rx_end();
     dm_guest_write_prepare((void *)(uintptr_t)addr, len);   // the write-protect dirty tracking must see this write coming
     memcpy(g_alias ? g_alias + (size_t)off : (uint8_t *)(uintptr_t)addr, src, len);
-    if (code) sys_icache_invalidate((void *)(uintptr_t)addr, len);   // the game's own fetches must see the new instructions
+    if (code) __builtin___clear_cache((void *)(uintptr_t)addr, (void *)(uintptr_t)(addr + len));   // the game's own fetches must see the new instructions
 }
 
 // Read len bytes at a guest address without any consequence for a cheat: 0 and the value, or -1 when unmapped (the dry run
@@ -1087,12 +1073,57 @@ static void flag_file(char *out, size_t n, const char *what) { snprintf(out, n, 
 // left them. files_drain waits for everything queued: before the engine reads <build>.enabled back (states_load) and at
 // a clean exit, so nothing is lost or read stale. The queue's blocks take no lock of this file: a drain under g_lock
 // cannot deadlock
-static dispatch_queue_t files_queue(void) {
-    static dispatch_queue_t q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("nxnative.cheats.files", DISPATCH_QUEUE_SERIAL); });
-    return q;
+// The files queue on Linux: one worker thread running submitted tasks in order; files_drain submits a barrier.
+typedef struct cheats_ftask { struct cheats_ftask *next; int kind, want, done; char *path, *build, *text; pthread_cond_t *cv; pthread_mutex_t *mu; } cheats_ftask;
+static pthread_mutex_t g_files_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_files_cv = PTHREAD_COND_INITIALIZER;
+static cheats_ftask *g_files_head, *g_files_tail;
+static void *files_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_files_mu);
+        while (!g_files_head) pthread_cond_wait(&g_files_cv, &g_files_mu);
+        cheats_ftask *t = g_files_head; g_files_head = t->next; if (!g_files_head) g_files_tail = NULL;
+        pthread_mutex_unlock(&g_files_mu);
+        if (t->kind == 0) {           // running flag
+            if (!atomic_load(&g_exiting)) {
+                if (t->want) { FILE *f = fopen(t->path, "w"); if (f) { fprintf(f, "%s\n", t->build); fclose(f); } }
+                else unlink(t->path);
+            }
+            free(t->path); free(t->build);
+        } else if (t->kind == 1) {     // enabled states
+            char tmp[1500]; snprintf(tmp, sizeof tmp, "%s.tmp", t->path);
+            FILE *f = fopen(tmp, "w");
+            if (!f) LOG("cheats: cannot write %s (errno %d)", tmp, errno);
+            else if (fputs(t->text, f) < 0 || fclose(f)) { LOG("cheats: cannot write %s (errno %d)", tmp, errno); unlink(tmp); }
+            else if (rename(tmp, t->path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, t->path, errno); unlink(tmp); }
+            free(t->text); free(t->path);
+        } else {                        // barrier
+            pthread_mutex_lock(t->mu); t->done = 1; pthread_cond_broadcast(t->cv); pthread_mutex_unlock(t->mu);
+        }
+        free(t);
+    }
 }
-static void files_drain(void) { dispatch_sync(files_queue(), ^{}); }
+static pthread_once_t g_files_once = PTHREAD_ONCE_INIT;
+static void files_queue_init(void) { pthread_t th; if (!pthread_create(&th, NULL, files_worker, NULL)) pthread_detach(th); }
+static void files_submit(cheats_ftask *t) {
+    pthread_once(&g_files_once, files_queue_init);
+    pthread_mutex_lock(&g_files_mu);
+    if (g_files_tail) g_files_tail->next = t; else g_files_head = t;
+    g_files_tail = t;
+    pthread_cond_signal(&g_files_cv);
+    pthread_mutex_unlock(&g_files_mu);
+}
+static void files_drain(void) {
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER; pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    cheats_ftask *t = calloc(1, sizeof *t); if (!t) return;
+    *t = (cheats_ftask){.kind = 2, .cv = &cv, .mu = &mu};
+    files_submit(t);
+    pthread_mutex_lock(&mu);
+    while (!t->done) pthread_cond_wait(&cv, &mu);
+    pthread_mutex_unlock(&mu);
+    pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu);
+}
 
 // The safe-mode flag: <dir>/.cheats-running-<title> exists while some cheat runs (a plain cheat on, or the masters while
 // not in safe mode, with the master switch on); a clean exit removes it (dm_cheats_exit), a crash leaves it for the next
@@ -1111,13 +1142,10 @@ static void running_update(void) {
     int want = any && atomic_load(&g_master);
     char *path = strdup(p), *build = strdup(g_build);
     if (!path || !build) { free(path); free(build); return; }
-    dispatch_async(files_queue(), ^{
-        if (!atomic_load(&g_exiting)) {
-            if (want) { FILE *f = fopen(path, "w"); if (f) { fprintf(f, "%s\n", build); fclose(f); } }
-            else unlink(path);
-        }
-        free(path); free(build);
-    });
+    { cheats_ftask *t = calloc(1, sizeof *t);
+      if (!t) { free(path); free(build); return; }
+      *t = (cheats_ftask){.kind = 0, .want = want, .path = path, .build = build};
+      files_submit(t); }
 }
 
 // Save the enabled states: one key per line, <build>.enabled in the cheats folder (masters are always on, labels never
@@ -1137,16 +1165,10 @@ static void states_save(void) {
         char k[NAME_MAX + 16]; cheat_key(c, k, sizeof k);
         o += (size_t)snprintf(text + o, cap - o, "%s\n", k);
     }
-    dispatch_async(files_queue(), ^{
-        // Written to a temporary beside it and renamed over the old file: fopen("w") truncates first, so an exit (or a
-        // crash) in the middle would leave the saved toggles empty; the rename is atomic, the old file stays until then
-        char tmp[1500]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
-        FILE *f = fopen(tmp, "w");
-        if (!f) LOG("cheats: cannot write %s (errno %d)", tmp, errno);
-        else if (fputs(text, f) < 0 || fclose(f)) { LOG("cheats: cannot write %s (errno %d)", tmp, errno); unlink(tmp); }
-        else if (rename(tmp, path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, path, errno); unlink(tmp); }
-        free(text); free(path);
-    });
+    { cheats_ftask *t = calloc(1, sizeof *t);
+      if (!t) { free(text); free(path); return; }
+      *t = (cheats_ftask){.kind = 1, .path = path, .text = text};
+      files_submit(t); }
     running_update();
 }
 
@@ -1796,7 +1818,7 @@ static void load_all(void) {
     if (g_main_mod && !g_alias) {
         alias_setup();
         if (g_alias) LOG("cheats: writable alias of main mapped");
-        else LOG("[RED] cheats: no writable alias of main (mach_vm_remap failed): cheats write data only");
+        else LOG("[RED] cheats: no writable alias of main (no writable alias): cheats write data only");
     }
     if (g_alias) changed_load();   // which text words a code write must leave alone (only where code can be written at all)
     parse_file(g_path);

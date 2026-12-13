@@ -5,7 +5,6 @@
 // Async-signal-safety: init pre-opens the descriptor and pre-formats the escaped metadata suffix once;
 // start and all end paths format into a fixed stack buffer using integer arithmetic and emit via write(2).
 #include "session_events.h"
-#include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -74,11 +73,12 @@ static void sb_json_field(sbuf *b, const char *key, const char *val) {
     sb_json_str(b, val);
 }
 
-static int info_str(CFBundleRef bundle, CFStringRef key, char *out, size_t cap) {
-    if (!bundle || !cap) return 0;
-    CFTypeRef v = CFBundleGetValueForInfoDictionaryKey(bundle, key);
-    if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return 0;
-    if (!CFStringGetCString((CFStringRef)v, out, (CFIndex)cap, kCFStringEncodingUTF8) || !out[0]) return 0;
+// Linux has no app bundle Info.plist: the metadata comes from the environment the launcher sets
+// (DM_TITLE_ID / DM_VERSION / DM_COMMIT), then the caller's fallback title id and the compiled DMSH_CHAIN.
+static int info_env(const char *env, char *out, size_t cap) {
+    const char *v = getenv(env);
+    if (!v || !*v || !cap) return 0;
+    snprintf(out, cap, "%s", v);
     return 1;
 }
 
@@ -149,12 +149,12 @@ void dm_session_events_init(const char *base_dir, const char *fallback_title_id,
         }
     }
     char title_id[64] = "", version[64] = "", commit[64] = "", chain[64] = "";
-    CFBundleRef bundle = CFBundleGetMainBundle();
-    if (!info_str(bundle, CFSTR("DMTitleID"), title_id, sizeof title_id) && fallback_title_id && *fallback_title_id)
+    if (!info_env("DM_TITLE_ID", title_id, sizeof title_id) && fallback_title_id && *fallback_title_id)
         snprintf(title_id, sizeof title_id, "%s", fallback_title_id);
-    info_str(bundle, CFSTR("CFBundleShortVersionString"), version, sizeof version);
-    info_str(bundle, CFSTR("DMCommit"), commit, sizeof commit);
-    info_str(bundle, CFSTR("DMChain"), chain, sizeof chain);
+    info_env("DM_VERSION", version, sizeof version);
+    info_env("DM_COMMIT", commit, sizeof commit);
+#include "dmsh_chain.h"
+    snprintf(chain, sizeof chain, "%s", DMSH_CHAIN);
     sbuf m = { g_meta, 0, sizeof g_meta };
     sb_json_field(&m, "title_id", title_id);
     sb_json_field(&m, "version", version);

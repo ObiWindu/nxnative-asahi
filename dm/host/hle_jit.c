@@ -9,7 +9,12 @@
 #include "hle.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/mman.h>
-#include <libkern/OSCacheControl.h>
+#ifndef MAP_JIT
+#define MAP_JIT 0   // Linux: the code memory is a plain RWX anonymous mapping; no per-thread write-protect toggle
+#endif
+#ifndef pthread_jit_write_protect_np
+#define pthread_jit_write_protect_np(on) ((void)(on))
+#endif
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -342,7 +347,7 @@ HLE_FORCE_DIRECT("_ZN2nn3jit12GenerateCodeEPNS0_9CodeRangeES2_NS0_9JitHandleEmPK
     pthread_jit_write_protect_np(1);
     if (!w && !ret && o0.size) {
         if (!range_ok(&o0, e->rx_size)) die("jit::GenerateCode: the plugin returned code range %#llx + %#llx beyond the code memory", (unsigned long long)o0.offset, (unsigned long long)o0.size);
-        sys_icache_invalidate((void *)(e->rx + o0.offset), o0.size);
+        __builtin___clear_cache((void *)(e->rx + o0.offset), (void *)(e->rx + o0.offset + o0.size));
     }
     uint64_t dt = now_ns() - t0; unsigned c = cmd < 8 ? (unsigned)cmd : 0;
     uint64_t k = ++e->ncalls[c]; e->nbytes[c] += o0.size; e->ns[c] += dt;

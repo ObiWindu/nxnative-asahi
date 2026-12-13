@@ -23,7 +23,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/event.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -246,9 +246,16 @@ static size_t net_fanout_peers(uint32_t *out, size_t capacity) {
 }
 unsigned dm_net_lan_peer_interface(uint32_t network_order_addr) { return net_peer_interface(network_order_addr); }
 size_t dm_net_lan_peer_addresses(uint32_t *out, size_t capacity) { return net_peer_addresses(out, capacity); }
+static int net_bind_if(int fd, unsigned index) {   // IP_BOUND_IF on Darwin: SO_BINDTODEVICE on Linux
+    if (!index) return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 1) < 0 ? errno : 0;
+    char name[IFNAMSIZ];
+    if (!if_indextoname(index, name)) return errno;
+    return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, strlen(name) + 1) < 0 ? errno : 0;
+}
 static int net_set_scope(int fd, net_slot *s, unsigned index) {
     if (s->scope == index) return 0;
-    if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) return errno;
+    int e = net_bind_if(fd, index);
+    if (e) return e;
     s->scope = index;
     return 0;
 }
@@ -261,13 +268,12 @@ static int net_native_onlink(const net_slot *s) { return s->scope && net_peer_in
 
 // The native descriptor is always non-blocking: guest blocking calls wait here, in slices, with the guest core released (dm_thread_native_wait), as main's offline waits do.
 // Every socket gets SO_NOSIGPIPE: Darwin has no MSG_NOSIGNAL, and a send to a peer that closed would otherwise raise SIGPIPE and end the process instead of returning EPIPE.
-// In LAN mode, IP_TTL=1 caps egress to a single hop and IP_RECVPKTINFO delivers each UDP datagram's arrival interface for admission.
+// In LAN mode, IP_TTL=1 caps egress to a single hop and IP_PKTINFO delivers each UDP datagram's arrival interface for admission.
 static int net_register_slot(int fd, net_slot s) {
     int one = 1, lan = dm_net_lan_isolated();
     if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0 ||
         (lan && s.type != NET_EVENT && setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof one) < 0) ||
-        (lan && s.type == 2 && setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &one, sizeof one) < 0)) {
+        (lan && s.type == 2 && setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof one) < 0)) {
         int e = errno; close(fd); return net_error(net_errno(e));
     }
     dm_host_mutex_lock(&g_net_lock);
@@ -321,7 +327,7 @@ static int net_addr_in(const void *p, unsigned n, struct sockaddr_in *out) {
     if (a.family != 2) return net_error(97);   // EAFNOSUPPORT
     // The length byte inside the sockaddr is not validated, as Horizon's bsd service (FreeBSD's bind/connect) takes the caller's length argument and ignores sa_len:
     // Portal 2's engine binds a sockaddr_in whose sin_len is an uninitialized stack byte (0x80 on the run that crashed), which real hardware accepts
-    memset(out, 0, sizeof *out); out->sin_len = sizeof *out; out->sin_family = AF_INET;
+    memset(out, 0, sizeof *out); out->sin_family = AF_INET;
     out->sin_port = a.port; out->sin_addr.s_addr = a.address; return 0;
 }
 // Copies at most the caller's capacity and returns the full length, as BSD does for a short buffer
@@ -403,15 +409,15 @@ static int net_connect_lan_locked(int fd, net_slot *s, const struct sockaddr_in 
     if (s->bound_addr && (!local_scope || (index && local_scope != index))) return EADDRNOTAVAIL;
     if (s->connection == NET_NATIVE_PEER) {
         if (s->type == 1) {
-            struct tcp_connection_info info;
-            socklen_t n = sizeof info;
-            if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &n) < 0) return errno;
-            enum { NET_TCPS_CLOSED = 0, NET_TCPS_SYN_SENT = 2, NET_TCPS_SYN_RECEIVED = 3 };
-            if (info.tcpi_state == NET_TCPS_SYN_SENT || info.tcpi_state == NET_TCPS_SYN_RECEIVED) return EALREADY;
-            if (info.tcpi_state != NET_TCPS_CLOSED) return EISCONN;
+            struct tcp_info info; socklen_t n = sizeof info;
+            if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &n) < 0) return errno;
+            enum { NET_TCP_ESTABLISHED = 1, NET_TCP_SYN_SENT = 2, NET_TCP_SYN_RECV = 3 };
+            if (info.tcpi_state == NET_TCP_SYN_SENT || info.tcpi_state == NET_TCP_SYN_RECV) return EALREADY;
+            if (info.tcpi_state != NET_TCP_ESTABLISHED) return EISCONN;
         } else {
-            // AF_UNSPEC cannot disconnect IPv4 on Darwin. disconnectx keeps the port and clears the source.
-            if (disconnectx(fd, SAE_ASSOCID_ANY, SAE_CONNID_ANY) < 0) return errno;
+            // Disconnect a UDP peer: Linux connect(fd, AF_UNSPEC) is unsupported for UDP with SO_BINDTODEVICE? It works for UDP: use it.
+            struct sockaddr un = {.sa_family = AF_UNSPEC};
+            if (connect(fd, &un, sizeof un) < 0) return errno;
         }
         s->connection = NET_UNCONNECTED;
     }
@@ -436,7 +442,7 @@ static int net_connect_lan_locked(int fd, net_slot *s, const struct sockaddr_in 
     s->conn_addr = dest;
     s->conn_port = a->sin_port;
     if (s->type == 2 && s->bound_addr && net_source(fd) != s->bound_addr) {
-        if (!disconnectx(fd, SAE_ASSOCID_ANY, SAE_CONNID_ANY)) s->connection = NET_UNCONNECTED;
+        { struct sockaddr un = {.sa_family = AF_UNSPEC}; if (!connect(fd, &un, sizeof un)) s->connection = NET_UNCONNECTED; }
         return EADDRNOTAVAIL;
     }
     return err;
@@ -547,7 +553,7 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
         int fd = accept(r.fd, (struct sockaddr *)&a, &n), err = errno;
         if (fd >= 0) {
             unsigned index = n == sizeof a && a.sin_family == AF_INET ? net_inbound_interface(fd, a.sin_addr.s_addr) : 0;
-            if (!index || setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) { close(fd); continue; }
+            if (!index || net_bind_if(fd, index)) { close(fd); continue; }
             child.scope = index; child.conn_addr = a.sin_addr.s_addr; child.conn_port = a.sin_port;
             result = net_register_slot(fd, child);
             if (result >= 0) net_addr_out(addr, len, &a);
@@ -737,7 +743,7 @@ static ssize_t net_udp_output(int fd, const net_slot *s, const void *buf, size_t
     cmsg->cmsg_level = IPPROTO_IP; cmsg->cmsg_type = IP_PKTINFO;
     struct in_pktinfo info = {.ipi_ifindex = s->bound_addr ? 0 : index, .ipi_spec_dst.s_addr = s->bound_addr};
     memcpy(CMSG_DATA(cmsg), &info, sizeof info);
-    return sendmsg(fd, &msg, flags);
+    return sendmsg(fd, &msg, flags | MSG_NOSIGNAL);
 }
 static int net_bcast_tolerable(int e) {
     return e == EACCES || e == EPERM || e == EHOSTUNREACH || e == ENETUNREACH || e == EADDRNOTAVAIL || e == ENETDOWN || e == EHOSTDOWN || e == ENOPROTOOPT;
@@ -750,14 +756,14 @@ static ssize_t net_fanout(int fd, const net_slot *s, const void *buf, size_t len
     int sent = 0, err = 0;
     unsigned real_if = s->bound_addr ? s->scope : bcast_if;
     if (real_if && !net_loopback(s->bound_addr) && (bcast_addr == INADDR_BROADCAST || !s->bound_addr || bcast_if == s->scope)) {
-        struct sockaddr_in ba = {.sin_len = sizeof ba, .sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = bcast_addr};
+        struct sockaddr_in ba = {.sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = bcast_addr};
         if (net_udp_output(fd, s, buf, len, flags, &ba, real_if) >= 0) sent = 1;
         else if (!net_bcast_tolerable(errno)) err = errno;
     }
     for (size_t i = 0; i < n; i++) {
         unsigned index = net_peer_interface(peers[i]);
         if (!index || (s->bound_addr && index != s->scope)) continue;
-        struct sockaddr_in pa = {.sin_len = sizeof pa, .sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = peers[i]};
+        struct sockaddr_in pa = {.sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = peers[i]};
         if (net_udp_output(fd, s, buf, len, flags, &pa, index) >= 0) sent = 1;
         else err = errno;
     }
@@ -770,11 +776,11 @@ static ssize_t net_send_lan_locked(int fd, const net_slot *s, const void *buf, s
     if (s->connection == NET_NATIVE_PEER) {
         if (a) { errno = EISCONN; return -1; }
         if (!net_native_onlink(s)) { errno = ENETUNREACH; return -1; }
-        return send(fd, buf, len, flags);
+        return send(fd, buf, len, flags | MSG_NOSIGNAL);
     }
     if (s->type == 1) {
         if (a) { errno = ENOTCONN; return -1; }
-        return send(fd, buf, len, flags);
+        return send(fd, buf, len, flags | MSG_NOSIGNAL);
     }
     if (!a) {
         if (s->connection == NET_BROADCAST_PEER) return net_fanout(fd, s, buf, len, flags, s->conn_addr, s->conn_port, bcast_if, peers, npeers);
@@ -802,7 +808,7 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
     if (!dm_net_lan_isolated()) {
         long result;
         for (;;) {
-            result = addr ? sendto(r.fd, buf, len, hostflags, (struct sockaddr *)&a, sizeof a) : send(r.fd, buf, len, hostflags); int err = errno;
+            result = addr ? sendto(r.fd, buf, len, hostflags | MSG_NOSIGNAL, (struct sockaddr *)&a, sizeof a) : send(r.fd, buf, len, hostflags | MSG_NOSIGNAL); int err = errno;
             if (result >= 0) break;
             if (err != EAGAIN || r.nonblock || (flags & NX_MSG_DONTWAIT)) { result = net_error(net_errno(err)); break; }
             int w = net_wait(&r, POLLOUT, r.send_ms, start);
@@ -851,7 +857,7 @@ static int net_option(int level, int option, int *hostlevel, int *hostoption, un
             case 16: *hostoption = SO_DONTROUTE; break; case 32: *hostoption = SO_BROADCAST; break;
             case 128: *hostoption = SO_LINGER; *size = sizeof(struct linger); break;
             case 256: *hostoption = SO_OOBINLINE; break; case 512: *hostoption = SO_REUSEPORT; break;
-            case 0x800: *hostoption = SO_NOSIGPIPE; break;
+            case 0x800: *hostoption = -1; break;   // guest SO_NOSIGPIPE: Linux sends always carry MSG_NOSIGNAL below, so setting it is a no-op success
             case 0x1001: *hostoption = SO_SNDBUF; break; case 0x1002: *hostoption = SO_RCVBUF; break;
             case 0x1003: *hostoption = SO_SNDLOWAT; break; case 0x1004: *hostoption = SO_RCVLOWAT; break;
             case 0x1007: *hostoption = SO_ERROR; break; case 0x1008: *hostoption = SO_TYPE; break;
@@ -937,7 +943,7 @@ int dm_net_sockopt(int guest, int level, int option, void *value, unsigned *len,
         // Always keep SO_NOSIGPIPE on in the kernel: a guest that clears it gets EPIPE as Horizon gives, not a process-ending SIGPIPE.
         // SO_BROADCAST is applied to the real socket too (so macOS can transmit real IPv4 broadcasts), tolerating refusal on unentitled iOS in LAN mode.
         int one = 1; void *hostvalue = level == 0xffff && option == 0x800 ? &one : value;
-        result = set ? setsockopt(r.fd, hl, ho, hostvalue, n) : getsockopt(r.fd, hl, ho, value, &n);
+        result = (set && ho == -1) ? 0 : set ? setsockopt(r.fd, hl, ho, hostvalue, n) : getsockopt(r.fd, hl, ho, value, &n);
         err = errno;
         if (set && hl == SOL_SOCKET && ho == SO_BROADCAST) {
             if (result >= 0 || (lan && net_bcast_tolerable(err))) {
@@ -974,7 +980,7 @@ static int16_t net_poll_revents(short h) {
     return e;
 }
 // Urgent data (guest POLLPRI / POLLRDBAND) is not asked of Darwin's poll: Darwin poll never reports TCP urgent data and reports both bits at every EOF (TCP and UDP alike).
-// A stream asking for them is watched on a kqueue instead (EVFILT_EXCEPT with NOTE_OOB), whose fd is the host poll's last entry so an arrival ends the wait.
+// A stream asking for them is watched on an epoll instead (EPOLLPRI for TCP urgent data), whose fd is the host poll's last entry so an arrival ends the wait.
 int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
     if (count > DM_NET_FD_END) return net_error(22);
     if (count && !fds) return net_error(14);
@@ -993,9 +999,9 @@ int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
         host[i].fd = refs[i].fd; host[i].events = asked & ~(POLLPRI | POLLRDBAND);
         if (refs[i].type != 1 || !(asked & (POLLPRI | POLLRDBAND))) continue;
         urgent[i] = asked & (POLLPRI | POLLRDBAND);
-        if (kq < 0 && (kq = host[count].fd = kqueue()) < 0) { result = net_error(net_errno(errno)); goto out; }
-        struct kevent watch; EV_SET(&watch, refs[i].fd, EVFILT_EXCEPT, EV_ADD | EV_CLEAR, NOTE_OOB, 0, (void *)(uintptr_t)i);
-        if (kevent(kq, &watch, 1, NULL, 0, NULL) < 0) { result = net_error(net_errno(errno)); goto out; }
+        if (kq < 0 && (kq = host[count].fd = epoll_create1(EPOLL_CLOEXEC)) < 0) { result = net_error(net_errno(errno)); goto out; }
+        struct epoll_event watch = {.events = EPOLLPRI, .data.u64 = i};
+        if (epoll_ctl(kq, EPOLL_CTL_ADD, refs[i].fd, &watch) < 0) { result = net_error(net_errno(errno)); goto out; }
         host[count].events = POLLIN;
     }
     nfds_t nfds = kq >= 0 ? (nfds_t)cap : (nfds_t)count;
@@ -1007,12 +1013,11 @@ int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
         if (ready < 0 && err == EINTR) continue;
         if (ready < 0) { result = net_error(net_errno(err)); break; }
         if (kq >= 0 && host[count].revents) {
-            struct kevent got[16]; const struct timespec now = {0, 0}; int n;
-            while ((n = kevent(kq, NULL, 0, got, 16, &now)) > 0)
+            struct epoll_event got[16]; int n;
+            while ((n = epoll_wait(kq, got, 16, 0)) > 0)
                 for (int k = 0; k < n; k++) {
-                    if (got[k].flags & (EV_EOF | EV_ERROR)) continue;
-                    if (got[k].fflags & NOTE_OOB) {
-                        uintptr_t idx = (uintptr_t)got[k].udata;
+                    if (got[k].events & EPOLLPRI) {
+                        uint64_t idx = got[k].data.u64;
                         if (idx < count) host[idx].revents |= urgent[idx];
                     }
                 }
@@ -1050,7 +1055,7 @@ int dm_net_is_event(int guest) {
 int dm_net_eventfd(uint64_t initial, int flags) {
     int pair[2], one = 1;
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) return net_error(net_errno(errno));
-    if (fcntl(pair[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0 || setsockopt(pair[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0) {
+    if (fcntl(pair[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0) {
         int e = errno; close(pair[0]); close(pair[1]); return net_error(net_errno(e));
     }
     if (initial) (void)send(pair[1], "", 1, MSG_DONTWAIT);   // signal before publishing the slot so no concurrent reader/closer sees half-initialized state
@@ -1106,7 +1111,7 @@ static uint64_t g_ip_at; static int g_ip_found = -1; static uint32_t g_ip_addres
 // takes it; connect sends nothing) has the route's source as its own address. 0 when there is no IPv4 route
 static uint32_t net_route_source(void) {
     int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 0;
-    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(9)}, me = {0}; socklen_t n = sizeof me; uint32_t a = 0;
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)}, me = {0}; socklen_t n = sizeof me; uint32_t a = 0;
     to.sin_addr.s_addr = htonl(0xc0000201);
     if (!connect(s, (struct sockaddr *)&to, sizeof to) && !getsockname(s, (struct sockaddr *)&me, &n) && me.sin_family == AF_INET) a = me.sin_addr.s_addr;
     close(s); return a;

@@ -2,8 +2,8 @@
 // Register convention during translated execution:
 //   w0..w12  = guest r0..r12          w13 = guest sp        w14 = guest lr
 //   x15..x17 = scratch                x18 = Apple reserved  x19 = arm32_ctx_t *
-//   x20      = g_arm32_mod_dir        w21 = CPSR Q/GE       x25..x26 = scratch
-//   x27      = _arm32_dispatch_indirect                     x28 = g_guest32_base (4 GiB window)
+//   x20      = garm32_mod_dir        w21 = CPSR Q/GE       x25..x26 = scratch
+//   x27      = arm32_dispatch_indirect                     x28 = g_guest32_base (4 GiB window)
 //   v0..v15  = guest q0..q15          v16..v31 = scratch    NZCV = guest CPSR N,Z,C,V
 #define __ASSEMBLER__ 1
 #include "arm32.h"
@@ -52,9 +52,9 @@
 
     .text
     .p2align 4
-    .globl _arm32_enter
+    .globl arm32_enter
 // void arm32_enter(arm32_ctx_t *ctx, uint32_t entry_pc)
-_arm32_enter:
+arm32_enter:
     stp x29, x30, [sp, #-176]!
     mov x29, sp
     stp x19, x20, [sp, #16]
@@ -77,16 +77,16 @@ _arm32_enter:
 
     ldr x20, [x19, #ARM32_CTX_MOD_DIR_OFF]
     ldr x28, [x19, #ARM32_CTX_GBASE_OFF]
-    adrp x27, _arm32_dispatch_indirect@PAGE
-    add x27, x27, _arm32_dispatch_indirect@PAGEOFF
+    adrp x27, arm32_dispatch_indirect
+    add x27, x27, :lo12:arm32_dispatch_indirect
 
     LOAD_GUEST
-    b _arm32_dispatch_indirect
+    b arm32_dispatch_indirect
 
     .p2align 4
-    .globl _arm32_dispatch_indirect
+    .globl arm32_dispatch_indirect
 // Input: w17 = target 32-bit guest PC. Preserves NZCV across normal indirect jumps.
-_arm32_dispatch_indirect:
+arm32_dispatch_indirect:
     mrs x25, nzcv
     mov w15, #0xFFFC
     movk w15, #0x08FF, lsl #16         // ARM32_RETURN_SENTINEL = 0x08FFFFFC
@@ -95,7 +95,7 @@ _arm32_dispatch_indirect:
 
     lsr w15, w17, #20
     cmp w15, #0x080                    // [0x08000000, 0x08100000) = HLE32 trampoline range
-    b.eq _arm32_hle_trampoline
+    b.eq arm32_hle_trampoline
 
     tst w17, #3                        // ARM32 requires 4-byte aligned target (bit 0 = Thumb)
     b.ne .Lbad_target
@@ -138,31 +138,31 @@ _arm32_dispatch_indirect:
     str w25, [x19, #ARM32_CTX_NZCV_OFF]
     str w17, [x19, #(ARM32_CTX_R_OFF + 60)]
     mov x0, x19
-    bl _arm32_bad_target
+    bl arm32_bad_target
     // Should not return; if it does, retry dispatch with ctx->r[15]
     LOAD_GUEST
     ldr w17, [x19, #(ARM32_CTX_R_OFF + 60)]
-    b _arm32_dispatch_indirect
+    b arm32_dispatch_indirect
 
     .p2align 4
-    .globl _arm32_hle_trampoline
-// Entered from _arm32_dispatch_indirect with w17 in [ARM32_HLE_BASE, ARM32_HLE_END), x25 = nzcv
-_arm32_hle_trampoline:
+    .globl arm32_hle_trampoline
+// Entered from arm32_dispatch_indirect with w17 in [ARM32_HLE_BASE, ARM32_HLE_END), x25 = nzcv
+arm32_hle_trampoline:
     SAVE_GUEST
     str w25, [x19, #ARM32_CTX_NZCV_OFF]
     str w17, [x19, #(ARM32_CTX_R_OFF + 60)]
     and w0, w17, #0xFFFFF
     lsr w0, w0, #2                     // slot index
     mov x1, x19
-    bl _arm32_hle_dispatch
+    bl arm32_hle_dispatch
     LOAD_GUEST
     mov w17, w14                       // return to guest LR
-    b _arm32_dispatch_indirect
+    b arm32_dispatch_indirect
 
     .p2align 4
-    .globl _arm32_svc_trampoline
+    .globl arm32_svc_trampoline
 // Called via blr from translated SVC #imm: w17 = imm, w15 = guest_pc
-_arm32_svc_trampoline:
+arm32_svc_trampoline:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     mrs x25, nzcv
@@ -171,15 +171,15 @@ _arm32_svc_trampoline:
     str w15, [x19, #(ARM32_CTX_R_OFF + 60)]
     mov w0, w17
     mov x1, x19
-    bl _arm32_svc_dispatch
+    bl arm32_svc_dispatch
     LOAD_GUEST
     ldp x29, x30, [sp], #16
     ret
 
     .p2align 4
-    .globl _arm32_fallback_trampoline
+    .globl arm32_fallback_trampoline
 // Called via blr from translated code: w15 = guest_pc, w17 = raw ARM32 word
-_arm32_fallback_trampoline:
+arm32_fallback_trampoline:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     mrs x25, nzcv
@@ -189,25 +189,25 @@ _arm32_fallback_trampoline:
     mov w0, w15
     mov w1, w17
     mov x2, x19
-    bl _arm32_fallback_insn
+    bl arm32_fallback_insn
     mov w26, w0                        // 0 = continue to next insn, non-zero = branch target PC
     LOAD_GUEST
     ldp x29, x30, [sp], #16
     cbz w26, 1f
     mov w17, w26
-    b _arm32_dispatch_indirect
+    b arm32_dispatch_indirect
 1:  ret
 
     .p2align 4
-    .globl _arm32_cntpct_trampoline
+    .globl arm32_cntpct_trampoline
 // Called via blr from MRRC p15, {0,1}, Rt, Rt2, c14: returns low 32 bits in w15, high 32 bits in w16
-_arm32_cntpct_trampoline:
+arm32_cntpct_trampoline:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     mrs x25, nzcv
     SAVE_GUEST
     str w25, [x19, #ARM32_CTX_NZCV_OFF]
-    bl _arm32_read_cntpct
+    bl arm32_read_cntpct
     mov x26, x0
     LOAD_GUEST
     mov w15, w26

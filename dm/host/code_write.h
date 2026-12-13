@@ -11,22 +11,23 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
-#if !TARGET_OS_IPHONE
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_prot.h>
+#else
+#include <sys/mman.h>
 #endif
 
 // Map a second, writable alias of module m's image (same physical pages, copy=FALSE). Returns NULL on iOS (signed
 // code pages cannot be made writable) or if the remap fails.
+// Linux: there is no remap alias for a private file mapping, so the module itself is made writable (read+write+exec,
+// so running cores never fault) and dm_code_alias_unmap restores read+exec. Callers must not munmap the result.
 static uint8_t *dm_code_alias_map(const module_t *m) {
-#if TARGET_OS_IPHONE
-    (void)m;
-    return NULL;
-#else
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     if (!m || !m->base || !m->size) return NULL;
     long pg = sysconf(_SC_PAGESIZE);
-    if (pg <= 0) pg = 0x4000;   // 16 KB on Apple Silicon, a safe floor elsewhere
+    if (pg <= 0) pg = 0x4000;
     uint64_t size = ((uint64_t)m->size + (uint64_t)pg - 1) & ~((uint64_t)pg - 1);
     mach_vm_address_t dst = 0;
     vm_prot_t cur = 0, mx = 0;
@@ -37,6 +38,29 @@ static uint8_t *dm_code_alias_map(const module_t *m) {
     kr = mach_vm_protect(mach_task_self(), dst, size, 0, VM_PROT_READ | VM_PROT_WRITE);
     if (kr) { mach_vm_deallocate(mach_task_self(), dst, size); return NULL; }
     return (uint8_t *)(uintptr_t)dst;
+#elif TARGET_OS_IPHONE
+    (void)m;
+    return NULL;
+#else
+    if (!m || !m->base || !m->size) return NULL;
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) pg = 0x1000;
+    size_t size = (size_t)(((uint64_t)m->size + (uint64_t)pg - 1) & ~((uint64_t)pg - 1));
+    if (mprotect(m->base, size, PROT_READ | PROT_WRITE | PROT_EXEC)) return NULL;
+    return m->base;
+#endif
+}
+
+// Release an alias from dm_code_alias_map (Linux: restore the module's read+exec protection; the mapping itself stays).
+static void dm_code_alias_unmap(uint8_t *alias, uint64_t size) {
+    if (!alias || !size) return;
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)alias, (mach_vm_size_t)size);
+#elif !TARGET_OS_IPHONE
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) pg = 0x1000;
+    size_t sz = (size_t)((size + (uint64_t)pg - 1) & ~((uint64_t)pg - 1));
+    mprotect(alias, sz, PROT_READ | PROT_EXEC);
 #endif
 }
 

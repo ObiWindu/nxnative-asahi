@@ -6,6 +6,7 @@
 #include "platform/linux/nx_window.h"
 #include "graphics/vkapi/vk_api.h"
 #include "dm.h"
+#include "session_events.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -26,6 +27,10 @@ static void *guest_thread(void *arg) {
 }
 
 void front_run(void (*guest)(void)) {
+    { const char *base = getenv("DM_ROOT"); const char *title = getenv("DM_TITLE_ID");
+      if (!title) title = getenv("DM_GAME");
+      dm_session_events_init(base && *base ? base : ".", title, 1);
+      dm_session_events_start(); }
     /* The Vulkan interception layer needs the surface before the guest creates
        its VI surface. A desktop session gets a real SDL3 window; a headless
        session (SSH, tests) runs the guest on the calling thread. */

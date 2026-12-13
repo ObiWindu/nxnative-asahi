@@ -29,6 +29,7 @@ struct mavc {
     int nq, eof;
     int rgba;                 // pictures as 4-byte RGBA (native texture mode) instead of NV12
     int bt709;                // the last picture's colour matrix
+    uint8_t *picbuf; size_t piccap;   // mavc_take_picture's held NV12 picture (valid until the next take)
     int red;                  // one red line per decoder for an unsupported picture
 };
 
@@ -44,7 +45,8 @@ static void ps_annexb(mavc *a, const uint8_t *sps, int sn, const uint8_t *pps, i
     a->extradata = e; a->extradata_n = (int)o; a->dirty = 1;
 }
 
-mavc *mavc_new(void) {
+mavc *mavc_new(struct movie_vt_control *control) {
+    (void)control;   // Linux: synchronous libavcodec, no lifecycle wait to cancel
     mavc *a = calloc(1, sizeof *a);
     if (!a) die("movie: AVC decoder allocation failed");
     a->codec = avcodec_find_decoder(AV_CODEC_ID_H264);
@@ -56,6 +58,7 @@ void mavc_free(mavc *a) {
     if (!a) return;
     mavc_drop(a);
     if (a->ctx) avcodec_free_context(&a->ctx);
+    free(a->picbuf);
     free(a->extradata);
     free(a);
 }
@@ -286,6 +289,35 @@ int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
     if (pts_us) *pts_us = pts;
     return 1;
 }
+
+// The next picture as NV12 planes over a held buffer (the upstream interface: valid until the next take/drop/free).
+int mavc_take_picture(mavc *a, int flush, mavc_picture *out) {
+    if (!a || !a->ctx || !out || a->rgba) return 0;
+    if (flush && a->nq == 0 && !a->eof) {
+        avcodec_send_packet(a->ctx, NULL);
+        a->eof = 1;
+        avc_receive(a);
+    }
+    if (a->nq == 0) return 0;
+    AVFrame *f = a->q[0].f;
+    int64_t pts = a->q[0].pts;
+    int w = f->width, h = f->height;
+    size_t need = (size_t)w * (size_t)h * 3 / 2;
+    if (a->piccap < need) { uint8_t *nb = realloc(a->picbuf, need); if (!nb) return 0; a->picbuf = nb; a->piccap = need; }
+    int ok = w > 0 && h > 0 && to_nv12(f, a->picbuf, w, h);
+    int matrix = f->colorspace == AVCOL_SPC_BT709 ? 2 : f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL ? 5 : h >= 720 ? 2 : 1;
+    av_frame_free(&a->q[0].f);
+    memmove(&a->q[0], &a->q[1], sizeof a->q[0] * (size_t)(a->nq - 1));
+    a->nq--;
+    if (!ok) {
+        if (!a->red++) LOG("[RED] movie: H.264 picture format %d is not converted", f->format);
+        return 0;
+    }
+    *out = (mavc_picture){a->picbuf, a->picbuf + (size_t)w * h, (size_t)w, (size_t)w, w, h, matrix, pts};
+    return 1;
+}
+
+int mavc_ready(const mavc *a) { return a && a->nq > 0; }
 
 // ---------- AAC ----------
 struct maac {

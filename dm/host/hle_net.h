@@ -20,6 +20,7 @@ int dm_sk_select(int nfds, uint64_t *read, uint64_t *write, uint64_t *except, co
 int dm_sk_listen(int fd, int backlog);   // offline: -1, ENETDOWN
 int dm_sk_accept(int fd, void *addr, unsigned *size);   // offline: -1, ENETDOWN
 int dm_sk_errno(void);
+int dm_net_enabled(void);   // network mode on (DM_NETWORK, hle_net_backend.c)
 void dm_sk_set_errno(int error);   // the transport in hle_net_backend.c reports through the same per-thread value
 // nifm: offline these fail at once and open nothing; network mode reports the host interface
 void dm_nifm_set_local_mode(int on);

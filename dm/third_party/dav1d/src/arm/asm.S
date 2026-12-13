@@ -256,7 +256,7 @@ DISABLE_SVE2
 #define PASTE(a,b) a ## b
 #define CONCAT(a,b) PASTE(a,b)
 
-#ifdef PREFIX
+#if defined(PREFIX) && PREFIX
 #define EXTERN CONCAT(_,PRIVATE_PREFIX)
 #else
 #define EXTERN PRIVATE_PREFIX

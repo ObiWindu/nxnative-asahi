@@ -4,9 +4,26 @@
 #include <dlfcn.h>
 #include <sys/ucontext.h>
 #include <sys/mman.h>
-#include <libkern/OSCacheControl.h>
-#include <mach/mach.h>
-#include <mach/mach_vm.h>   // the write watch (DM_PROBE_WATCH): iOS's SDK has no mach_vm.h
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <sys/uio.h>
+#include <sys/syscall.h>
+struct probe_pt_regs { uint64_t regs[31]; uint64_t sp, pc, pstate; };   // NT_PRSTATUS layout (asm/ptrace.h user_pt_regs)
+
+typedef uint64_t vm_size_t;
+typedef uint64_t vm_address_t;
+static int probe_vm_read(uint64_t addr, void *dst, size_t len, size_t *got) {
+    static int fd = -2;
+    if (fd == -2) fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = pread(fd, dst, len, (off_t)addr);
+    if (got) *got = n > 0 ? (size_t)n : 0;
+    return n == (ssize_t)len ? 0 : -1;
+}
+#define vm_read_overwrite(task, addr, len, dst, gotp) probe_vm_read((uint64_t)(uintptr_t)(addr), (void *)(uintptr_t)(dst), (size_t)(len), (size_t *)(gotp))
+#define mach_task_self() 0
 #include <pthread.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -104,36 +121,36 @@ static void probe_dump_once(void) {
     LOG("probe dump %s+%s length %s → %s", mod, o, n, f ? f : def);
 }
 static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the SIGTRAP branch of crash.c
-    uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    uint64_t pc = uc->uc_mcontext.pc;
     for (int i = 0; i < g_nprobe; i++) if (g_probe[i].at == pc) {
-        if (g_probe[i].fn) { g_probe[i].hits++; g_probe[i].fn(uc); uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
+        if (g_probe[i].fn) { g_probe[i].hits++; g_probe[i].fn(uc); uc->uc_mcontext.pc = (uint64_t)g_probe[i].slot; return 1; }
         uint64_t frame = dm_guest_frame();
-        if (g_probe_every && frame >= g_probe_frame_first && frame <= g_probe_frame_last && ++g_probe[i].seen % g_probe_every) { uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
+        if (g_probe_every && frame >= g_probe_frame_first && frame <= g_probe_frame_last && ++g_probe[i].seen % g_probe_every) { uc->uc_mcontext.pc = (uint64_t)g_probe[i].slot; return 1; }
         if (frame < g_probe_frame_first || frame > g_probe_frame_last || (g_probe_limit && g_probe[i].hits >= g_probe_limit)) {
-            uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1;
+            uc->uc_mcontext.pc = (uint64_t)g_probe[i].slot; return 1;
         }
         if (g_probe[i].freg >= 0) {   // ?xN=value / ?[xN+offset]=value: pass through silently when it does not match
-            uint64_t v = uc->uc_mcontext->__ss.__x[g_probe[i].freg]; vm_size_t g = 0;
+            uint64_t v = uc->uc_mcontext.regs[g_probe[i].freg]; vm_size_t g = 0;
             if (g_probe[i].foff >= 0 && vm_read_overwrite(mach_task_self(), v + g_probe[i].foff, 8, (vm_address_t)&v, &g)) v = ~g_probe[i].fval;
-            if (v != g_probe[i].fval) { uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
+            if (v != g_probe[i].fval) { uc->uc_mcontext.pc = (uint64_t)g_probe[i].slot; return 1; }
         }
         if (g_probe[i].hreg >= 0 && g_hw.want) {   // !xN with DM_PROBE_HEAPNAME: report only hits on heaps of that name
-            char nm[128]; probe_heapname(uc->uc_mcontext->__ss.__x[g_probe[i].hreg], nm, sizeof nm);
-            if (!strstr(nm, g_hw.want)) { uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
+            char nm[128]; probe_heapname(uc->uc_mcontext.regs[g_probe[i].hreg], nm, sizeof nm);
+            if (!strstr(nm, g_hw.want)) { uc->uc_mcontext.pc = (uint64_t)g_probe[i].slot; return 1; }
         }
         probe_dump_once();
         flockfile(stderr);   // One block per hit when threads hit at once
         { extern uint64_t g_t0_ns; uint64_t now_ns(void); uint32_t thr_cur_handle(void); ++g_probe[i].hits; fprintf(stderr, "[dm] PROBE %s #%u [%.4fs] F=%llu T=%x", g_probe[i].name, g_probe_every ? g_probe[i].seen : g_probe[i].hits, (now_ns() - g_t0_ns) / 1e9, (unsigned long long)frame, thr_cur_handle()); }
-        for (int r = 0; r < 8; r++) { uint64_t v = uc->uc_mcontext->__ss.__x[r]; fprintf(stderr, " x%d=%#llx", r, v); probe_str(v); }
-        for (int r = 19; r < 24; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);
-        if (getenv("DM_PROBE_ALL")) for (int r = 8; r < 19; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);   // also print x8–x18
-        fprintf(stderr, " lr=%#llx", uc->uc_mcontext->__ss.__lr);
-        { uint64_t x8 = uc->uc_mcontext->__ss.__x[8]; Dl_info di; fprintf(stderr, " x8=%#llx", x8);   // x8: indirect call targets are often here (probe placed before blr x8)
+        for (int r = 0; r < 8; r++) { uint64_t v = uc->uc_mcontext.regs[r]; fprintf(stderr, " x%d=%#llx", r, v); probe_str(v); }
+        for (int r = 19; r < 24; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext.regs[r]);
+        if (getenv("DM_PROBE_ALL")) for (int r = 8; r < 19; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext.regs[r]);   // also print x8–x18
+        fprintf(stderr, " lr=%#llx", uc->uc_mcontext.regs[30]);
+        { uint64_t x8 = uc->uc_mcontext.regs[8]; Dl_info di; fprintf(stderr, " x8=%#llx", x8);   // x8: indirect call targets are often here (probe placed before blr x8)
           if (dladdr((void *)x8, &di) && di.dli_sname) fprintf(stderr, " (%s+%#lx)", di.dli_sname, (unsigned long)(x8 - (uint64_t)di.dli_saddr)); }
         if (g_probe[i].dump >= 0) {
             uint8_t b[16]; vm_size_t got = 0;
             int dr = (g_probe[i].dump >> 25) & 31;                                    // @xN+offset: based on xN
-            uint64_t at = uc->uc_mcontext->__ss.__x[dr] + (g_probe[i].dump & 0xffffff);
+            uint64_t at = uc->uc_mcontext.regs[dr] + (g_probe[i].dump & 0xffffff);
             if (g_probe[i].dump & 0x1000000) { uint64_t p = 0; vm_size_t g = 0; if (!vm_read_overwrite(mach_task_self(), at, 8, (vm_address_t)&p, &g) && p) at = p + g_probe[i].dpost; else at = 0; }   // @*offset[+post]: dereference first, then dump (post bytes further on)
             if (at && !vm_read_overwrite(mach_task_self(), at, 16, (vm_address_t)b, &got) && got == 16) {
                 fprintf(stderr, " [%sx%d+%#lx]", (g_probe[i].dump & 0x1000000) ? "*" : "", dr, g_probe[i].dump & 0xffffff);
@@ -142,12 +159,12 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
         }
         fputc('\n', stderr);
         { static long xd = -2; if (xd == -2) { const char *e = getenv("DM_PROBE_X2"); xd = e ? strtol(e, 0, 16) : -1; }   // DM_PROBE_X2=bytes: also print the memory x2 points to (to read object fields)
-          if (xd > 0) { uint64_t at = uc->uc_mcontext->__ss.__x[2]; uint8_t b[512]; vm_size_t got = 0; long n = xd > 512 ? 512 : xd;
+          if (xd > 0) { uint64_t at = uc->uc_mcontext.regs[2]; uint8_t b[512]; vm_size_t got = 0; long n = xd > 512 ? 512 : xd;
             if (!vm_read_overwrite(mach_task_self(), at, n, (vm_address_t)b, &got)) { fprintf(stderr, "[dm]   [x2]:"); for (long k = 0; k < (long)got; k += 8) { uint64_t v; memcpy(&v, b + k, 8); fprintf(stderr, "%s%llx", k % 32 ? " " : "\n[dm]   ", (unsigned long long)v); } fputc('\n', stderr); } } }
-        if (g_probe[i].hreg >= 0) probe_heapwalk(uc->uc_mcontext->__ss.__x[g_probe[i].hreg]);
-        dm_backtrace(uc->uc_mcontext->__ss.__fp);
+        if (g_probe[i].hreg >= 0) probe_heapwalk(uc->uc_mcontext.regs[g_probe[i].hreg]);
+        dm_backtrace(uc->uc_mcontext.regs[29]);
         funlockfile(stderr);
-        uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot;
+        uc->uc_mcontext.pc = (uint64_t)g_probe[i].slot;
         return 1;
     }
     return 0;
@@ -166,7 +183,7 @@ static void probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {
     if (mprotect((void *)pg, 0x4000, PROT_READ | PROT_WRITE)) die("probe mprotect");
     *w = 0xD43E0000;                             // brk #0xf000
     mprotect((void *)pg, 0x4000, PROT_READ | PROT_EXEC);
-    sys_icache_invalidate(w, 4);
+    __builtin___clear_cache(w, w + 4);
     g_probe[g_nprobe].at = at; g_probe[g_nprobe].slot = sl; g_probe[g_nprobe].dump = dump; g_probe[g_nprobe].fn = fn; g_probe[g_nprobe].freg = -1; g_probe[g_nprobe].hreg = -1;
     snprintf(g_probe[g_nprobe].name, sizeof g_probe[0].name, "%s+%#llx", m->name, off);
     LOG("probe %s (original instruction %08x)", g_probe[g_nprobe].name, sl[0]);
@@ -189,9 +206,9 @@ static void watch_where(const char *tag, uint64_t a) {
 static uint64_t watch_val(void) { uint64_t v = 0; memcpy(&v, (void *)g_wat, g_wlen < 8 ? g_wlen : 8); return v; }
 // Decode the store at pc: its address, size and data (up to 64 bytes); the base register write-back (wb: register number, value) for pre- and post-index forms. 0 when not a decodable store
 static int watch_decode(ucontext_t *uc, uint32_t in, uint64_t *ea, unsigned *len, uint8_t *data, int *wb, uint64_t *wbv) {
-    _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss; _STRUCT_ARM_NEON_STATE64 *ns = &uc->uc_mcontext->__ns;
-#define XN(r) ((r) == 31 ? ss->__sp : (r) == 29 ? ss->__fp : (r) == 30 ? ss->__lr : ss->__x[r])        // base register: 31 = sp
-#define XT(r) ((r) == 31 ? 0 : (r) == 29 ? ss->__fp : (r) == 30 ? ss->__lr : ss->__x[r])                // data register: 31 = zero
+    // Linux ucontext has no SIMD register file in uc_mcontext: vector stores are not decoded (the watch handler reports and unprotects instead)
+#define XN(r) ((r) == 31 ? uc->uc_mcontext.sp : (r) == 29 ? uc->uc_mcontext.regs[29] : (r) == 30 ? uc->uc_mcontext.regs[30] : uc->uc_mcontext.regs[r])        // base register: 31 = sp
+#define XT(r) ((r) == 31 ? 0 : (r) == 29 ? uc->uc_mcontext.regs[29] : (r) == 30 ? uc->uc_mcontext.regs[30] : uc->uc_mcontext.regs[r])                // data register: 31 = zero
     unsigned rt = in & 31, rn = (in >> 5) & 31, v = (in >> 26) & 1; *wb = -1;
     if ((in & 0xffffffe0) == 0xd50b7420) {                        // DC ZVA: zero the 64-byte block
         *ea = XT(rt) & ~63ull; *len = 64; memset(data, 0, 64); return 1; }
@@ -202,7 +219,7 @@ static int watch_decode(ucontext_t *uc, uint32_t in, uint64_t *ea, unsigned *len
         int64_t imm = ((int64_t)(int32_t)(in << 10) >> 25) * (int64_t)sz; uint64_t base = XN(rn);
         *ea = type == 1 ? base : base + imm; *len = 2 * sz;
         unsigned r2 = (in >> 10) & 31;
-        if (v) { memcpy(data, &ns->__v[rt], sz); memcpy(data + sz, &ns->__v[r2], sz); }
+        if (v) return 0;   // SIMD pair store: no register file to read on Linux (see above)
         else { uint64_t a = XT(rt), b = XT(r2); memcpy(data, &a, sz); memcpy(data + sz, &b, sz); }
         if (type == 1 || type == 3) { *wb = (int)rn; *wbv = base + imm; }
         return 1;
@@ -224,7 +241,8 @@ static int watch_decode(ucontext_t *uc, uint32_t in, uint64_t *ea, unsigned *len
             addr = base + (s ? x << __builtin_ctz(sz) : x);
         }
         *ea = addr; *len = sz;
-        if (v) memcpy(data, &ns->__v[rt], sz); else { uint64_t a = XT(rt); memcpy(data, &a, sz); }
+        if (v) return 0;   // SIMD store, as above
+        else { uint64_t a = XT(rt); memcpy(data, &a, sz); }
         return 1;
     }
     return 0;
@@ -234,21 +252,24 @@ static int watch_decode(ucontext_t *uc, uint32_t in, uint64_t *ea, unsigned *len
 static int watch_fault(void *addr, int is_write, void *ucv) {
     uint64_t a = (uint64_t)addr;
     if (!is_write || !g_wat || a < g_wpg || a >= g_wpg + g_wpsz) return 0;
-    ucontext_t *uc = ucv; uint64_t pc = uc->uc_mcontext->__ss.__pc, ea = 0, wbv = 0; unsigned len = 0; int wb = -1; uint8_t data[64];
-    if (g_walias && watch_decode(uc, *(uint32_t *)pc, &ea, &len, data, &wb, &wbv)) {
+    ucontext_t *uc = ucv; uint64_t pc = uc->uc_mcontext.pc, ea = 0, wbv = 0; unsigned len = 0; int wb = -1; uint8_t data[64];
+    if (watch_decode(uc, *(uint32_t *)pc, &ea, &len, data, &wb, &wbv)) {
         int hit = ea < g_wat + g_wlen && ea + len > g_wat; uint64_t old = hit ? watch_val() : 0;
+        int unprot = !g_walias;   // Linux has no remap alias: unprotect the page for the emulated store (watch_arm re-arms it)
+        if (unprot) mprotect((void *)(uintptr_t)g_wpg, g_wpsz, PROT_READ | PROT_WRITE);
         for (unsigned i = 0; i < len; i++) {   // bytes in the watched page go through the alias; a store crossing into the next page writes the rest directly
             uint64_t b = ea + i;
-            if (b >= g_wpg && b < g_wpg + g_wpsz) g_walias[b - g_wpg] = data[i]; else *(volatile uint8_t *)b = data[i];
+            if (b >= g_wpg && b < g_wpg + g_wpsz) { if (g_walias) g_walias[b - g_wpg] = data[i]; else *(volatile uint8_t *)b = data[i]; } else *(volatile uint8_t *)b = data[i];
         }
-        if (wb >= 0) { if (wb == 31) uc->uc_mcontext->__ss.__sp = wbv; else if (wb == 29) uc->uc_mcontext->__ss.__fp = wbv; else if (wb == 30) uc->uc_mcontext->__ss.__lr = wbv; else uc->uc_mcontext->__ss.__x[wb] = wbv; }
-        uc->uc_mcontext->__ss.__pc = pc + 4;
+        if (unprot) atomic_store(&g_warmed, 0);
+        if (wb >= 0) { if (wb == 31) uc->uc_mcontext.sp = wbv; else if (wb == 29) uc->uc_mcontext.regs[29] = wbv; else if (wb == 30) uc->uc_mcontext.regs[30] = wbv; else uc->uc_mcontext.regs[wb] = wbv; }
+        uc->uc_mcontext.pc = pc + 4;
         if (hit) {
             flockfile(stderr);
             { extern uint64_t g_t0_ns; uint64_t now_ns(void); uint32_t thr_cur_handle(void);
               fprintf(stderr, "[dm] WATCH %#llx [%.4fs] T=%x store of %u bytes at %#llx: %#llx → %#llx", (unsigned long long)g_wat, (now_ns() - g_t0_ns) / 1e9, thr_cur_handle(), len, (unsigned long long)ea, (unsigned long long)old, (unsigned long long)watch_val()); }
-            watch_where("pc", pc); watch_where("lr", uc->uc_mcontext->__ss.__lr); fputc('\n', stderr);
-            dm_backtrace(uc->uc_mcontext->__ss.__fp);
+            watch_where("pc", pc); watch_where("lr", uc->uc_mcontext.regs[30]); fputc('\n', stderr);
+            dm_backtrace(uc->uc_mcontext.regs[29]);
             funlockfile(stderr);
         }
         return 1;
@@ -257,16 +278,16 @@ static int watch_fault(void *addr, int is_write, void *ucv) {
     // (its new value lands when it runs on the unprotected page). Tears of the Kingdom's memory-shortage flag is set by such a store, and the page it lies on takes many of them
     { uint32_t in = *(uint32_t *)pc; int ex = (in & 0x3f000000) == 0x08000000, at = (in & 0x3f200c00) == 0x38200000;   // exclusive class (CAS / CASP among them); LD<op> / SWP
       if (ex || at) {
-          _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss; unsigned rn = (in >> 5) & 31, sz = 1u << (in >> 30);
-          uint64_t base = rn == 31 ? ss->__sp : rn == 29 ? ss->__fp : rn == 30 ? ss->__lr : ss->__x[rn];
+          unsigned rn = (in >> 5) & 31, sz = 1u << (in >> 30);
+          uint64_t base = rn == 31 ? uc->uc_mcontext.sp : rn == 29 ? uc->uc_mcontext.regs[29] : rn == 30 ? uc->uc_mcontext.regs[30] : uc->uc_mcontext.regs[rn];
           if ((in & 0xbfa00000) == 0x88200000) sz *= 2;   // STXP / STLXP: a register pair
           if (base < g_wat + g_wlen && base + sz > g_wat) {
               flockfile(stderr);
               { extern uint64_t g_t0_ns; uint64_t now_ns(void); uint32_t thr_cur_handle(void);
                 fprintf(stderr, "[dm] WATCH %#llx [%.4fs] T=%x %s store of %u bytes at %#llx (instruction %08x, not emulated), value before %#llx", (unsigned long long)g_wat, (now_ns() - g_t0_ns) / 1e9, thr_cur_handle(),
                         ex ? "exclusive" : "atomic", sz, (unsigned long long)base, in, (unsigned long long)watch_val()); }
-              watch_where("pc", pc); watch_where("lr", ss->__lr); fputc('\n', stderr);
-              dm_backtrace(ss->__fp);
+              watch_where("pc", pc); watch_where("lr", uc->uc_mcontext.regs[30]); fputc('\n', stderr);
+              dm_backtrace(uc->uc_mcontext.regs[29]);
               funlockfile(stderr);
           }
       } }
@@ -286,13 +307,14 @@ static void *watch_arm(void *p) {
             LOG("write watch on heap %#llx + %#llx = %#llx", (unsigned long long)hb, (unsigned long long)g_wrel, (unsigned long long)g_wat);
         }
         if (g_wat && !atomic_load(&g_warmed)) {
-            mach_vm_address_t ra = g_wpg; mach_vm_size_t rs = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
-            if (!mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) && ra <= g_wpg && (bi.protection & VM_PROT_WRITE)) {
-                if (!g_walias) {   // a second, writable mapping of the same page, for the handler's stores
-                    mach_vm_address_t al = 0; vm_prot_t cur, max;
-                    if (mach_vm_remap(mach_task_self(), &al, g_wpsz, 0, VM_FLAGS_ANYWHERE, mach_task_self(), g_wpg, FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS) g_walias = (uint8_t *)al;
-                    LOG("WATCH %#llx armed, value %#llx%s", (unsigned long long)g_wat, (unsigned long long)watch_val(), g_walias ? "" : " ([RED] no alias mapping: every store unprotects the page)");
-                }
+            // The watched page must currently be writable (Linux: its /proc/self/maps mapping has the w perm)
+            int writable = 0;
+            { FILE *mf = fopen("/proc/self/maps", "r");
+              if (mf) { unsigned long long lo = 0, hi = 0; char perm[8] = "";
+                        while (fscanf(mf, "%llx-%llx %7s", &lo, &hi, perm) == 3) { if (g_wpg >= lo && g_wpg < hi) { writable = perm[1] == 'w'; break; } }
+                        fclose(mf); } }
+            if (writable) {
+                if (!g_walias) LOG("WATCH %#llx armed, value %#llx%s", (unsigned long long)g_wat, (unsigned long long)watch_val(), " ([RED] no alias mapping on Linux: every store unprotects the page)");
                 atomic_store(&g_warmed, 1); mprotect((void *)g_wpg, g_wpsz, PROT_READ); }
         }
         usleep(1000);
@@ -306,22 +328,27 @@ static void *watch_arm(void *p) {
 static uint64_t g_poll, g_plen, g_pval; static int g_pwant, g_pheap, g_palias;
 // All threads but this one stopped at once, then their pc, lr and 8 frame-pointer frames read and printed after they run again: the writer is caught a few microseconds after its store
 static void poll_snap(void) {
-    enum { MT = 256, NF = 8 }; static uint64_t fr[MT][NF + 2]; static thread_act_t keep[MT];
-    thread_act_array_t ths; mach_msg_type_number_t nth = 0, ns = 0; thread_act_t self = mach_thread_self();
-    if (task_threads(mach_task_self(), &ths, &nth) != KERN_SUCCESS) return;
-    for (mach_msg_type_number_t i = 0; i < nth && ns < MT; i++) if (ths[i] != self && thread_suspend(ths[i]) == KERN_SUCCESS) keep[ns++] = ths[i];
-    for (mach_msg_type_number_t i = 0; i < ns; i++) {
-        arm_thread_state64_t st; mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT; memset(fr[i], 0, sizeof fr[i]);
-        if (thread_get_state(keep[i], ARM_THREAD_STATE64, (thread_state_t)&st, &n) != KERN_SUCCESS) continue;
-        fr[i][0] = __darwin_arm_thread_state64_get_pc(st); fr[i][1] = __darwin_arm_thread_state64_get_lr(st);
-        uint64_t fp = __darwin_arm_thread_state64_get_fp(st), w[2]; vm_size_t g;
+    enum { MT = 256, NF = 8 }; static uint64_t fr[MT][NF + 2]; static pid_t keep[MT];
+    int nth = 0, ns = 0;
+    pid_t self = (pid_t)syscall(SYS_gettid);
+    { DIR *d = opendir("/proc/self/task");
+      if (!d) return;
+      struct dirent *e;
+      while ((e = readdir(d)) != NULL && nth < MT) { if (e->d_name[0] < '0' || e->d_name[0] > '9') continue; pid_t tid = (pid_t)atoi(e->d_name); if (tid != self) keep[nth++] = tid; }
+      closedir(d); }
+    for (int i = 0; i < nth && ns < MT; i++) if (ptrace(PTRACE_ATTACH, keep[i], NULL, NULL) == 0) { int st; if (waitpid(keep[i], &st, 0) == keep[i]) ns++; else keep[i] = 0; }
+    for (int i = 0; i < nth; i++) {
+        if (!keep[i] || keep[i] == self) continue;
+        memset(fr[i], 0, sizeof fr[i]);
+        struct probe_pt_regs st; struct iovec iov = {.iov_base = &st, .iov_len = sizeof st};
+        if (ptrace(PTRACE_GETREGSET, keep[i], (void *)(uintptr_t)1 /*NT_PRSTATUS*/, &iov) != 0) continue;
+        fr[i][0] = st.pc; fr[i][1] = st.regs[30];
+        uint64_t fp = st.regs[29], w[2]; vm_size_t g;
         for (int k = 0; k < NF && fp > 0x100000000ull && !vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)w, &g) && g == 16; k++) { fr[i][2 + k] = w[1]; fp = w[0]; }
     }
-    for (mach_msg_type_number_t i = 0; i < ns; i++) thread_resume(keep[i]);
-    for (mach_msg_type_number_t i = 0; i < nth; i++) mach_port_deallocate(mach_task_self(), ths[i]);
-    vm_deallocate(mach_task_self(), (vm_address_t)ths, nth * sizeof *ths); mach_port_deallocate(mach_task_self(), self);
+    for (int i = 0; i < nth; i++) if (keep[i]) ptrace(PTRACE_DETACH, keep[i], NULL, NULL);
     flockfile(stderr);
-    for (mach_msg_type_number_t i = 0; i < ns; i++) {   // threads with guest code anywhere in their first frames
+    for (int i = 0; i < nth; i++) {   // threads with guest code anywhere in their first frames
         int guest = 0; for (int k = 0; k < NF + 2; k++) guest |= module_of((void *)fr[i][k]) != NULL;
         if (!guest) continue;
         fprintf(stderr, "[dm] POLL thread %u:", i); watch_where("pc", fr[i][0]); watch_where("lr", fr[i][1]);
@@ -378,7 +405,7 @@ static int atrace_fault(void *addr, int is_write, void *uc_) {
         uint64_t pg = (uint64_t)getpagesize(), p = a & ~(pg - 1);
         mprotect((void *)(uintptr_t)p, pg, PROT_READ | PROT_WRITE);
         if (atomic_fetch_add(&g_atlog, 1) < 64) { ucontext_t *uc = uc_; char b[256]; int k = snprintf(b, sizeof b, "[dm] atrace %s %#llx (range %d +%#llx):", is_write ? "write" : "read", (unsigned long long)a, i, (unsigned long long)(a - g_at[i].lo));
-            uint64_t at[2] = {uc->uc_mcontext->__ss.__pc, uc->uc_mcontext->__ss.__lr};
+            uint64_t at[2] = {uc->uc_mcontext.pc, uc->uc_mcontext.regs[30]};
             for (int j = 0; j < 2; j++) { module_t *m = module_of((void *)(uintptr_t)at[j]); k += m ? snprintf(b + k, sizeof b - k, " %s=%s+%#llx", j ? "lr" : "pc", m->name, (unsigned long long)(at[j] - (uint64_t)(uintptr_t)m->base)) : snprintf(b + k, sizeof b - k, " %s=%#llx", j ? "lr" : "pc", (unsigned long long)at[j]); }
             b[k++] = '\n'; if (write(2, b, (size_t)k) < 0) {} }
         return 1;
@@ -435,6 +462,6 @@ void probe_install(void) {
             }
         }
     }
-    if (g_slots && !g_slots_sealed) { mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC); sys_icache_invalidate(g_slots, 0x4000); g_slots_sealed = 1; }
+    if (g_slots && !g_slots_sealed) { mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC); __builtin___clear_cache(g_slots, g_slots + 0x4000); g_slots_sealed = 1; }
     watch_install();
 }

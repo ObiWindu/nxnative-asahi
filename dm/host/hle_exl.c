@@ -9,7 +9,6 @@
 #include "code_write.h"
 #include <ctype.h>
 #include <dirent.h>
-#include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -153,11 +152,7 @@ void dm_exl_code_prepare(uint64_t src) {
     pthread_mutex_unlock(&g_view_mu);
     free(ch.run);
 #if !TARGET_OS_IPHONE
-    if (alias) {
-        long pg = sysconf(_SC_PAGESIZE); if (pg <= 0) pg = 0x4000;
-        uint64_t sz = ((uint64_t)m->size + (uint64_t)pg - 1) & ~((uint64_t)pg - 1);
-        mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)alias, sz);
-    }
+    if (alias) dm_code_alias_unmap(alias, m->size);
 #endif
 }
 
@@ -211,7 +206,7 @@ static void view_sync(view_t *v) {
         }
         dm_guest_write_prepare((void *)(uintptr_t)(v->src + i * 4), 4);
         *(volatile uint32_t *)(c->alias + off) = nw[i];
-        if (off < rx_end) sys_icache_invalidate((void *)(uintptr_t)(v->src + i * 4), 4);
+        if (off < rx_end) __builtin___clear_cache((void *)(uintptr_t)(v->src + i * 4), (void *)(uintptr_t)(v->src + i * 4 + 4));
         if (old[i] != nw[i]) { if (refused++ < 8) LOG("[RED] exl: %s+%#llx written through the alias but the code still reads %#x", m->name, (unsigned long long)off, old[i]); continue; }
         if (wrote < 4 && trace) LOG("exl: %s+%#llx = %#x", m->name, (unsigned long long)off, nw[i]);
         wrote++;

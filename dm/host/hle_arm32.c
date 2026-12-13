@@ -5,7 +5,6 @@
 #define DM_ARM32_IMPL
 #include "hle.h"
 #include "arm32.h"
-#include <mach-o/getsect.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 
@@ -396,14 +395,16 @@ typedef struct {
 // Look up raw 64-bit host function pointer in __DATA,swhle or __DATA,swforce
 static void *find_host_fn(const char *name, int *out_is_force) {
     unsigned long sz = 0;
-    const hle_force_ent *fe = (const hle_force_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swforce", &sz);
+    extern const hle_force_ent __start_swforce[], __stop_swforce[];
+    const hle_force_ent *fe = __start_swforce; sz = (size_t)(__stop_swforce - __start_swforce) * sizeof *fe;
     for (unsigned long i = 0; fe && i < sz / sizeof *fe; i++) {
         if (!strcmp(fe[i].name, name) && fe[i].fn) {
             if (out_is_force) *out_is_force = 1;
             return fe[i].fn;
         }
     }
-    const hle_ent *he = (const hle_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swhle", &sz);
+    extern const hle_ent __start_swhle[], __stop_swhle[];
+    const hle_ent *he = __start_swhle; sz = (size_t)(__stop_swhle - __start_swhle) * sizeof *he;
     for (unsigned long i = 0; he && i < sz / sizeof *he; i++) {
         if (!strcmp(he[i].name, name) && he[i].fn) {
             if (out_is_force) *out_is_force = 0;

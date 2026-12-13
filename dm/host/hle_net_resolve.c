@@ -9,8 +9,6 @@
 #include "hle_net.h"
 #include "net_socket.h"
 #include <arpa/inet.h>
-#include <dispatch/dispatch.h>
-#include <dns_sd.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -46,16 +44,39 @@ typedef struct res_job {
     uint32_t id, addresses[RES_ADDRESSES];
     size_t count;
     int done, error, finished;
-    DNSServiceRef service;
     char name[NI_MAXHOST];
 } res_job;
 static pthread_mutex_t g_res_lock = PTHREAD_MUTEX_INITIALIZER;
 static res_job *g_res_jobs[RES_JOBS];
 static _Atomic uint64_t g_res_next_id = 1;
 static pthread_once_t g_res_once = PTHREAD_ONCE_INIT;
-static dispatch_queue_t g_res_queue;
-static void res_queue_init(void) { g_res_queue = dispatch_queue_create("org.nxnative.resolver", DISPATCH_QUEUE_SERIAL); }
-static dispatch_queue_t res_queue(void) { pthread_once(&g_res_once, res_queue_init); return g_res_queue; }
+// One worker thread runs lookups serially (the GCD serial queue's role on Darwin; getaddrinfo blocks, so it cannot run on the caller's guest core)
+typedef struct res_task { struct res_task *next; res_job *job; void (*fn)(void *); } res_task;
+static pthread_mutex_t g_res_qmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_res_qcv = PTHREAD_COND_INITIALIZER;
+static res_task *g_res_qhead, *g_res_qtail;
+static void *res_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_res_qmu);
+        while (!g_res_qhead) pthread_cond_wait(&g_res_qcv, &g_res_qmu);
+        res_task *t = g_res_qhead; g_res_qhead = t->next; if (!g_res_qhead) g_res_qtail = NULL;
+        pthread_mutex_unlock(&g_res_qmu);
+        t->fn(t->job);
+        free(t);
+    }
+}
+static void res_queue_init(void) { pthread_t th; if (!pthread_create(&th, NULL, res_worker, NULL)) pthread_detach(th); }
+static int res_queue(void) { pthread_once(&g_res_once, res_queue_init); return 1; }
+static void res_enqueue(res_job *job, void (*fn)(void *)) {
+    res_task *t = malloc(sizeof *t); if (!t) { fn(job); return; }
+    *t = (res_task){NULL, job, fn};
+    pthread_mutex_lock(&g_res_qmu);
+    if (g_res_qtail) g_res_qtail->next = t; else g_res_qhead = t;
+    g_res_qtail = t;
+    pthread_cond_signal(&g_res_qcv);
+    pthread_mutex_unlock(&g_res_qmu);
+}
 
 static void res_release(res_job *job) {
     if (atomic_fetch_sub(&job->references, 1) == 1) { pthread_cond_destroy(&job->changed); pthread_mutex_destroy(&job->lock); free(job); }
@@ -63,45 +84,30 @@ static void res_release(res_job *job) {
 static void res_finish(res_job *job, int error) {   // on the queue
     if (job->finished) return;
     job->finished = 1;
-    if (job->service) { DNSServiceRefDeallocate(job->service); job->service = NULL; }
     pthread_mutex_lock(&g_res_lock);
     for (unsigned i = 0; i < RES_JOBS; i++) if (g_res_jobs[i] == job) { g_res_jobs[i] = NULL; break; }
     pthread_mutex_unlock(&g_res_lock);
     pthread_mutex_lock(&job->lock); job->error = error; job->done = 1; pthread_cond_broadcast(&job->changed); pthread_mutex_unlock(&job->lock);
     res_release(job);   // the queue's reference
 }
-static int res_error(DNSServiceErrorType error) {
-    switch (error) {
-        case kDNSServiceErr_NoSuchRecord: case kDNSServiceErr_NoSuchName: return RES_NO_ADDRESS;   // a negative answer, not a system error
-        case kDNSServiceErr_NoMemory: return NX_ENOMEM;
-        case kDNSServiceErr_BadParam: case kDNSServiceErr_BadFlags: return NX_EINVAL;
-        case kDNSServiceErr_Unsupported: return NX_EOPNOTSUPP;
-        case kDNSServiceErr_ServiceNotRunning: return NX_ENETDOWN;
-        case kDNSServiceErr_Timeout: return NX_ETIMEDOUT;
-        case kDNSServiceErr_PolicyDenied: case kDNSServiceErr_NotPermitted: return NX_EACCES;
-        default: return NX_EIO;
+static void res_start(void *context) {   // on the worker thread
+    res_job *job = context;
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(job->name, NULL, &hints, &res);
+    if (gai) {
+        res_finish(job, gai == EAI_AGAIN ? NX_EAI_AGAIN : gai == EAI_NONAME ? RES_NO_ADDRESS : gai == EAI_MEMORY ? NX_ENOMEM : gai == EAI_SYSTEM ? NX_EIO : NX_EINVAL);
+        return;
     }
-}
-static void res_reply(DNSServiceRef service, DNSServiceFlags flags, uint32_t interface, DNSServiceErrorType error, const char *name, const struct sockaddr *address,
-                      uint32_t ttl, void *context) {
-    (void)service; (void)interface; (void)name; (void)ttl;
-    res_job *job = context;
-    if (job->finished) return;
-    if (error) { res_finish(job, res_error(error)); return; }
-    if (!address || address->sa_family != AF_INET || address->sa_len < sizeof(struct sockaddr_in)) { res_finish(job, NX_EINVAL); return; }
-    uint32_t value = ((const struct sockaddr_in *)address)->sin_addr.s_addr;
-    size_t i = 0; while (i < job->count && job->addresses[i] != value) i++;
-    if (flags & kDNSServiceFlagsAdd) {
-        if (i == job->count) { if (job->count == RES_ADDRESSES) { res_finish(job, NX_EOVERFLOW); return; } job->addresses[job->count++] = value; }
-    } else if (i < job->count) job->addresses[i] = job->addresses[--job->count];
-    if (!(flags & kDNSServiceFlagsMoreComing)) res_finish(job, job->count ? 0 : RES_NO_ADDRESS);
-}
-static void res_start(void *context) {   // on the queue
-    res_job *job = context;
-    DNSServiceErrorType error = DNSServiceGetAddrInfo(&job->service, kDNSServiceFlagsTimeout, 0, kDNSServiceProtocol_IPv4, job->name, res_reply, job);
-    if (error) { job->service = NULL; res_finish(job, res_error(error)); return; }   // the reference is the caller's only on success
-    if (!job->service) { res_finish(job, NX_EINVAL); return; }
-    if ((error = DNSServiceSetDispatchQueue(job->service, g_res_queue))) res_finish(job, res_error(error));
+    for (struct addrinfo *ai = res; ai && job->count < RES_ADDRESSES; ai = ai->ai_next) {
+        if (ai->ai_family != AF_INET || !ai->ai_addr) continue;
+        uint32_t value = ((struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr;
+        size_t i = 0; while (i < job->count && job->addresses[i] != value) i++;
+        if (i == job->count) job->addresses[job->count++] = value;
+    }
+    freeaddrinfo(res);
+    if (job->count == RES_ADDRESSES) { /* more may exist; cap like the Darwin path */ }
+    res_finish(job, job->count ? 0 : RES_NO_ADDRESS);
 }
 static void res_cancel_job(void *context) {   // on the queue
     res_job *job = context;
@@ -114,8 +120,8 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
     struct in_addr literal;
     if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }
     if (!dm_net_online_enabled()) return NX_ENETDOWN;
-    dispatch_queue_t queue = res_queue();
-    res_job *job = queue ? calloc(1, sizeof *job) : NULL;
+    if (!res_queue()) return NX_ENOMEM;
+    res_job *job = calloc(1, sizeof *job);
     if (!job) return NX_ENOMEM;
     if (pthread_mutex_init(&job->lock, NULL)) { free(job); return NX_ENOMEM; }
     if (pthread_cond_init(&job->changed, NULL)) { pthread_mutex_destroy(&job->lock); free(job); return NX_ENOMEM; }
@@ -123,7 +129,7 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
     job->id = id; snprintf(job->name, sizeof job->name, "%s", name);
     pthread_mutex_lock(&g_res_lock);
     unsigned slot = 0; while (slot < RES_JOBS && g_res_jobs[slot]) slot++;
-    if (slot < RES_JOBS) { g_res_jobs[slot] = job; dispatch_async_f(queue, job, res_start); }
+    if (slot < RES_JOBS) { g_res_jobs[slot] = job; res_enqueue(job, res_start); }
     pthread_mutex_unlock(&g_res_lock);
     if (slot == RES_JOBS) { pthread_cond_destroy(&job->changed); pthread_mutex_destroy(&job->lock); free(job); return NX_EAGAIN; }
     pthread_mutex_lock(&job->lock);
@@ -144,12 +150,11 @@ uint32_t dm_net_request_cancel_handle(void) {
 int dm_net_cancel(uint32_t id) {
     if (!dm_net_online_enabled()) { dm_sk_set_errno(dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE); return -1; }
     if (!id) { dm_sk_set_errno(NX_EINVAL); return 0; }   // the SDK's Cancel(0): EINVAL, returns 0
-    dispatch_queue_t queue = res_queue();
-    if (!queue) { dm_sk_set_errno(NX_ENOMEM); return -1; }
+    if (!res_queue()) { dm_sk_set_errno(NX_ENOMEM); return -1; }
     pthread_mutex_lock(&g_res_lock);
     for (unsigned i = 0; i < RES_JOBS; i++) {
         res_job *job = g_res_jobs[i];
-        if (job && job->id == id) { atomic_fetch_add(&job->references, 1); dispatch_async_f(queue, job, res_cancel_job); }
+        if (job && job->id == id) { atomic_fetch_add(&job->references, 1); res_enqueue(job, res_cancel_job); }
     }
     pthread_mutex_unlock(&g_res_lock);
     return 0;
