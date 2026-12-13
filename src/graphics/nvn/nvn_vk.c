@@ -286,7 +286,7 @@ static void fb_cache_drop_view(VkImageView iv);
 static void staging_cache_clear(void);
 static void staging_cache_invalidate_range(uint64_t addr, uint64_t size);
 static void desc_cache_reset(void);
-static void tid_fast_invalidate_id(int id);
+static void tid_fast_bump_id(int id);
 enum { UB_DYN_N = 1024 };
 static uint64_t g_ub_dyn_pages[UB_DYN_N];
 static int g_ub_dyn_overflow;
@@ -332,7 +332,7 @@ static samp_ent *g_samps; static int g_nsamp, g_csamp;
 static _Atomic uint64_t g_completed;
 static post_event *g_post;
 static size_t g_npost, g_post_capacity;
-static _Atomic uint64_t g_vk_barriers;
+static _Atomic uint64_t g_vk_barriers, g_vk_barriers_skip;
 static uint64_t g_last_fence;
 static VkCommandBuffer g_cb;
 
@@ -2529,7 +2529,7 @@ void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
     e->t = *t; e->gone = 0;
     e->has_view = v != NULL;
     if (v) e->v = *v;
-    tid_fast_invalidate_id(id);
+    tid_fast_bump_id(id);
     atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     mu_unlock();
     mtl_tex_init(t);
@@ -2539,7 +2539,7 @@ void mtl_reg_tex_gone(int id) {
     atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     tex_id_ent *e = tid_find(id);
     if (e && !e->gone) e->gone = 1;
-    tid_fast_invalidate_id(id);
+    tid_fast_bump_id(id);
     atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     mu_unlock();
 }
@@ -4252,7 +4252,7 @@ void mtl_create_stats(uint64_t *lib, uint64_t *pso) { if (lib) *lib = 0; if (pso
 void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) { if (lib_ns) *lib_ns = 0; if (pso_ns) *pso_ns = 0; }
 void mtl_res_stats(char *out, size_t n) { if (out && n) out[0] = 0; }
 void mtl_barrier_stats(uint64_t *skip, uint64_t *full) {
-    if (skip) *skip = 0;
+    if (skip) *skip = atomic_load_explicit(&g_vk_barriers_skip, memory_order_relaxed);
     if (full) *full = atomic_load_explicit(&g_vk_barriers, memory_order_relaxed);
 }
 void mtl_dispatch_barrier_stats(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d) { if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0; }

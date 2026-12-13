@@ -2048,8 +2048,9 @@ typedef struct {
 } tid_fast_ent;
 enum { TID_FAST_N = 16384 };
 static tid_fast_ent g_tid_fast[TID_FAST_N];
-static void tid_fast_invalidate_id(int id) {
-    g_tid_fast[id & (TID_FAST_N - 1)].e = NULL;
+static _Atomic uint32_t g_tid_slot_gen[TID_FAST_N];
+static void tid_fast_bump_id(int id) {
+    atomic_fetch_add_explicit(&g_tid_slot_gen[id & (TID_FAST_N - 1)], 1, memory_order_release);
 }
 
 // One guest texture id -> sampled image view. Uploads the guest storage when the
@@ -2355,8 +2356,10 @@ static tex_ent *texid_image(int id, VkImageViewType type, VkImageView *view, con
     uint64_t _tt = prof_start();
     uint64_t ep0 = atomic_load_explicit(&g_tid_epoch, memory_order_acquire);
     if (!(ep0 & 1)) {
-        tid_fast_ent *fc = &g_tid_fast[id & (TID_FAST_N - 1)];
-        if (fc->id == id && fc->e && fc->serial) {
+        int slot = id & (TID_FAST_N - 1);
+        uint32_t sg = atomic_load_explicit(&g_tid_slot_gen[slot], memory_order_acquire);
+        tid_fast_ent *fc = &g_tid_fast[slot];
+        if (fc->id == id && fc->tid_epoch == (uint64_t)sg && fc->e && fc->serial) {
             tex_ent *fe = fc->e;
             // The entry may have been retired and its slot reused since the
             // cache was populated (retires no longer bump the epoch above):
@@ -2416,6 +2419,7 @@ fast_miss:
     }
     if (!e) { mu_unlock(); prof_add(PROF_TEX, _tt); return NULL; }
     uint64_t locked_ep = atomic_load_explicit(&g_tid_epoch, memory_order_relaxed);
+    uint32_t locked_sg = atomic_load_explicit(&g_tid_slot_gen[id & (TID_FAST_N - 1)], memory_order_relaxed);
     int has_view = t->has_view;
     view_t sampled_copy;
     if (has_view) sampled_copy = t->v;
@@ -2463,7 +2467,7 @@ fast_miss:
         // The resolved entry's serial (an alias resolves to its owner): the
         // fast path compares it against the slot's current serial, so a
         // retired-and-reused slot misses even at the same registration epoch.
-        g_tid_fast[id & (TID_FAST_N - 1)] = (tid_fast_ent){id, locked_ep, e, e->serial, (uint8_t)has_view, *view, e->img, type, g_sampled_view_generation};
+        g_tid_fast[id & (TID_FAST_N - 1)] = (tid_fast_ent){id, (uint64_t)locked_sg, e, e->serial, (uint8_t)has_view, *view, e->img, type, g_sampled_view_generation};
     }
     texid_probe_r(e, -1, -1, NULL);
     return e;
@@ -2527,11 +2531,30 @@ static void nvkd_barrier(int32_t bits) {
                            NVN_BARRIER_INVALIDATE_ZCULL_BIT;
     uint32_t requested = (uint32_t)bits;
     if (!requested) return;
-    g_feedback_barrier++;
     if (requested & ~known)
         LOG("[RED] [nvn/vk] barrier contains unknown bits %#x; applying a full Vulkan memory dependency", requested & ~known);
-    // A queue-wide dependency cannot be recorded inside a graphics subpass.
-    // A queue-wide dependency cannot be recorded inside a graphics subpass.
+    // Primitives, tiled fragment order (within a TBDR pass), descriptor cache
+    // and ZCull invalidations are already guaranteed by Vulkan / Apple Silicon
+    // TBDR without splitting the render pass or stalling the GPU.
+    const uint32_t noop_mask = NVN_BARRIER_ORDER_PRIMITIVES_BIT |
+                               NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT |
+                               NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR_BIT |
+                               NVN_BARRIER_INVALIDATE_ZCULL_BIT;
+    uint32_t active = requested & ~noop_mask;
+    if (!active) {
+        atomic_fetch_add_explicit(&g_vk_barriers_skip, 1, memory_order_relaxed);
+        return;
+    }
+    g_feedback_barrier++;
+    // Between render passes (g_rp.on == 0), rp_get() subpass dependencies and
+    // nvn_image_shader_barrier() already order attachment writes to subsequent
+    // passes/shaders. Only emit a global pipeline barrier when closing an open
+    // pass or when indirect/shader/unknown memory ordering is requested.
+    if (!g_rp.on && !(active & (NVN_BARRIER_ORDER_INDIRECT_DATA_BIT |
+                                NVN_BARRIER_INVALIDATE_SHADER_BIT | ~known))) {
+        atomic_fetch_add_explicit(&g_vk_barriers_skip, 1, memory_order_relaxed);
+        return;
+    }
     nvkd_rp_close();
     VkCommandBuffer cb = rp_cb();
     if (!cb) {
