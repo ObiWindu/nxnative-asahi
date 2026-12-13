@@ -7,6 +7,7 @@
 // resampling and per-stream fan-out.
 #include "audio_input.h"
 #include "dualsense_mic.h"   // DS_VID/DS_PID, ds_usb_mic_state_report (dualsense_mic_mac.c, shared with macOS)
+#pragma weak ds_usb_mic_state_report   // defined in nxnative_core; platform-only tests link without it (no DualSense then)
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -156,6 +157,7 @@ static void ds_mic_enable_for_stream(void) {
         return;
     }
     uint8_t report[DS_USB_STATE_LEN];
+    if (!ds_usb_mic_state_report) return;
     ds_usb_mic_state_report(report);
     int fd = open(pick->node, O_RDWR);
     ssize_t w = fd >= 0 ? write(fd, report, sizeof report) : -1;

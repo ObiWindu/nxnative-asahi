@@ -73,12 +73,14 @@ add_library(nxnative_platform STATIC
   src/platform/linux/nx_compat.c
   src/platform/linux/nx_audio_sdl.c
   src/platform/linux/nx_audio_in_sdl.c
+  src/platform/linux/nx_memstat.c
   src/platform/linux/nx_window_sdl.c
 )
 target_compile_definitions(nxnative_platform PRIVATE DM_AUDIO_INPUT_SDL=1)
 target_include_directories(nxnative_platform PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/horizon/compat   # TargetConditionals.h shim for dm.h (nx_memstat.c)
   ${CMAKE_CURRENT_SOURCE_DIR}/dm/host
 )
 target_link_libraries(nxnative_platform PUBLIC Threads::Threads ${CMAKE_DL_LIBS})

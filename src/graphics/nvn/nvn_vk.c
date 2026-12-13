@@ -2936,6 +2936,236 @@ static void present_dump(const tex_t *t, uint32_t index) {
     tex_write_ppm(t, index, dir, "frame");
 }
 
+// DM_CTL graphics requests (hle_hid.c): "shot <path>" (dm_gfx_shot_at), "texdump <dir>" and "passdump <n>",
+// the Vulkan counterparts of the Metal backend's. A shot reads the presented texture (crop applied) back at
+// present time and writes a PNG (stored-deflate encoder below, no compression library); texdump writes the
+// presented target of the next frame as PPM into the given directory (upstream dumps every colour target of
+// that frame; the presented target is the one guaranteed still resident here); passdump writes the presented
+// target of each of the next n frames into NX_VK_PASSDUMP's directory ("passdump" by default).
+static pthread_mutex_t g_shot_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_shot_pending, g_td_pending;
+static uint64_t g_shot_frame, g_pd_until;
+static char g_shot_path[512], g_td_path[512], g_pd_dir[512];
+void dm_gfx_shot_at(long k, const char *path) {
+    if (!path || !*path) return;
+    pthread_mutex_lock(&g_shot_mu);
+    snprintf(g_shot_path, sizeof g_shot_path, "%s", path);
+    g_shot_frame = g_present_count + (k > 0 ? (uint64_t)k : 1);
+    g_shot_pending = 1;
+    pthread_mutex_unlock(&g_shot_mu);
+}
+void dm_gfx_texdump_next(const char *path) {
+    if (!path || !*path) return;
+    pthread_mutex_lock(&g_shot_mu);
+    snprintf(g_td_path, sizeof g_td_path, "%s", path);
+    g_td_pending = 1;
+    pthread_mutex_unlock(&g_shot_mu);
+}
+void dm_gfx_passdump_next(long n) {
+    pthread_mutex_lock(&g_shot_mu);
+    const char *e = nx_env("NX_VK_PASSDUMP");
+    snprintf(g_pd_dir, sizeof g_pd_dir, "%s", e && *e ? e : "passdump");
+    g_pd_until = g_present_count + (n > 0 ? (uint64_t)n : 1);
+    pthread_mutex_unlock(&g_shot_mu);
+}
+static uint32_t shot_crc_update(uint32_t crc, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)-(int32_t)(crc & 1));
+    }
+    return crc;
+}
+static int png_write_chunk(FILE *f, const char *type, const uint8_t *data, size_t n) {
+    uint8_t hdr[4] = { (uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n };
+    if (fwrite(hdr, 1, 4, f) != 4 || fwrite(type, 1, 4, f) != 4 || (n && fwrite(data, 1, n, f) != n)) return -1;
+    uint32_t crc = shot_crc_update(0xffffffffu, (const uint8_t *)type, 4);
+    crc = shot_crc_update(crc, data, n);
+    uint8_t tail[4] = { (uint8_t)(~crc >> 24), (uint8_t)(~crc >> 16), (uint8_t)(~crc >> 8), (uint8_t)~crc };
+    return fwrite(tail, 1, 4, f) != 4 ? -1 : 0;
+}
+static void shot_capture(const tex_t *t, const int crop[4], const char *path) {
+    int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    int packed10 = t->d.format == NVN_FORMAT_RGB10A2 || t->d.format == NVN_FORMAT_RGB10A2SN;
+    int rg8 = t->d.format == NVN_FORMAT_RG8;
+    int r8 = t->d.format == NVN_FORMAT_R8;
+    int depth16 = t->d.format == NVN_FORMAT_DEPTH16;
+    if (((bpb != 4 && !rg8 && !r8 && !depth16) || bw != 1 || bh != 1)) {
+        static int warned;
+        if (!warned++) LOG("[RED] [nvn/vk] shot: format %#x is not an 8-bit colour format; nothing written", t->d.format);
+        return;
+    }
+    uint32_t x = 0, y = 0, w = t->d.width, h = t->d.height;
+    if (crop && crop[2] > 0 && crop[3] > 0) {
+        x = crop[0] < 0 ? 0 : (uint32_t)crop[0];
+        y = crop[1] < 0 ? 0 : (uint32_t)crop[1];
+        w = (uint32_t)crop[2];
+        h = (uint32_t)crop[3];
+        if (x + w > t->d.width) w = t->d.width > x ? t->d.width - x : 0;
+        if (y + h > t->d.height) h = t->d.height > y ? t->d.height - y : 0;
+    }
+    if (!w || !h) return;
+    uint8_t *px = malloc((size_t)w * h * (size_t)bpb);
+    uint8_t *rgba = malloc((size_t)w * h * 4);
+    if (!px || !rgba) { free(px); free(rgba); return; }
+    NVNcopyRegion reg = { (int)x, (int)y, 0, (int)w, (int)h, 1 };
+    mtl_read_texels(t, 0, 0, &reg, px, (size_t)w * (size_t)bpb, (size_t)w * h * (size_t)bpb);
+    int bgra = t->d.format == NVN_FORMAT_BGRA8 || t->d.format == NVN_FORMAT_BGRA8_SRGB;
+    for (uint32_t yy = 0; yy < h; yy++) {
+        const uint8_t *row = px + (size_t)(g_origin_ll ? h - 1 - yy : yy) * w * (size_t)bpb;
+        uint8_t *out = rgba + (size_t)yy * w * 4;
+        for (uint32_t xx = 0; xx < w; xx++) {
+            const uint8_t *p = row + (size_t)xx * (size_t)bpb;
+            uint8_t *o = out + (size_t)xx * 4;
+            if (packed10) {
+                uint32_t v;
+                memcpy(&v, p, 4);
+                o[0] = (uint8_t)((v & 0x3ff) >> 2); o[1] = (uint8_t)(((v >> 10) & 0x3ff) >> 2); o[2] = (uint8_t)(((v >> 20) & 0x3ff) >> 2); o[3] = 255;
+            } else if (depth16) {
+                uint16_t v; memcpy(&v, p, 2); o[0] = (uint8_t)(v >> 8); o[1] = (uint8_t)v; o[2] = 0; o[3] = 255;
+            } else if (r8) {
+                o[0] = o[1] = o[2] = p[0]; o[3] = 255;
+            } else if (rg8) {
+                o[0] = p[0]; o[1] = p[1]; o[2] = p[0]; o[3] = 255;
+            } else {
+                o[0] = bgra ? p[2] : p[0]; o[1] = p[1]; o[2] = bgra ? p[0] : p[2]; o[3] = p[3];
+            }
+        }
+    }
+    free(px);
+    // PNG with stored DEFLATE blocks: filter 0 rows, zlib header 78 01, Adler-32 trailer.
+    size_t raw_len = (size_t)h * (1 + (size_t)w * 4);
+    uint8_t *raw = malloc(raw_len);
+    if (!raw) { free(rgba); return; }
+    for (uint32_t yy = 0; yy < h; yy++) {
+        raw[(size_t)yy * (1 + (size_t)w * 4)] = 0;
+        memcpy(raw + (size_t)yy * (1 + (size_t)w * 4) + 1, rgba + (size_t)yy * w * 4, (size_t)w * 4);
+    }
+    free(rgba);
+    size_t zlen = 2 + raw_len + 5 * (raw_len / 65535 + 1) + 4;
+    uint8_t *z = malloc(zlen);
+    if (!z) { free(raw); return; }
+    size_t zo = 0;
+    z[zo++] = 0x78; z[zo++] = 0x01;
+    uint32_t adler_a = 1, adler_b = 0;
+    for (size_t i = 0; i < raw_len; i++) {
+        adler_a += raw[i];
+        if ((i & 0xfff) == 0xfff) { adler_a %= 65521; adler_b %= 65521; }
+        adler_b += adler_a;
+    }
+    uint32_t adler = (adler_b % 65521 << 16) | (adler_a % 65521);
+    for (size_t off = 0;;) {
+        size_t chunk = raw_len - off > 65535 ? 65535 : raw_len - off;
+        int last = off + chunk == raw_len;
+        z[zo++] = last ? 1 : 0;
+        z[zo++] = chunk & 0xff; z[zo++] = chunk >> 8;
+        uint32_t nlen = ~((uint32_t)chunk) & 0xffff;
+        z[zo++] = nlen & 0xff; z[zo++] = nlen >> 8;
+        memcpy(z + zo, raw + off, chunk);
+        zo += chunk;
+        off += chunk;
+        if (last) break;
+    }
+    z[zo++] = adler >> 24; z[zo++] = adler >> 16; z[zo++] = adler >> 8; z[zo++] = adler;
+    free(raw);
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(z); LOG("[RED] [nvn/vk] shot: cannot write %s", path); return; }
+    static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    uint8_t ihdr[13];
+    ihdr[0] = w >> 24; ihdr[1] = w >> 16; ihdr[2] = w >> 8; ihdr[3] = w;
+    ihdr[4] = h >> 24; ihdr[5] = h >> 16; ihdr[6] = h >> 8; ihdr[7] = h;
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = ihdr[11] = ihdr[12] = 0;
+    int bad = fwrite(sig, 1, 8, f) != 8 || png_write_chunk(f, "IHDR", ihdr, 13) || png_write_chunk(f, "IDAT", z, zo) || png_write_chunk(f, "IEND", NULL, 0);
+    fclose(f);
+    free(z);
+    if (bad) LOG("[RED] [nvn/vk] shot: writing %s failed", path);
+    else LOG("[nvn/vk] shot: %s (%ux%u)", path, w, h);
+}
+static void present_requests(const tex_t *t, const int crop[4]) {
+    char path[512], dir[512];
+    int shot = 0, td = 0, pd = 0;
+    pthread_mutex_lock(&g_shot_mu);
+    if (g_shot_pending && g_present_count >= g_shot_frame) { shot = 1; g_shot_pending = 0; snprintf(path, sizeof path, "%s", g_shot_path); }
+    if (g_td_pending) { td = 1; g_td_pending = 0; snprintf(dir, sizeof dir, "%s", g_td_path); }
+    if (g_pd_until && g_present_count <= g_pd_until) { pd = 1; snprintf(dir, sizeof dir, "%s", g_pd_dir); }
+    pthread_mutex_unlock(&g_shot_mu);
+    if (td) tex_write_ppm(t, (uint32_t)g_present_count, dir, "frame");
+    if (pd) tex_write_ppm(t, (uint32_t)g_present_count, dir, "pass");
+    if (shot) shot_capture(t, crop, path);
+}
+
+
+// DM_CTL diagnostics over the registered texture table (nvn_mtl.m's dm_gfx_texlist/texraw/addr_note):
+// "texlist <target>" logs the registered textures of a target, "texraw <serial> <path>" saves a texture's
+// level 0 raw, every slice, "addr <hex>" (dm_gfx_addr_note, also used by the crash dump) describes a guest
+// address: its memory pool, a texture's storage containing it. addr_note takes no lock (the crash dump calls
+// it while the process is going down; the tables are only reallocated, never freed).
+void dm_gfx_texlist(int target) {
+    replay_lock();
+    for (int i = 0; i < g_ntid; i++) {
+        tex_id_ent *e = &g_tids[i];
+        if (e->gone || e->t.d.target != target) continue;
+        const tex_t *t = &e->t;
+        LOG("[texlist] tid=%d ser=%llu target %d %ux%ux%u format %#x levels %u flags %#x storage %p size %#llx",
+            e->id, (unsigned long long)t->serial, t->d.target, t->d.width, t->d.height, t->d.depth,
+            t->d.format, t->d.levels, t->d.flags, (void *)t->mem, (unsigned long long)t->L.size);
+    }
+    replay_unlock();
+}
+void dm_gfx_texraw(uint64_t serial, const char *path) {
+    if (!path || !*path) return;
+    replay_lock();
+    tex_id_ent *e = NULL;
+    for (int i = 0; i < g_ntid; i++) if (!g_tids[i].gone && g_tids[i].t.serial == serial) { e = &g_tids[i]; break; }
+    if (!e) { replay_unlock(); LOG("[RED] [nvn/vk] texraw: no registered texture with serial %llu", (unsigned long long)serial); return; }
+    const tex_t *t = &e->t;
+    tex_ent *te = tex_ensure(t);
+    unsigned layers = te && te->layers > 1 ? te->layers : 1;
+    int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    FILE *f = fopen(path, "wb");
+    if (!f) { replay_unlock(); LOG("[RED] [nvn/vk] texraw: cannot write %s", path); return; }
+    if (bpb > 0 && bw == 1 && bh == 1 && t->d.width && t->d.height) {
+        uint8_t *px = malloc((size_t)t->d.width * t->d.height * (size_t)bpb);
+        if (px) {
+            NVNcopyRegion all = {0, 0, 0, (int)t->d.width, (int)t->d.height, 1};
+            for (unsigned lay = 0; lay < layers; lay++) {
+                mtl_read_texels(t, 0, lay, &all, px, (size_t)t->d.width * (size_t)bpb, (size_t)t->d.width * t->d.height * (size_t)bpb);
+                fwrite(px, 1, (size_t)t->d.width * t->d.height * (size_t)bpb, f);
+            }
+            free(px);
+        }
+    }
+    fclose(f);
+    replay_unlock();
+    LOG("[nvn/vk] texraw: serial %llu -> %s (%u layers)", (unsigned long long)serial, path, layers);
+}
+
+// DM_CTL "restop": what the texture residency set holds (nvn_mtl.m res_top): the largest registered textures.
+void dm_gfx_restop(void) {
+    replay_lock();
+    int top[10];
+    int ntop = 0;
+    uint64_t total = 0;
+    for (;;) {
+        uint64_t best = 0;
+        int bi = -1;
+        for (int i = 0; i < g_ntid; i++) {
+            if (g_tids[i].gone) continue;
+            int seen = 0;
+            for (int j = 0; j < ntop; j++) if (top[j] == i) seen = 1;
+            if (!seen && g_tids[i].t.L.size > best) { best = g_tids[i].t.L.size; bi = i; }
+        }
+        if (bi < 0 || !best || ntop == 10) break;
+        top[ntop++] = bi;
+        total += best;
+    }
+    for (int j = 0; j < ntop; j++) {
+        const tex_t *t = &g_tids[top[j]].t;
+        LOG("[restop] ser=%llu %ux%ux%u fmt %#x size %#llx", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)t->L.size);
+    }
+    LOG("[restop] %d shown, %#llx bytes in the largest registered textures", ntop, (unsigned long long)total);
+    replay_unlock();
+}
+
 // NX_VK_DUMP_TEX=<tex_t serial hex>:<dir>[:<present>]: dump that texture
 // (level/layer 0) at the given present (default: the NX_VK_DRAWAT present,
 // else the first). For persistent targets a draw-time dump never keeps.
@@ -3037,6 +3267,7 @@ static uint64_t mtl_present_locked(const tex_t *t, double period_s, const int cr
         LOG("[nvn/vk] present: serial %llu %ux%u fmt %d level %u layer %u", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.levels, t->d.target);
     serial_dump_at_present();
     present_dump(t, g_present_count);
+    present_requests(t, crop);
     uint64_t p2 = prof_start();
     // NVN scans out the window texture's encoded bytes even when the image
     // was declared RGBA8 and the game rendered through an sRGB view.
