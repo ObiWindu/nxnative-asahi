@@ -26,6 +26,7 @@ int nx_window_user_select(NxWindow *w, const front_user *users, int count, int a
 int nx_web_prepare(void);
 int nx_web_available(void);
 void nx_web_pump(void);
+NxWindow *nx_front_window(void);   // the front end's window (nx_front.c), for the EGL window surface (hle_gl_linux.c)
 void nx_window_size(NxWindow *w, int *width, int *height);
 void nx_window_resize(NxWindow *w, int width, int height);
 void nx_window_set_title(NxWindow *w, const char *title);

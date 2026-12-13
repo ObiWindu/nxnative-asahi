@@ -22,6 +22,7 @@ add_library(nxnative_core STATIC
   ${HOST_DIR}/hle_sdkinit.c
   ${HOST_DIR}/hle_guestthread.c
   ${HOST_DIR}/hle_haptics.c
+  ${GFX_DIR}/gl/hle_gl_linux.c
   ${CMAKE_SOURCE_DIR}/src/platform/linux/nx_host_stubs.c
   ${HOST_DIR}/hle_bigstack.c
   ${HOST_DIR}/hle_count.c

@@ -36,14 +36,18 @@ void front_run(void (*guest)(void)) {
       dm_session_events_start(); }
     /* The Vulkan interception layer needs the surface before the guest creates
        its VI surface. A desktop session gets a real SDL3 window; a headless
-       session (SSH, tests) runs the guest on the calling thread. */
-    g_run_window = nx_window_create(DM_GAME_NAME, 1280, 720, 1, 1);
+       session (SSH, tests) runs the guest on the calling thread. A title that
+       imports eglGetDisplay renders through OpenGL instead (hle_gl_linux.c):
+       its window carries no Vulkan surface, and the guest's own swap presents. */
+    int gl_title = dm_game_imports("eglGetDisplay") != 0;
+    g_run_window = nx_window_create(DM_GAME_NAME, 1280, 720, gl_title ? 0 : 1, 1);
     if (!g_run_window) {
         NX_LOGW("frontend: no window; the guest runs headless (Vulkan titles will not present)");
         guest();
         return;
     }
-    nx_vkapi_set_window(g_run_window);
+    if (gl_title) NX_LOGI("frontend: OpenGL title (eglGetDisplay import); presenting through host EGL, no Vulkan surface");
+    else nx_vkapi_set_window(g_run_window);
     nx_vkapi_set_present_hook(dm_guest_frame_tick);
     nx_web_prepare();   // WebKitGTK for the web applet (no-op stand-in when the libraries or display are absent)
     g_window = g_run_window;
