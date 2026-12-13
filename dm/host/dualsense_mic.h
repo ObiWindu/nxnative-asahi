@@ -2,7 +2,8 @@
 // microphone, and output report 0x02 (SetState, 48 bytes with the report ID) selects its built-in mic, sets its volume and clears a mute
 // or audio power-saving state the controller may be in. Pure C helpers (no CoreAudio/IOKit, tested by dm/host/tests/t_dualsense_mic.c)
 // build the report and match a CoreAudio USB audio device to its own USB HID controller; audio_input_dualsense_mac.m queries macOS and
-// sends it. Over Bluetooth the mic is not usable on a Mac (docs/reference/audio.md, "A DualSense's microphone over Bluetooth").
+// sends it. Over Bluetooth the mic is not usable on a Mac (docs/reference/audio.md, "No audio input devices").
+// On Asahi Linux nx_audio_in_sdl.c does the same over hidraw when the SDL capture device is a DualSense.
 // The report format is from the controllers wiki's DualSense data structures and awalol/DS5Dongle (MIT).
 #ifndef DM_DUALSENSE_MIC_H
 #define DM_DUALSENSE_MIC_H

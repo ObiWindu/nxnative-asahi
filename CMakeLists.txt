@@ -277,6 +277,10 @@ if(NXNATIVE_BUILD_TESTS)
     add_test(NAME lan_discovery COMMAND t_lan_discovery)
     set_tests_properties(lan_discovery PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(t_dualsense_mic dm/host/tests/t_dualsense_mic.c dm/host/dualsense_mic_mac.c)
+    target_include_directories(t_dualsense_mic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/dm/host)
+    add_test(NAME dualsense_mic COMMAND t_dualsense_mic)
+
     add_executable(t_nvn_depth_zero tests/t_nvn_depth_zero.c)
     target_link_libraries(t_nvn_depth_zero PRIVATE nxnative_nvn ${CMAKE_DL_LIBS})
     add_test(NAME nvn_depth_zero COMMAND t_nvn_depth_zero)
