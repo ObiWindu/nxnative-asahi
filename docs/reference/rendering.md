@@ -2299,6 +2299,13 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades; Super Mario Galax
 - **Fix:** the pipeline declares each unbound input (`R32G32B32A32_SFLOAT`, offset 0) against a zero buffer bound at draw time on the first stream binding no real attribute uses; the pipeline key mixes a marker for the unbound case. `maintenance9` is deliberately not enabled: with it on, validation's layout tracking for 3D array-compatible images rejects this host's whole-image barriers (`...-00128`, `...-00900`, `...-09600` on BOTW), while the declaration needs no feature. If all sixteen stream bindings are in use the input is omitted as before.
 - **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux), update 1.5.0 on M2 Pro Honeykrisp.
 
+### NVN2 ray tracing has no Vulkan backend yet
+
+- **Symptom:** an NVN2 title using ray tracing (PRAGMATA, Cyberpunk 2077) builds its ordinary shaders, but its stage-8 ray-tracing modules have no translation path in `dmsh_build.py`, and the host traces no rays: `nvnQueueBuilderSetRayTracingMemorySize` only records the size (`hle_nvn.c`), and RT program/acceleration-structure objects have no Vulkan implementation, so RT passes cannot run.
+- **Cause:** upstream implemented NVN2 RT for the Metal backend only: the `dmsh_rt*.py` planners and `dmsh_xlate`'s rt jobs (both already in this tree and chain-tracked), the RT descriptor kinds in `dmsh_abi.h` (`rt_scene`, `rt_parameters`, …), and RT objects in `nvn_mtl.m`. The Asahi Vulkan backend (`nvn_vk.c`) has none of it yet. Honeykrisp on Asahi does advertise `VK_KHR_ray_tracing_pipeline`, `VK_KHR_ray_query` and `VK_KHR_acceleration_structure` (checked on an Apple M2 Pro), so the blocker is host and shader-build work, not the driver.
+- **Fix:** open. The port is dmsh_build RT wiring (dmsh_rt_build plans, rt jobs into dmsh_xlate), the `dmsh_abi.h` RT kinds/constants, and RT objects in `nvn_vk.c`; it must not bump `DMSH_CHAIN` until the host side lands, and validation needs an RT title's files (none are present locally).
+- **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md) and Cyberpunk 2077 (upstream, Metal).
+
 ## OpenGL layer
 
 Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.4.0) and Balatro (LÖVE 11.4, "love-nx", with SDL and LuaJIT) render with **NVIDIA's desktop OpenGL 4.5 core profile through EGL**, not NVN. The host implements GL itself on Metal (`dm/gfx/gl/hle_gl.m`), as it does Vulkan for Hades; NVIDIA's GL driver (`subsdk0`) is not loaded. Balatro's graphics module is LÖVE's own OpenGL backend, so its choices follow what the context reports.
