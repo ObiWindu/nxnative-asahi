@@ -244,6 +244,7 @@ if(NXNATIVE_BUILD_TESTS)
   set_tests_properties(launcher_ui PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
   add_test(NAME launcher_saves COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_launcher_saves.sh $<TARGET_FILE:nxnative-launcher>)
   add_test(NAME launcher_settings COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_launcher_settings.sh $<TARGET_FILE:nxnative-launcher>)
+  add_test(NAME launcher_users COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_launcher_users.sh $<TARGET_FILE:nxnative-launcher>)
 
   add_executable(t_shader_cache tests/t_shader_cache.c)
   target_link_libraries(t_shader_cache PRIVATE nxnative_shader ${CMAKE_DL_LIBS})

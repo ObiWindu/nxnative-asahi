@@ -53,13 +53,14 @@ Implemented and exercised by the Linux build:
   timed silent fallback;
 - SDL3 keyboard and gamepad input;
 - a graphical launcher with game discovery, frame-rate/render-scale/mute
-  settings, save backup/delete and per-game runtime selection;
+  settings, local save backup/delete, per-game runtime selection and local
+  user management (8 users, nicknames, per-user saves);
 - a Linux-native preparation path for NSP folders, Switch 2 `.nup` containers
   and dump folders, including DLC and update-only containers.
 
 Known gaps are listed in [docs/ASAHI_STATUS.md](docs/ASAHI_STATUS.md). Bindless
-pool arrays, descriptor arrays, NVN2 mesh/task replay, movies, rumble, motion,
-multiple controllers and applets are incomplete. Unsupported draws are refused
+pool arrays, descriptor arrays, NVN2 mesh/task replay, movies, motion,
+multiple controllers and NVN2 ray-tracing execution are incomplete. Unsupported draws are refused
 with a `[RED]` line rather than rendered incorrectly.
 
 ## Hardware and software requirements

@@ -47,7 +47,7 @@ enum {
     SDL_SCANCODE_RETURN = 40, SDL_SCANCODE_ESCAPE = 41, SDL_SCANCODE_BACKSPACE = 42,
     SDL_SCANCODE_TAB = 43, SDL_SCANCODE_SPACE = 44,
     SDL_SCANCODE_RIGHT = 79, SDL_SCANCODE_LEFT = 80, SDL_SCANCODE_DOWN = 81, SDL_SCANCODE_UP = 82,
-    SDL_SCANCODE_F1 = 58, SDL_SCANCODE_F2 = 59, SDL_SCANCODE_F5 = 62,
+    SDL_SCANCODE_F1 = 58, SDL_SCANCODE_F2 = 59, SDL_SCANCODE_F3 = 60, SDL_SCANCODE_F5 = 62,
 };
 static SDL_Window *(*p_SDL_CreateWindow)(const char *, int, int, uint64_t);
 static void (*p_SDL_DestroyWindow)(SDL_Window *);
@@ -68,6 +68,8 @@ static const char *(*p_SDL_GetError)(void);
 static void (*p_SDL_Delay)(uint32_t);
 static int (*p_SDL_ShowSimpleMessageBox)(uint32_t, const char *, const char *, SDL_Window *);
 static int (*p_SDL_GetWindowSizeInPixels)(SDL_Window *, int *, int *);
+static int (*p_SDL_StartTextInput)(SDL_Window *);
+static int (*p_SDL_StopTextInput)(SDL_Window *);
 
 static void *sdl;
 #define LOAD(n) do { *(void **)(&p_##n) = dlsym(sdl, #n); } while (0)
@@ -82,7 +84,9 @@ typedef struct {
 
 static game_t *games;
 static int ngames, cgames;
-static int selected, view;   // 0 list, 1 settings, 2 saves
+static int selected, view;   // 0 list, 1 settings, 2 saves, 3 users
+static int g_users_game = -1, g_user_row, g_user_edit;   // edit: 0 none, 1 add, 2 rename
+static char g_user_edit_buf[64];
 static int settings_row;
 static char status[512];
 static char root_default[1024];
@@ -178,6 +182,207 @@ static const char *scale_label(int i) {
     return l[i < 0 ? 4 : i > 4 ? 4 : i];
 }
 static const float scale_values[5] = {1.0f, 0.9f, 0.75f, 0.67f, 0.5f};
+
+// ---- local users (the native counterpart of LauncherUsers.swift's account picker) ----
+// The registry is the host's <DM_SAVE>.users file (dm/host/hle_account_users.c is the format authority:
+// "nxnative-users-1 %02x" plus optional "name <1..8> <nick>" lines in v2); it is read and written here
+// with the same strictness, so a registry this launcher writes parses in the runtime and vice versa. The
+// chosen user is the launcher's own preference (<cfg>/launcher.conf user=<1..8>), passed to the game as
+// DM_USER at launch; a DM_USER already in the environment (or the game's nxnative.env) fixes the user and
+// disables picking, exactly as the Swift picker's fixedEnv does.
+enum { MAX_USERS = 8, NICK_MAX = 32 };
+typedef struct { unsigned mask; char nick[MAX_USERS][NICK_MAX + 1]; int corrupt; } users_t;
+
+static int nick_valid(const char *nick) {
+    if (!nick || !*nick) return 0;
+    size_t len = strlen(nick);
+    if (len > NICK_MAX) return 0;
+    if (nick[0] == ' ' || nick[len - 1] == ' ') return 0;
+    const unsigned char *s = (const unsigned char *)nick;
+    for (size_t i = 0; i < len; ) {
+        unsigned char c = s[i];
+        if (c < 0x80) {
+            if (c < 0x20 || c == 0x7f) return 0;
+            i++;
+        } else if ((c & 0xe0) == 0xc0) {
+            if (i + 1 >= len || (s[i + 1] & 0xc0) != 0x80) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x1f) << 6) | (s[i + 1] & 0x3f);
+            if (cp < 0x80) return 0;
+            i += 2;
+        } else if ((c & 0xf0) == 0xe0) {
+            if (i + 2 >= len || (s[i + 1] & 0xc0) != 0x80 || (s[i + 2] & 0xc0) != 0x80) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x0f) << 12) | ((uint32_t)(s[i + 1] & 0x3f) << 6) | (s[i + 2] & 0x3f);
+            if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) return 0;
+            i += 3;
+        } else if ((c & 0xf8) == 0xf0) {
+            if (i + 3 >= len || (s[i + 1] & 0xc0) != 0x80 || (s[i + 2] & 0xc0) != 0x80 || (s[i + 3] & 0xc0) != 0x80) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3f) << 12) |
+                          ((uint32_t)(s[i + 2] & 0x3f) << 6) | (s[i + 3] & 0x3f);
+            if (cp < 0x10000 || cp > 0x10ffff) return 0;
+            i += 4;
+        } else return 0;
+    }
+    return 1;
+}
+static int parse_user_env(const char *v) {
+    if (!v || !*v) return -1;
+    if (v[0] < '1' || v[0] > '0' + MAX_USERS || v[1] != '\0') return -1;
+    return v[0] - '1';
+}
+static void users_path(const game_t *g, char *out, size_t n) {
+    snprintf(out, n, "%s/save.users", g->dir);
+}
+static int users_parse_buf(const char *buf, size_t total, users_t *u) {
+    memset(u, 0, sizeof *u);
+    if (!total || memchr(buf, 0, total)) return 0;
+    const char *p = buf, *end = buf + total;
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+    if (!len || len >= 256) return 0;
+    char line[256];
+    memcpy(line, p, len);
+    while (len && line[len - 1] == '\r') len--;
+    line[len] = 0;
+    unsigned mask = 0; char extra = 0;
+    int version = 0;
+    if (sscanf(line, "nxnative-users-1 %x %c", &mask, &extra) == 1) version = 1;
+    else if (sscanf(line, "nxnative-users-2 %x %c", &mask, &extra) == 1) version = 2;
+    else return 0;
+    if (!(mask & 1u) || mask >= (1u << MAX_USERS)) return 0;
+    unsigned seen_name = 0;
+    p = nl ? nl + 1 : end;
+    while (p < end) {
+        nl = memchr(p, '\n', (size_t)(end - p));
+        size_t l = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        p = nl ? nl + 1 : end;
+        if (l >= sizeof line) return 0;
+        memcpy(line, (nl ? nl : end) - l, l);
+        while (l && line[l - 1] == '\r') l--;
+        line[l] = 0;
+        if (!l || version < 2) return 0;
+        if (strncmp(line, "name ", 5) != 0) return 0;
+        if (line[5] < '1' || line[5] > '0' + MAX_USERS || line[6] != ' ') return 0;
+        int slot = line[5] - '1';
+        if (!(mask & (1u << slot)) || (seen_name & (1u << slot))) return 0;
+        const char *nick = line + 7;
+        if (!nick_valid(nick)) return 0;
+        snprintf(u->nick[slot], sizeof u->nick[slot], "%s", nick);
+        seen_name |= 1u << slot;
+    }
+    u->mask = mask;
+    return 1;
+}
+static users_t g_users;
+static void users_load(const game_t *g, users_t *u) {
+    memset(u, 0, sizeof *u);
+    u->mask = 1;
+    char path[1500];
+    users_path(g, path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return;   // missing registry: User 1 only, as the host reads it
+    char buf[2048];
+    size_t got = fread(buf, 1, sizeof buf, f);
+    int extra = got == sizeof buf && fgetc(f) != EOF;
+    fclose(f);
+    users_t parsed;
+    if (extra || !users_parse_buf(buf, got, &parsed)) {
+        u->mask = 0;
+        u->corrupt = 1;
+        return;
+    }
+    *u = parsed;
+}
+static int users_persist(const game_t *g, const users_t *u) {
+    if (!u->mask) return -1;
+    char path[1500], tmp[1600];
+    users_path(g, path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    int has_names = 0;
+    for (int i = 0; i < MAX_USERS; i++) if ((u->mask & (1u << i)) && u->nick[i][0]) has_names = 1;
+    char data[1024];
+    int n = snprintf(data, sizeof data, "nxnative-users-%d %02x\n", has_names ? 2 : 1, u->mask);
+    int ok = n > 0 && n < (int)sizeof data;
+    for (int i = 0; ok && i < MAX_USERS; i++) {
+        if (!((u->mask & (1u << i)) && u->nick[i][0])) continue;
+        int w = snprintf(data + n, sizeof data - (size_t)n, "name %d %s\n", i + 1, u->nick[i]);
+        if (w <= 0 || w >= (int)(sizeof data - (size_t)n)) ok = 0;
+        else n += w;
+    }
+    if (ok) {
+        size_t off = 0;
+        while (off < (size_t)n) {
+            ssize_t w = write(fd, data + off, (size_t)n - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = 0; break; }
+            off += (size_t)w;
+        }
+        if (ok && fsync(fd) != 0) ok = 0;
+    }
+    if (close(fd) != 0) ok = 0;
+    if (ok && rename(tmp, path) != 0) ok = 0;
+    if (!ok) unlink(tmp);
+    return ok ? 0 : -1;
+}
+static const char *user_fixed_env(void) {
+    const char *e = getenv("DM_USER");
+    return e && *e ? e : NULL;
+}
+static char *user_pref_path(char *out, size_t n) {
+    snprintf(out, n, "%s/launcher.conf", cfg_root());
+    return out;
+}
+static int user_pref_slot(void) {
+    char p[1400], line[256];
+    FILE *f = fopen(user_pref_path(p, sizeof p), "r");
+    if (!f) return -1;
+    int slot = -1;
+    while (fgets(line, sizeof line, f)) {
+        char k[64], v[64];
+        if (sscanf(line, "%63[^=]=%63s", k, v) == 2 && !strcmp(k, "user")) slot = parse_user_env(v);
+    }
+    fclose(f);
+    return slot;
+}
+static void user_pref_set(int slot) {
+    char p[1400];
+    FILE *f = fopen(user_pref_path(p, sizeof p), "w");
+    if (!f) return;
+    fprintf(f, "user=%d\n", slot + 1);
+    fclose(f);
+}
+static int users_effective_slot(const users_t *u) {
+    if (!u->mask) return 0;
+    const char *fixed = user_fixed_env();
+    int slot = fixed ? parse_user_env(fixed) : user_pref_slot();
+    return slot >= 0 && slot < MAX_USERS && (u->mask & (1u << slot)) ? slot : 0;
+}
+static void user_nickname(const users_t *u, int slot, char *out, size_t n) {
+    if (slot == 0) {
+        const char *e = getenv("DM_NICK");
+        if (e && *e) { snprintf(out, n, "%s", e); return; }
+    }
+    if (u->nick[slot][0]) snprintf(out, n, "%s", u->nick[slot]);
+    else if (slot == 0) snprintf(out, n, "Player");
+    else snprintf(out, n, "Player %d", slot + 1);
+}
+static int users_add(users_t *u, const char *nick) {
+    if (u->corrupt || !u->mask) return -1;
+    if (nick && *nick && !nick_valid(nick)) return -1;
+    for (int i = 1; i < MAX_USERS; i++) if (!(u->mask & (1u << i))) {
+        u->mask |= 1u << i;
+        snprintf(u->nick[i], sizeof u->nick[i], "%s", nick ? nick : "");
+        return i;
+    }
+    return -1;
+}
+static int users_rename(users_t *u, int slot, const char *nick) {
+    if (slot < 0 || slot >= MAX_USERS || u->corrupt || !(u->mask & (1u << slot))) return -1;
+    if (nick && *nick && !nick_valid(nick)) return -1;
+    snprintf(u->nick[slot], sizeof u->nick[slot], "%s", nick ? nick : "");
+    return 0;
+}
 
 static void add_game(const char *dir, const char *profile_dir) {
     char gp[1400]; snprintf(gp, sizeof gp, "%s/game.tsv", profile_dir);
@@ -317,6 +522,12 @@ static char **env_build(const game_t *g, char **buf, int *n) {
     if (g->fps) { snprintf(tmp, sizeof tmp, "DM_FPS_TARGET=%d", g->fps); v[(*n)++] = strdup(tmp); }
     if (g->scale_index != 0) { snprintf(tmp, sizeof tmp, "DM_RENDER_SCALE=%.2f", scale_values[g->scale_index]); v[(*n)++] = strdup(tmp); }
     if (g->mute) v[(*n)++] = strdup("DM_AUDIO_MUTE=1");
+    {   // the chosen user (the picker in the UI, or the launcher preference): DM_USER for slot > 0;
+        // the game's nxnative.env below still wins, as it does over the preference in the picker
+        users_t u; users_load(&games[selected], &u);
+        int slot = users_effective_slot(&u);
+        if (slot > 0) { snprintf(tmp, sizeof tmp, "DM_USER=%d", slot + 1); v[(*n)++] = strdup(tmp); }
+    }
     // Per-game overrides last: a packer or the player can set anything here.
     char envfile[1400]; snprintf(envfile, sizeof envfile, "%s/nxnative.env", g->dir);
     FILE *f = fopen(envfile, "r");
@@ -464,7 +675,7 @@ static void draw_list(SDL_Renderer *r, int w, int h) {
     rect(r, 0, 0, (float)w, 68, 30, 34, 46, 255);
     text(r, 24, 16, 2.0f, 235, 238, 250, "nxnative");
     text(r, 220, 24, 1.2f, 150, 160, 180, "native Switch games on Asahi Linux");
-    text(r, (float)w - 190, 24, 1.0f, 140, 150, 170, "F1 settings   F2 saves");
+    text(r, (float)w - 270, 24, 1.0f, 140, 150, 170, "F1 settings   F2 saves   F3 users");
     float top = 84, row = 44;
     int visible = (int)((h - top - 110) / row);
     if (visible < 1) visible = 1;
@@ -490,7 +701,16 @@ static void draw_list(SDL_Renderer *r, int w, int h) {
         text(r, 24, (float)h - 56, 1.0f, 170, 180, 200, g->dir);
         text(r, (float)w - 300, (float)h - 78, 1.0f, 170, 180, 200, g->runtime[0] ? g->runtime : "no runtime found");
     }
-    text(r, 24, (float)h - 28, 1.0f, 130, 140, 160, "Up/Down select   Enter play   F1 settings   F2 saves   R rescan   Q quit");
+    text(r, 24, (float)h - 28, 1.0f, 130, 140, 160, "Up/Down select   Enter play   F1 settings   F2 saves   F3 users   R rescan   Q quit");
+    if (ngames) {
+        users_t u; users_load(&games[selected], &u);
+        int slot = users_effective_slot(&u);
+        char nick[64];
+        user_nickname(&u, slot, nick, sizeof nick);
+        char ul[160];
+        snprintf(ul, sizeof ul, "User %d: %s", slot + 1, nick);
+        text(r, (float)w - 340, (float)h - 56, 1.0f, 170, 180, 200, ul);
+    }
     if (status[0]) text(r, (float)w - 340, (float)h - 28, 1.0f, 240, 200, 140, status);
 }
 
@@ -535,6 +755,68 @@ static void draw_saves(SDL_Renderer *r, int w, int h) {
     if (status[0]) text(r, 24, (float)h - 34, 1.0f, 240, 200, 140, status);
 }
 
+static int users_reload(int force) {
+    if (!ngames) return 0;
+    if (force || g_users_game != selected) {
+        users_load(&games[selected], &g_users);
+        g_users_game = selected;
+        g_user_row = 0;
+        int slot = users_effective_slot(&g_users);
+        int row = 0;
+        for (int i = 0; i < MAX_USERS; i++) if (g_users.mask & (1u << i)) { if (i == slot) g_user_row = row; row++; }
+    }
+    return g_users.mask ? 1 : 0;
+}
+static int users_count(void) { int n = 0; for (int i = 0; i < MAX_USERS; i++) n += !!(g_users.mask & (1u << i)); return n; }
+static int users_slot_at_row(int row) {
+    for (int i = 0; i < MAX_USERS; i++) if (g_users.mask & (1u << i)) { if (!row) return i; row--; }
+    return 0;
+}
+static void draw_users(SDL_Renderer *r, int w, int h) {
+    rect(r, 0, 0, (float)w, (float)h, 22, 24, 32, 255);
+    rect(r, 0, 0, (float)w, 68, 30, 34, 46, 255);
+    text(r, 24, 16, 2.0f, 235, 238, 250, "Users");
+    if (!ngames) return;
+    game_t *g = &games[selected];
+    text(r, 24, 84, 1.2f, 150, 160, 180, g->name);
+    int fixed = user_fixed_env() != NULL;
+    int eff = users_effective_slot(&g_users);
+    float y = 140;
+    for (int i = 0; i < MAX_USERS; i++) {
+        if (!(g_users.mask & (1u << i))) continue;
+        char nick[64];
+        user_nickname(&g_users, i, nick, sizeof nick);
+        int dup = 0;
+        for (int j = 0; j < MAX_USERS; j++) {
+            if (j == i || !(g_users.mask & (1u << j))) continue;
+            char other[64];
+            user_nickname(&g_users, j, other, sizeof other);
+            if (!strcmp(other, nick)) dup = 1;
+        }
+        char label[128];
+        if (dup) snprintf(label, sizeof label, "%s (User %d)", nick, i + 1);
+        else snprintf(label, sizeof label, "%s", nick);
+        int row = 0;
+        for (int j = 0; j < i; j++) row += !!(g_users.mask & (1u << j));
+        if (row == g_user_row && !g_user_edit) rect(r, 20, y - 8, (float)w - 40, 44, 52, 82, 124, 255);
+        text(r, 36, y, 1.4f, 235, 238, 250, i == eff ? "* " : "  ");
+        text(r, 64, y, 1.4f, 235, 238, 250, label);
+        y += 48;
+    }
+    if (!g_users.mask) text(r, 36, y, 1.2f, 230, 180, 120, "User 1");   // corrupt registry: User 1 only (Swift's fallback)
+    y += 12;
+    if (g_users.corrupt) text(r, 36, y, 1.0f, 230, 180, 120, "User list could not be read; using User 1.");
+    else if (fixed) text(r, 36, y, 1.0f, 150, 160, 180, "User is set at launch (DM_USER); picking is disabled.");
+    else text(r, 36, y, 1.0f, 150, 160, 180, "Enter selects   A add user   R rename   Esc back");
+    if (g_user_edit) {
+        char line[160];
+        snprintf(line, sizeof line, "%s: %s_", g_user_edit == 1 ? "Add User" : "Rename User", g_user_edit_buf);
+        text(r, 36, y + 36, 1.4f, 200, 220, 240, line);
+        text(r, 36, y + 68, 1.0f, 150, 160, 180, "Enter save   Esc cancel   (blank: default name)");
+    }
+    if (status[0]) text(r, 24, (float)h - 34, 1.0f, 240, 200, 140, status);
+}
+
 static int run_ui(void) {
     sdl = dlopen("libSDL3.so.0", RTLD_NOW | RTLD_LOCAL);
     if (!sdl) sdl = dlopen("libSDL3.so", RTLD_NOW | RTLD_LOCAL);
@@ -544,6 +826,8 @@ static int run_ui(void) {
     LOAD(SDL_RenderDebugText); LOAD(SDL_RenderPresent); LOAD(SDL_SetRenderScale); LOAD(SDL_PollEvent);
     LOAD(SDL_GetKeyboardState); LOAD(SDL_InitSubSystem); LOAD(SDL_Quit); LOAD(SDL_GetError);
     LOAD(SDL_Delay); LOAD(SDL_ShowSimpleMessageBox); LOAD(SDL_GetWindowSizeInPixels);
+    *(void **)&p_SDL_StartTextInput = dlsym(sdl, "SDL_StartTextInput");
+    *(void **)&p_SDL_StopTextInput = dlsym(sdl, "SDL_StopTextInput");
     if (!p_SDL_CreateWindow || !p_SDL_CreateRenderer || !p_SDL_RenderDebugText) {
         fprintf(stderr, "SDL3 is missing the renderer API\n"); return 1;
     }
@@ -560,7 +844,20 @@ static int run_ui(void) {
         int nk = 0;
         const uint8_t *ks = p_SDL_GetKeyboardState(&nk);
         SDL_Event ev;
-        while (p_SDL_PollEvent(&ev)) {}
+        while (p_SDL_PollEvent(&ev)) {
+            if (view == 3 && g_user_edit) {
+                uint32_t type; memcpy(&type, ev.data, 4);
+                if (type == 0x303) {   // SDL_EVENT_TEXT_INPUT: text at offset 16
+                    const char *txt; memcpy(&txt, ev.data + 16, sizeof txt);
+                    if (txt) {
+                        size_t cur = strlen(g_user_edit_buf), add = strlen(txt);
+                        if (cur + add >= sizeof g_user_edit_buf) add = sizeof g_user_edit_buf - 1 - cur;
+                        memcpy(g_user_edit_buf + cur, txt, add);
+                        g_user_edit_buf[cur + add] = 0;
+                    }
+                }
+            }
+        }
         #define PRESS(k) (nk > (k) && ks[(k)] && !prev[(k)])
         int up = PRESS(SDL_SCANCODE_UP) || PRESS(SDL_SCANCODE_W);
         int down = PRESS(SDL_SCANCODE_DOWN) || PRESS(SDL_SCANCODE_S);
@@ -568,7 +865,7 @@ static int run_ui(void) {
         int right = PRESS(SDL_SCANCODE_RIGHT) || PRESS(SDL_SCANCODE_D);
         int enter = PRESS(SDL_SCANCODE_RETURN) || PRESS(SDL_SCANCODE_SPACE);
         int esc = PRESS(SDL_SCANCODE_ESCAPE);
-        int f1 = PRESS(SDL_SCANCODE_F1), f2 = PRESS(SDL_SCANCODE_F2), f5 = PRESS(SDL_SCANCODE_F5);
+        int f1 = PRESS(SDL_SCANCODE_F1), f2 = PRESS(SDL_SCANCODE_F2), f3 = PRESS(SDL_SCANCODE_F3), f5 = PRESS(SDL_SCANCODE_F5);
         int q = PRESS(SDL_SCANCODE_Q);
         int b = PRESS(SDL_SCANCODE_B), del = PRESS(SDL_SCANCODE_D), rkey = PRESS(SDL_SCANCODE_R);
         if (nk > 0 && nk < (int)sizeof prev) memcpy(prev, ks, (size_t)nk);
@@ -580,6 +877,7 @@ static int run_ui(void) {
             }
             if (f1) { view = 1; settings_row = 0; status[0] = 0; }
             if (f2) { view = 2; status[0] = 0; delete_armed = 0; }
+            if (f3) { view = 3; status[0] = 0; g_user_edit = 0; users_reload(1); }
             if (f5) { scan_games(); set_status("Rescanned: %d game%s", ngames, ngames == 1 ? "" : "s"); }
             if (q || esc) running = 0;
         } else if (view == 1) {
@@ -599,7 +897,7 @@ static int run_ui(void) {
             }
             if (PRESS(SDL_SCANCODE_S)) settings_save(&games[selected]);
             if (esc || f1) view = 0;
-        } else {
+        } else if (view == 2) {
             if (b && ngames) backup_save(&games[selected]);
             if (rkey && ngames) restore_save(&games[selected]);
             if (del && ngames) {
@@ -607,6 +905,60 @@ static int run_ui(void) {
                 else { delete_save(&games[selected]); delete_armed = 0; }
             }
             if (esc || f2) view = 0;
+        } else if (view == 3) {
+            int fixed = user_fixed_env() != NULL;
+            if (g_user_edit) {
+                if (PRESS(SDL_SCANCODE_BACKSPACE)) {
+                    size_t n = strlen(g_user_edit_buf);
+                    if (n) g_user_edit_buf[n - 1] = 0;
+                }
+                if (enter || esc) {
+                    int commit = enter && !esc, edit = g_user_edit;
+                    g_user_edit = 0;
+                    if (p_SDL_StopTextInput) p_SDL_StopTextInput(win);
+                    if (commit && ngames) {
+                        char *name = g_user_edit_buf;
+                        while (*name == ' ') name++;
+                        char *end = name + strlen(name);
+                        while (end > name && end[-1] == ' ') *--end = 0;
+                        const char *nick = *name ? name : NULL;
+                        if (nick && !nick_valid(nick)) set_status("Names are 1 to 32 UTF-8 bytes without control characters");
+                        else if (edit == 1) {
+                            users_t u; users_load(&games[selected], &u);
+                            int slot = users_add(&u, nick);
+                            if (slot < 0 || users_persist(&games[selected], &u)) set_status("The user could not be saved");
+                            else { user_pref_set(slot); users_reload(1); set_status("User %d added", slot + 1); }
+                        } else {
+                            int slot = users_slot_at_row(g_user_row);
+                            if (users_rename(&g_users, slot, nick) || users_persist(&games[selected], &g_users)) set_status("The name could not be saved");
+                            else { users_reload(1); set_status("User %d renamed", slot + 1); }
+                        }
+                    }
+                }
+            } else {
+                int n = users_count();
+                if (up && n) g_user_row = (g_user_row + n - 1) % n;
+                if (down && n) g_user_row = (g_user_row + 1) % n;
+                if (enter && n && !fixed) {
+                    int slot = users_slot_at_row(g_user_row);
+                    user_pref_set(slot);
+                    set_status(slot ? "Playing as user %d" : "Playing as User 1");
+                }
+                if (PRESS(SDL_SCANCODE_A) && !fixed && !g_users.corrupt) {
+                    if (users_count() >= MAX_USERS) set_status("All %d user slots are taken", MAX_USERS);
+                    else {
+                        g_user_edit = 1;
+                        g_user_edit_buf[0] = 0;
+                        if (p_SDL_StartTextInput) p_SDL_StartTextInput(win);
+                    }
+                }
+                if (rkey && !fixed && !g_users.corrupt && n) {
+                    g_user_edit = 2;
+                    snprintf(g_user_edit_buf, sizeof g_user_edit_buf, "%s", g_users.nick[users_slot_at_row(g_user_row)]);
+                    if (p_SDL_StartTextInput) p_SDL_StartTextInput(win);
+                }
+                if (esc || f3) view = 0;
+            }
         }
         int w = 980, h = 640;
         if (p_SDL_GetWindowSizeInPixels) p_SDL_GetWindowSizeInPixels(win, &w, &h);
@@ -614,6 +966,7 @@ static int run_ui(void) {
         p_SDL_SetRenderScale(ren, 1, 1);
         if (view == 0) draw_list(ren, w, h);
         else if (view == 1) draw_settings(ren, w, h);
+        else if (view == 3) draw_users(ren, w, h);
         else draw_saves(ren, w, h);
         p_SDL_RenderPresent(ren);
         frames++;
@@ -667,6 +1020,45 @@ int main(int argc, char **argv) {
             return rc == 0 ? 0 : 1;
         }
         fprintf(stderr, "no game with title id %s\n", argv[2]); return 1;
+    }
+    if (argc > 2 && (!strcmp(argv[1], "--users") || !strcmp(argv[1], "--add-user") || !strcmp(argv[1], "--rename-user") || !strcmp(argv[1], "--set-user"))) {
+        game_t *g = NULL;
+        for (int i = 0; i < ngames; i++) if (!strcmp(games[i].id, argv[2])) g = &games[i];
+        if (!g) { fprintf(stderr, "no game with title id %s\n", argv[2]); return 1; }
+        users_t u;
+        users_load(&games[selected], &u);
+        if (!strcmp(argv[1], "--users")) {
+            int eff = users_effective_slot(&u);
+            if (u.corrupt || !u.mask) { printf("0\t(corrupt registry; using User 1)\n"); return 0; }
+            for (int i = 0; i < MAX_USERS; i++) if (u.mask & (1u << i)) {
+                char nick[64];
+                user_nickname(&u, i, nick, sizeof nick);
+                printf("%d\t%s%s\n", i, nick, i == eff ? "\t(selected)" : "");
+            }
+            return 0;
+        }
+        if (!strcmp(argv[1], "--add-user")) {
+            const char *nick = argc > 3 ? argv[3] : NULL;
+            int slot = users_add(&u, nick);
+            if (slot < 0 || users_persist(g, &u)) { fprintf(stderr, "could not add user\n"); return 1; }
+            user_pref_set(slot);
+            printf("added user %d\n", slot + 1);
+            return 0;
+        }
+        if (!strcmp(argv[1], "--rename-user")) {
+            if (argc < 4) { fprintf(stderr, "usage: --rename-user <title-id> <1..8> [name]\n"); return 1; }
+            int slot = parse_user_env(argv[3]);
+            if (slot < 0 || users_rename(&u, slot, argc > 4 ? argv[4] : NULL) || users_persist(g, &u)) { fprintf(stderr, "could not rename user %s\n", argv[3]); return 1; }
+            printf("renamed user %d\n", slot + 1);
+            return 0;
+        }
+        // --set-user
+        if (argc < 4) { fprintf(stderr, "usage: --set-user <title-id> <1..8>\n"); return 1; }
+        int slot = parse_user_env(argv[3]);
+        if (slot < 0 || !(u.mask & (1u << slot))) { fprintf(stderr, "user %s is not registered\n", argv[3]); return 1; }
+        user_pref_set(slot);
+        printf("user %d selected\n", slot + 1);
+        return 0;
     }
     if (!isatty(0) && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) {
         fprintf(stderr, "no graphical session (set DISPLAY or WAYLAND_DISPLAY), or use --list\n");

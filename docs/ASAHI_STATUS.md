@@ -82,7 +82,9 @@ The same claim discipline applies to everything the tests cover; see
   Pipeline-state precompilation from those captures is not implemented. NUP and
   dump builds need no keys.
 - Graphical launcher: game library scan, keyboard navigation, per-game settings
-  (frame rate, render scale, mute), local save backup/restore/delete, and launch with
+  (frame rate, render scale, mute), local users (the F3 picker: select/add/rename
+  over the host's `<save>.users` registry, passed to the game as `DM_USER`),
+  local save backup/restore/delete, and launch with
   the prepared game folder and environment.
 
 ### Graphics
@@ -184,6 +186,7 @@ the 42–65 s window, 0 red lines). The SDL offscreen and headless surface tests
 | `launcher_ui` | Launcher window, renderer and two UI frames under `SDL_VIDEODRIVER=dummy` |
 | `launcher_saves` | Save backup and delete confined to the game folder |
 | `launcher_settings` | Per-game settings become the runtime environment (fps, render scale, mute) |
+| `launcher_users` | Local users: registry read/write in the host format, preference, `DM_USER` at launch, corrupt-registry fallback |
 
 The launcher UI is exercised through SDL's dummy driver. The Vulkan blit and
 swapchain recreation were also exercised directly on Honeykrisp in a private
