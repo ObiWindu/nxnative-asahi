@@ -2048,6 +2048,9 @@ typedef struct {
 } tid_fast_ent;
 enum { TID_FAST_N = 16384 };
 static tid_fast_ent g_tid_fast[TID_FAST_N];
+static void tid_fast_invalidate_id(int id) {
+    g_tid_fast[id & (TID_FAST_N - 1)].e = NULL;
+}
 
 // One guest texture id -> sampled image view. Uploads the guest storage when the
 // GPU has not written it since the last CPU write.
@@ -2353,7 +2356,7 @@ static tex_ent *texid_image(int id, VkImageViewType type, VkImageView *view, con
     uint64_t ep0 = atomic_load_explicit(&g_tid_epoch, memory_order_acquire);
     if (!(ep0 & 1)) {
         tid_fast_ent *fc = &g_tid_fast[id & (TID_FAST_N - 1)];
-        if (fc->id == id && fc->tid_epoch == ep0 && fc->e && fc->serial) {
+        if (fc->id == id && fc->e && fc->serial) {
             tex_ent *fe = fc->e;
             // The entry may have been retired and its slot reused since the
             // cache was populated (retires no longer bump the epoch above):
@@ -2794,6 +2797,8 @@ static inline void staging_mask_set(uint64_t *mask, uint32_t idx) {
 }
 
 static void staging_cache_clear(void) {
+    g_placed_ubo_lo = UINT64_MAX;
+    g_placed_ubo_hi = 0;
     if (!g_staging_cache_active) return;
     memset(g_ubo_cache, 0, sizeof g_ubo_cache);
     memset(g_idx_cache, 0, sizeof g_idx_cache);
@@ -3139,11 +3144,13 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
     feedback_draw feedback = {.cb = cb, .draw = ++g_feedback_draw};
     for (int i = 0; i < ncolor; i++) {
         if (color[i] == VK_FORMAT_UNDEFINED) continue;
+        if (((g_st.chmask.mask >> (4 * i)) & 0xf) == 0) continue;
         feedback.attachments[feedback.count++] = (feedback_attachment){
             ce[i], g_rt.has_cview[i] ? &g_rt.cview[i] : NULL,
         };
     }
-    if (de) feedback.attachments[feedback.count++] = (feedback_attachment){
+    int de_writes = de && (g_st.ds.dw || (g_st.ds.st && (g_st.st_wmask[0] || g_st.st_wmask[1])));
+    if (de_writes) feedback.attachments[feedback.count++] = (feedback_attachment){
         de, g_rt.has_dview ? &g_rt.dview : NULL,
     };
 
@@ -3330,6 +3337,15 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
                         if (ext < copy_n) copy_n = ext;
                     }
                     size_t padded = r->fixed > 0 && (size_t)r->fixed > copy_n ? (size_t)r->fixed : copy_n;
+                    if (uniform && padded <= n && padded <= g_vk.caps.props.limits.maxUniformBufferRange &&
+                        (addr & (g_vk.caps.props.limits.minUniformBufferOffsetAlignment - 1)) == 0 &&
+                        !ub_dyn_overlaps(addr, padded) && !compute_write_overlaps(addr, padded) &&
+                        placed_pool_find(addr, padded, &buf, &offset)) {
+                        range = padded;
+                        if (addr < g_placed_ubo_lo) g_placed_ubo_lo = addr;
+                        if (addr + padded > g_placed_ubo_hi) g_placed_ubo_hi = addr + padded;
+                        break;
+                    }
                     if (uniform && padded <= 1024 * 1024) {
                         uint32_t uh = (uint32_t)((addr >> 4) * 2654435761ull) & (UBO_CACHE_N - 1);
                         ubo_cache_ent *uc = &g_ubo_cache[uh];
@@ -3375,6 +3391,16 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
                     }
                     if (trace_draw) LOG("[nvn/vk] storage read stage %d slot %d %#llx+%zu",
                         st, slot, (unsigned long long)g_st.ssbo[st][slot].addr, n);
+                    {
+                        uint64_t saddr = g_st.ssbo[st][slot].addr;
+                        VkDeviceSize salign = g_vk.caps.props.limits.minStorageBufferOffsetAlignment;
+                        if (!r->rw && n > 0 && salign && (saddr & (salign - 1)) == 0 &&
+                            !ub_dyn_overlaps(saddr, n) && !compute_write_overlaps(saddr, n) &&
+                            placed_pool_find(saddr, n, &buf, &offset)) {
+                            range = n;
+                            break;
+                        }
+                    }
                     hbuf *b = &hb[nhb];
                     if (hbuf_make(b, (const void *)(uintptr_t)g_st.ssbo[st][slot].addr, n) != 0) { ok = 0; break; }
                     nhb++; buf = b->buf;
@@ -4041,11 +4067,11 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
             uint32_t inst = da->instances ? (uint32_t)da->instances : 1;
             vkCmdDraw(cb, draw_count, inst, (uint32_t)da->first, (uint32_t)da->base_instance);
         }
-        for (int i = 0; i < ncolor; i++) if (color[i] != VK_FORMAT_UNDEFINED) {
+        for (int i = 0; i < ncolor; i++) if (color[i] != VK_FORMAT_UNDEFINED && ((g_st.chmask.mask >> (4 * i)) & 0xf) != 0) {
             ce[i]->gpu_dirty = 1;
             ce[i]->wgen++;
         }
-        if (de) {
+        if (de_writes) {
             de->gpu_dirty = 1;
             de->wgen++;
         }

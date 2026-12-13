@@ -286,6 +286,41 @@ static void fb_cache_drop_view(VkImageView iv);
 static void staging_cache_clear(void);
 static void staging_cache_invalidate_range(uint64_t addr, uint64_t size);
 static void desc_cache_reset(void);
+static void tid_fast_invalidate_id(int id);
+enum { UB_DYN_N = 1024 };
+static uint64_t g_ub_dyn_pages[UB_DYN_N];
+static int g_ub_dyn_overflow;
+static uint64_t g_placed_ubo_lo = UINT64_MAX, g_placed_ubo_hi;
+static void ub_dyn_mark(uint64_t addr, uint64_t size) {
+    if (!size || g_ub_dyn_overflow) return;
+    uint64_t p0 = addr >> 12, p1 = (addr + size - 1) >> 12;
+    for (uint64_t pg = p0; pg <= p1; pg++) {
+        uint64_t key = pg + 1;
+        uint32_t h = (uint32_t)(pg * 2654435761ull) & (UB_DYN_N - 1);
+        int placed = 0;
+        for (int probe = 0; probe < 16; probe++) {
+            uint32_t idx = (h + (uint32_t)probe) & (UB_DYN_N - 1);
+            if (g_ub_dyn_pages[idx] == key) { placed = 1; break; }
+            if (g_ub_dyn_pages[idx] == 0) { g_ub_dyn_pages[idx] = key; placed = 1; break; }
+        }
+        if (!placed) { g_ub_dyn_overflow = 1; return; }
+    }
+}
+static int ub_dyn_overlaps(uint64_t addr, uint64_t size) {
+    if (g_ub_dyn_overflow) return 1;
+    if (!size) return 0;
+    uint64_t p0 = addr >> 12, p1 = (addr + size - 1) >> 12;
+    for (uint64_t pg = p0; pg <= p1; pg++) {
+        uint64_t key = pg + 1;
+        uint32_t h = (uint32_t)(pg * 2654435761ull) & (UB_DYN_N - 1);
+        for (int probe = 0; probe < 16; probe++) {
+            uint32_t idx = (h + (uint32_t)probe) & (UB_DYN_N - 1);
+            if (g_ub_dyn_pages[idx] == key) return 1;
+            if (g_ub_dyn_pages[idx] == 0) break;
+        }
+    }
+    return 0;
+}
 // A finalized texture's Vulkan objects go here from the guest thread, which
 // does not hold the replay lock; the next submission drains the list (under
 // the lock) so their destruction follows the batch that may still read them.
@@ -2494,6 +2529,7 @@ void mtl_reg_tex(int id, const tex_t *t, const view_t *v) {
     e->t = *t; e->gone = 0;
     e->has_view = v != NULL;
     if (v) e->v = *v;
+    tid_fast_invalidate_id(id);
     atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     mu_unlock();
     mtl_tex_init(t);
@@ -2503,6 +2539,7 @@ void mtl_reg_tex_gone(int id) {
     atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     tex_id_ent *e = tid_find(id);
     if (e && !e->gone) e->gone = 1;
+    tid_fast_invalidate_id(id);
     atomic_fetch_add_explicit(&g_tid_epoch, 1, memory_order_release);
     mu_unlock();
 }
@@ -3816,6 +3853,9 @@ void mtl_exec(const uint8_t *p) {
             memcpy(&n, a + 8, 8);
             if (compute_write_overlaps(d, n)) sub_flush();
             if (d && n) {
+                if (g_placed_ubo_lo < g_placed_ubo_hi && d < g_placed_ubo_hi && d + n > g_placed_ubo_lo)
+                    sub_flush();
+                ub_dyn_mark(d, n);
                 staging_cache_invalidate_range(d, n);
                 memcpy((void *)(uintptr_t)d, a + 16, n);
             }
