@@ -636,7 +636,9 @@ static uint8_t desc_kind_of(const nvn_desc_bind *d, const nvn_refl_bind *r) {
     if (!strcmp(k, DMSH_KIND_C1)) return NVDK_C1;
     if (!strcmp(k, DMSH_KIND_DRVCB)) return NVDK_DRVCB;
     if (!strcmp(k, DMSH_KIND_CBUF)) return NVDK_CBUF;
-    if (!strcmp(k, DMSH_KIND_SBUF) || !strcmp(k, DMSH_KIND_SBUF_PUSH)) return NVDK_SBUF;
+    if (!strcmp(k, DMSH_KIND_SBUF)) return NVDK_SBUF;
+    if (!strcmp(k, DMSH_KIND_SBUF_PUSH)) return NVDK_SBUF_PUSH;
+    if (!strcmp(k, DMSH_KIND_SBUF_UBO)) return NVDK_SBUF_UBO;
     if (!strcmp(k, DMSH_KIND_CBSIZE)) return NVDK_CBSIZE;
     if (!strcmp(k, DMSH_KIND_SBLEN)) return NVDK_SBLEN;
     if (!strcmp(k, DMSH_KIND_GMEM_MAP)) return NVDK_GMEM_MAP;
@@ -1487,10 +1489,11 @@ static VkSampler sampler_get_impl(int sid, uint64_t *generation, int nocmp) {
 static void drv_fill(uint8_t *d, int bank, int st, const char *shader_key) {
     memset(d, 0, DMSH_DRV_SIZE);
     if (bank == 0) {
-        static const unsigned bases[6] = {DMSH_C0_SSBO_VS, DMSH_C0_SSBO_CS, DMSH_C0_SSBO_GS, 0, 0, DMSH_C0_SSBO_CS};
+        static const unsigned bases[6] = {DMSH_C0_SSBO_VS, DMSH_C0_SSBO_PS, DMSH_C0_SSBO_GS, 0, 0, DMSH_C0_SSBO_CS};
         unsigned base = st < 6 ? bases[st] : 0;
         if (st == 5) {
             memcpy(d + DMSH_C0_DISPATCH, g_st.dispatch, sizeof g_st.dispatch);
+            memcpy(d + DMSH_C0_DISPATCH_NVN2, g_st.dispatch, sizeof g_st.dispatch);
             if (g_debug)
                 LOG("[nvn/vk] shader %s driver c0 stage=%d dispatch=(%u,%u,%u)", shader_key, st,
                     g_st.dispatch[0], g_st.dispatch[1], g_st.dispatch[2]);
@@ -3470,9 +3473,58 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
                 }
                 break;
             }
+            case NVDK_SBUF_PUSH:
+            case NVDK_SBUF_UBO: {
+                uint64_t saddr = 0;
+                uint64_t ssize = 0;
+                if (d->kind_id == NVDK_SBUF_PUSH) {
+                    if (r->off >= 0 && (size_t)r->off + 8 <= sizeof g_st.push[0]) {
+                        memcpy(&saddr, g_st.push[0] + r->off, 8);
+                        if ((size_t)r->off + 12 <= sizeof g_st.push[0]) {
+                            uint32_t sz32 = 0; memcpy(&sz32, g_st.push[0] + r->off + 8, 4);
+                            ssize = sz32;
+                        }
+                    }
+                } else {
+                    int slot = r->reg;
+                    if (slot >= 0 && slot < 16 && g_st.ubo[st][slot].addr && r->off >= 0 &&
+                        (uint64_t)r->off + 8 <= g_st.ubo[st][slot].size) {
+                        memcpy(&saddr, (const uint8_t *)(uintptr_t)g_st.ubo[st][slot].addr + r->off, 8);
+                        if ((uint64_t)r->off + 12 <= g_st.ubo[st][slot].size) {
+                            uint32_t sz32 = 0; memcpy(&sz32, (const uint8_t *)(uintptr_t)g_st.ubo[st][slot].addr + r->off + 8, 4);
+                            ssize = sz32;
+                        }
+                    }
+                }
+                if (!saddr) {
+                    uint8_t zero[16] = {0}; hbuf *b = &hb[nhb]; if (hbuf_make(b, zero, 16) != 0) { ok = 0; break; } nhb++; buf = b->buf;
+                    break;
+                }
+                if (r->rw) {
+                    sbuf_wrote = 1;
+                    if (nsbuf_ranges < 64) {
+                        sbuf_ranges[nsbuf_ranges][0] = saddr;
+                        sbuf_ranges[nsbuf_ranges][1] = ssize ? ssize : 65536;
+                        nsbuf_ranges++;
+                    } else sbuf_ranges_overflow = 1;
+                }
+                VkDeviceSize salign = g_vk.caps.props.limits.minStorageBufferOffsetAlignment;
+                uint64_t bind_sz = ssize ? ssize : 65536;
+                if (salign && (saddr & (salign - 1)) == 0 && placed_pool_find(saddr, bind_sz, &buf, &offset)) {
+                    range = ssize ? ssize : VK_WHOLE_SIZE;
+                    break;
+                }
+                hbuf *b = &hb[nhb];
+                if (hbuf_make(b, (const void *)(uintptr_t)saddr, (size_t)bind_sz) != 0) { ok = 0; break; }
+                nhb++; buf = b->buf;
+                break;
+            }
             case NVDK_CBSIZE: {
                 uint32_t sz[DMSH_CBSIZE_SLOTS] = {0};
-                for (int q = 0; q < DMSH_CBSIZE_SLOTS; q++) sz[q] = (uint32_t)g_st.ubo[st][q].size;
+                for (int q = 0; q < DMSH_CBSIZE_SLOTS; q++) {
+                    uint32_t s = (uint32_t)g_st.ubo[st][q].size;
+                    sz[q] = s ? ((s + 0xffu) & ~0xffu) : 0;
+                }
                 hbuf *b = &hb[nhb];
                 if (make_uniform(b, sz, sizeof sz) != 0) { ok = 0; break; }
                 nhb++; buf = b->buf;
@@ -4360,7 +4412,7 @@ static void nvkd_dispatch(const p_dispatch *d) {
     for (int k = 0; k < sh->ndesc && ok; k++) {
         nvn_desc_bind *db = &sh->desc[k];
         const nvn_refl_bind *r = db->refl >= 0 ? &sh->rb[db->refl] : NULL;
-        VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize range = VK_WHOLE_SIZE; VkImageView iv = VK_NULL_HANDLE; VkSampler sm = VK_NULL_HANDLE;
+        VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize offset = 0, range = VK_WHOLE_SIZE; VkImageView iv = VK_NULL_HANDLE; VkSampler sm = VK_NULL_HANDLE;
         int first_hbuf = nhb;
         int support = r ? !strcmp(r->kind, DMSH_KIND_SUPPORT) : !strcmp(db->name, "support_buffer");
         if (!r && !support) { LOG("[RED] [nvn/vk] compute binding %u (%s) has no reflection entry", db->binding, db->name); ok = 0; break; }
@@ -4420,26 +4472,78 @@ static void nvkd_dispatch(const p_dispatch *d) {
             hbuf *b = &hb[nhb];
             if (hbuf_make(b, (const void *)(uintptr_t)g_st.ubo[5][slot].addr, n) != 0) { ok = 0; break; }
             nhb++; buf = b->buf;
-        } else if (!strcmp(kind, DMSH_KIND_SBUF) || !strcmp(kind, DMSH_KIND_SBUF_PUSH)) {
+        } else if (!strcmp(kind, DMSH_KIND_SBUF)) {
             int slot = r->reg;
             if (slot < 0 || slot >= 16 || !g_st.ssbo[5][slot].addr) { ok = 0; break; }
             size_t n = (size_t)g_st.ssbo[5][slot].size;
             if (g_draw_at_enabled && g_draw_at == g_present_count)
                 LOG("[nvn/vk] compute %s storage slot %d %#llx+%zu %s", sh->key, slot,
                     (unsigned long long)g_st.ssbo[5][slot].addr, n, r->rw ? "write" : "read");
-            hbuf *b = &hb[nhb];
-            if (hbuf_make(b, (const void *)(uintptr_t)g_st.ssbo[5][slot].addr, n) != 0) { ok = 0; break; }
-            nhb++; buf = b->buf;
-            if (r->rw && n) {
-                if (nout >= (int)(sizeof outs / sizeof *outs)) {
-                    LOG("[RED] [nvn/vk] compute storage-buffer copyback capacity exceeded");
-                    ok = 0; break;
+            uint64_t saddr = g_st.ssbo[5][slot].addr;
+            VkDeviceSize salign = g_vk.caps.props.limits.minStorageBufferOffsetAlignment;
+            if (!r->rw && n > 0 && salign && (saddr & (salign - 1)) == 0 &&
+                !ub_dyn_overlaps(saddr, n) && !compute_write_overlaps(saddr, n) &&
+                placed_pool_find(saddr, n, &buf, &offset)) {
+                range = n;
+            } else {
+                hbuf *b = &hb[nhb];
+                if (hbuf_make(b, (const void *)(uintptr_t)saddr, n) != 0) { ok = 0; break; }
+                nhb++; buf = b->buf;
+                if (r->rw && n) {
+                    if (nout >= (int)(sizeof outs / sizeof *outs)) {
+                        LOG("[RED] [nvn/vk] compute storage-buffer copyback capacity exceeded");
+                        ok = 0; break;
+                    }
+                    outs[nout++] = (ssbo_out){b, saddr, n};
                 }
-                outs[nout++] = (ssbo_out){b, g_st.ssbo[5][slot].addr, n};
+            }
+        } else if (!strcmp(kind, DMSH_KIND_SBUF_PUSH) || !strcmp(kind, DMSH_KIND_SBUF_UBO)) {
+            uint64_t saddr = 0, ssize = 0;
+            if (!strcmp(kind, DMSH_KIND_SBUF_PUSH)) {
+                if (r->off >= 0 && (size_t)r->off + 8 <= sizeof g_st.push[1]) {
+                    memcpy(&saddr, g_st.push[1] + r->off, 8);
+                    if ((size_t)r->off + 12 <= sizeof g_st.push[1]) {
+                        uint32_t sz32 = 0; memcpy(&sz32, g_st.push[1] + r->off + 8, 4);
+                        ssize = sz32;
+                    }
+                }
+            } else {
+                int slot = r->reg;
+                if (slot >= 0 && slot < 16 && g_st.ubo[5][slot].addr && r->off >= 0 &&
+                    (uint64_t)r->off + 8 <= g_st.ubo[5][slot].size) {
+                    memcpy(&saddr, (const uint8_t *)(uintptr_t)g_st.ubo[5][slot].addr + r->off, 8);
+                    if ((uint64_t)r->off + 12 <= g_st.ubo[5][slot].size) {
+                        uint32_t sz32 = 0; memcpy(&sz32, (const uint8_t *)(uintptr_t)g_st.ubo[5][slot].addr + r->off + 8, 4);
+                        ssize = sz32;
+                    }
+                }
+            }
+            if (!saddr) {
+                uint8_t zero[16] = {0}; hbuf *b = &hb[nhb];
+                if (hbuf_make(b, zero, 16) != 0) { ok = 0; break; }
+                nhb++; buf = b->buf;
+            } else {
+                VkDeviceSize salign = g_vk.caps.props.limits.minStorageBufferOffsetAlignment;
+                uint64_t bind_sz = ssize ? ssize : 65536;
+                if (salign && (saddr & (salign - 1)) == 0 && placed_pool_find(saddr, bind_sz, &buf, &offset)) {
+                    range = ssize ? ssize : VK_WHOLE_SIZE;
+                    if (r->rw) gmem_log_bound = 1; // ensure compute-to-graphics/host visibility barrier
+                } else {
+                    hbuf *b = &hb[nhb];
+                    if (hbuf_make(b, (const void *)(uintptr_t)saddr, (size_t)bind_sz) != 0) { ok = 0; break; }
+                    nhb++; buf = b->buf;
+                    if (r->rw) {
+                        if (nout >= (int)(sizeof outs / sizeof *outs)) { ok = 0; break; }
+                        outs[nout++] = (ssbo_out){b, saddr, (size_t)bind_sz};
+                    }
+                }
             }
         } else if (!strcmp(kind, DMSH_KIND_CBSIZE)) {
             uint32_t sz[DMSH_CBSIZE_SLOTS] = {0};
-            for (int q = 0; q < DMSH_CBSIZE_SLOTS; q++) sz[q] = (uint32_t)g_st.ubo[5][q].size;
+            for (int q = 0; q < DMSH_CBSIZE_SLOTS; q++) {
+                uint32_t s = (uint32_t)g_st.ubo[5][q].size;
+                sz[q] = s ? ((s + 0xffu) & ~0xffu) : 0;
+            }
             hbuf *b = &hb[nhb];
             if (hbuf_make(b, sz, sizeof sz) != 0) { ok = 0; break; }
             nhb++; buf = b->buf;
@@ -4579,7 +4683,7 @@ static void nvkd_dispatch(const p_dispatch *d) {
             }
         }
         VkBufferView tv = (ntbuf && (!strcmp(kind, DMSH_KIND_TBUF) || !strcmp(kind, DMSH_KIND_TBUF_UBO))) ? tbufs[ntbuf - 1] : VK_NULL_HANDLE;
-        if (add_write(wr, bi, ii, bvs, &nw, (int)write_slots, desc_total, set, db, &buffer_info_at, &image_info_at, buf, 0, range, iv, sm, tv, NULL) != 0) { ok = 0; break; }
+        if (add_write(wr, bi, ii, bvs, &nw, (int)write_slots, desc_total, set, db, &buffer_info_at, &image_info_at, buf, offset, range, iv, sm, tv, NULL) != 0) { ok = 0; break; }
     }
     if (ok) for (size_t i = 0; i < nimg; i++)
         nvn_image_shader_barrier(cb, images[i].texture, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);

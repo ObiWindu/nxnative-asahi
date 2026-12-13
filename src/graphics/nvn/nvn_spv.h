@@ -25,6 +25,7 @@ typedef struct {
 
 enum {
     NVDK_UNKNOWN = 0, NVDK_SUPPORT, NVDK_C1, NVDK_DRVCB, NVDK_CBUF, NVDK_SBUF,
+    NVDK_SBUF_PUSH, NVDK_SBUF_UBO,
     NVDK_CBSIZE, NVDK_SBLEN, NVDK_ZERO2K, NVDK_TBUF, NVDK_IMG_UBO, NVDK_TBUF_UBO,
     NVDK_TEX_UBO, NVDK_SAMP_UBO, NVDK_TEX, NVDK_SAMP_TEX, NVDK_SAMP, NVDK_IMG, NVDK_SAMP_ID,
     NVDK_GMEM_MAP, NVDK_GMEM_LOG
@@ -55,7 +56,7 @@ typedef struct {
     size_t c1_len;
     VkBuffer c1_buf;
     VkDeviceSize c1_off, c1_size;
-    struct { int location; char type[16]; } vin[16];
+    struct { int location; char type[16]; } vin[32];
     int nvin;
     int pos_attr, discard, color_mask;
     int push_size;

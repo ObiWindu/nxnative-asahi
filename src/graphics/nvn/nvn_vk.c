@@ -72,6 +72,11 @@ typedef struct tex_ent {
     int can_sample;                   // the format supports sampled reads
     int can_storage;                  // this image was created for storage access
     int block_attachment;             // an uncompressed attachment view may write the blocks
+    int has_ikey;
+    VkImageType ikey_type;
+    uint32_t ikey_w, ikey_h, ikey_d;
+    VkImageCreateFlags ikey_flags;
+    VkImageUsageFlags ikey_usage;
     uint8_t plain_view_state;         // 0 unknown, 1 sampled view matches e->view, 2 custom view needed
     VkImageLayout layout;
     int gpu_dirty;                    // last write was ours; otherwise the guest memory is uploaded
@@ -324,7 +329,14 @@ static int ub_dyn_overlaps(uint64_t addr, uint64_t size) {
 // A finalized texture's Vulkan objects go here from the guest thread, which
 // does not hold the replay lock; the next submission drains the list (under
 // the lock) so their destruction follows the batch that may still read them.
-typedef struct tex_gc { struct tex_gc *next; uint64_t serial; VkImage img; VkDeviceMemory mem; VkImageView view; VkFramebuffer fb; } tex_gc;
+typedef struct {
+    VkImageType type;
+    VkFormat fmt;
+    uint32_t w, h, d, levels, layers, samples;
+    VkImageCreateFlags flags;
+    VkImageUsageFlags usage;
+} img_pool_key;
+typedef struct tex_gc { struct tex_gc *next; uint64_t serial; VkImage img; VkDeviceMemory mem; VkImageView view; VkFramebuffer fb; int has_ikey; img_pool_key ikey; } tex_gc;
 static tex_gc *g_tex_gc;
 static pthread_mutex_t g_tex_gc_mu = PTHREAD_MUTEX_INITIALIZER;
 static prog_ent *g_progs; static int g_nprog;
@@ -370,6 +382,8 @@ typedef struct sub_obj {
     int kind;                 // 0 descriptor pool, 1 framebuffer, 2 image view, 3 buffer view, 4 buffer + memory, 5 image + memory, 6 pipeline
     VkDescriptorPool pool; VkFramebuffer fb; VkImageView iv; VkBufferView bv;
     VkBuffer buf; VkDeviceMemory mem; VkImage img; VkPipeline pipeline;
+    int has_ikey;
+    img_pool_key ikey;
 } sub_obj;
 typedef struct upload_block {
     struct upload_block *next;
@@ -563,7 +577,51 @@ static void sub_free_fb(VkFramebuffer f) { sub_obj *o = sub_obj_new(1); if (o) o
 static void sub_free_iv(VkImageView v) { fb_cache_drop_view(v); sub_obj *o = sub_obj_new(2); if (o) o->iv = v; else vkDestroyImageView(g_vk.device, v, NULL); }
 static void sub_free_bv(VkBufferView v) { sub_obj *o = sub_obj_new(3); if (o) o->bv = v; else vkDestroyBufferView(g_vk.device, v, NULL); }
 static void sub_free_buffer(VkBuffer b, VkDeviceMemory m) { sub_obj *o = sub_obj_new(4); if (o) { o->buf = b; o->mem = m; } else nx_vk_destroy_buffer(&g_vk, b, m); }
+enum { IMG_POOL_N = 64 };
+typedef struct {
+    int used;
+    img_pool_key key;
+    VkImage img;
+    VkDeviceMemory mem;
+    uint64_t stamp;
+} img_pool_ent;
+static img_pool_ent g_img_pool[IMG_POOL_N];
+static uint64_t g_img_pool_clock;
+static int img_pool_take(const img_pool_key *key, VkImage *img, VkDeviceMemory *mem) {
+    for (int i = 0; i < IMG_POOL_N; i++) {
+        if (g_img_pool[i].used && memcmp(&g_img_pool[i].key, key, sizeof *key) == 0) {
+            *img = g_img_pool[i].img;
+            *mem = g_img_pool[i].mem;
+            g_img_pool[i].used = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+static void img_pool_put(const img_pool_key *key, VkImage img, VkDeviceMemory mem) {
+    int victim = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < IMG_POOL_N; i++) {
+        if (!g_img_pool[i].used) { victim = i; break; }
+        if (g_img_pool[i].stamp < oldest) { oldest = g_img_pool[i].stamp; victim = i; }
+    }
+    if (victim >= 0) {
+        if (g_img_pool[victim].used) {
+            nx_vk_destroy_image(&g_vk, g_img_pool[victim].img, g_img_pool[victim].mem);
+            g_dbg_img_free++;
+        }
+        g_img_pool[victim] = (img_pool_ent){1, *key, img, mem, ++g_img_pool_clock};
+        return;
+    }
+    nx_vk_destroy_image(&g_vk, img, mem);
+    g_dbg_img_free++;
+}
 static void sub_free_image(VkImage i, VkDeviceMemory m) { sub_obj *o = sub_obj_new(5); if (o) { o->img = i; o->mem = m; } else nx_vk_destroy_image(&g_vk, i, m); }
+static void sub_free_image_keyed(VkImage i, VkDeviceMemory m, int has_ikey, const img_pool_key *key) {
+    sub_obj *o = sub_obj_new(5);
+    if (o) { o->img = i; o->mem = m; o->has_ikey = has_ikey; if (has_ikey) o->ikey = *key; }
+    else nx_vk_destroy_image(&g_vk, i, m);
+}
 static void sub_free_pipeline(VkPipeline pipeline) {
     sub_obj *object = sub_obj_new(6);
     if (!object) die("NVN Vulkan backend: cannot track an evicted pipeline");
@@ -614,7 +672,10 @@ static void sub_frees_run(sub_obj *objs) {
         case 2: vkDestroyImageView(g_vk.device, o->iv, NULL); break;
         case 3: vkDestroyBufferView(g_vk.device, o->bv, NULL); break;
         case 4: nx_vk_destroy_buffer(&g_vk, o->buf, o->mem); break;
-        case 5: nx_vk_destroy_image(&g_vk, o->img, o->mem); g_dbg_img_free++; break;
+        case 5:
+            if (o->has_ikey) img_pool_put(&o->ikey, o->img, o->mem);
+            else { nx_vk_destroy_image(&g_vk, o->img, o->mem); g_dbg_img_free++; }
+            break;
         case 6: vkDestroyPipeline(g_vk.device, o->pipeline, NULL); break;
         }
         free(o);
@@ -638,7 +699,7 @@ static void tex_gc_drain(void) {
         nvn_views_drop_serial(g->serial);
         if (g->fb) sub_free_fb(g->fb);
         if (g->view) sub_free_iv(g->view);
-        if (g->img) sub_free_image(g->img, g->mem);
+        if (g->img) sub_free_image_keyed(g->img, g->mem, g->has_ikey, &g->ikey);
         free(g);
     }
 }
@@ -1615,8 +1676,17 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
             usage = block_usage;
         }
     }
-    if (nx_vk_create_image(&g_vk, image_type, e->fmt, extent, levels, layers, samples, VK_IMAGE_TILING_OPTIMAL, image_flags,
-                           usage, VK_IMAGE_LAYOUT_UNDEFINED, &e->img, &e->mem) != 0) return NULL;
+    img_pool_key ikey = {image_type, e->fmt, extent.width, extent.height, extent.depth, levels, layers, samples, image_flags, usage};
+    if (!img_pool_take(&ikey, &e->img, &e->mem)) {
+        if (nx_vk_create_image(&g_vk, image_type, e->fmt, extent, levels, layers, samples, VK_IMAGE_TILING_OPTIMAL, image_flags,
+                               usage, VK_IMAGE_LAYOUT_UNDEFINED, &e->img, &e->mem) != 0) return NULL;
+        g_dbg_img_create++;
+    }
+    e->has_ikey = 1;
+    e->ikey_type = image_type;
+    e->ikey_w = extent.width; e->ikey_h = extent.height; e->ikey_d = extent.depth;
+    e->ikey_flags = image_flags;
+    e->ikey_usage = usage;
     VkImageAspectFlags aspect = depth_fmt ? ((t->d.format == NVN_FORMAT_DEPTH24_STENCIL8 || t->d.format == NVN_FORMAT_DEPTH32F_STENCIL8 || t->d.format == NVN_FORMAT_STENCIL8) ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT) : VK_IMAGE_ASPECT_COLOR_BIT;
     if (t->d.format == NVN_FORMAT_STENCIL8) aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
     VkImageViewUsageCreateInfo view_usage = {
@@ -1634,7 +1704,6 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
     e->can_sample = (f & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
     e->can_storage = (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     e->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    g_dbg_img_create++;
     e->gpu_dirty = 0;
     return e;
 }
@@ -1723,7 +1792,7 @@ static uint64_t g_pool_gen;   // bumped whenever the pool list changes (the raw-
 // gmem_refresh() stalls and per-draw vertex/index staging.
 extern int dm_game_imports(const char *prefix);
 #pragma weak dm_game_imports
-enum { HEAP_CHUNK_MAX = 256ull << 20, MAX_HEAP_CHUNKS = 32 };
+enum { HEAP_CHUNK_MAX = 256ull << 20, MAX_HEAP_CHUNKS = 64 };
 typedef struct {
     uint64_t lo, hi, gpu;
     VkBuffer buf;
@@ -2042,7 +2111,7 @@ void mtl_pool_del(const void *mem) {
 // and copied back (through the deferred compute-write landing) when a shader
 // with the write log is bound. Mirrors and replaced tables are never freed
 // (a submitted batch may still reference them); pool churn leaks them slowly.
-enum { GMEM_POOL_MAX = 512 * 1024 * 1024, GMEM_TOTAL_MAX = (uint64_t)2 << 30,
+enum { GMEM_POOL_MAX = 0x7fffffffULL, GMEM_TOTAL_MAX = (uint64_t)8 << 30,
        GMEM_LOG_BYTES = DMSH_GMEM_MAP_ENTRIES / 32 * 4 };
 static VkBuffer g_gmem_table, g_gmem_zero_log;
 static VkDeviceMemory g_gmem_table_mem;
@@ -2442,6 +2511,10 @@ static void tex_retire(tex_ent *e) {
     g->mem = e->mem;
     g->view = e->view;
     g->fb = e->fb;
+    g->has_ikey = e->has_ikey;
+    if (e->has_ikey) {
+        g->ikey = (img_pool_key){e->ikey_type, e->fmt, e->ikey_w, e->ikey_h, e->ikey_d, e->levels, e->layers, e->samples, e->ikey_flags, e->ikey_usage};
+    }
     pthread_mutex_lock(&g_tex_gc_mu);
     g->next = g_tex_gc;
     g_tex_gc = g;
