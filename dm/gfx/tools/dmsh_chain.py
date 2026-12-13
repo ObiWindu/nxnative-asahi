@@ -9,10 +9,12 @@
 # Usage: dmsh_chain.py                 print V (default options)
 #       dmsh_chain.py --header        rewrite dm/gfx/nvn/dmsh_chain.h (run after changing any file listed above, and commit it with the change)
 #       dmsh_chain.py --inputs        print the digest of the current game profile's inputs (DM_GAME), as b-<V>/inputs.tsv records it
+#       dmsh_chain.py --xlate-source-sha  print the digest of dmsh_xlate's own sources and vendored Ryujinx inputs (stamped into dmsh_xlate by native_tools.sh)
 #       (checking the tools against dmsh_chain.lock, and rewriting it, is tool_lock.py's: the checks decide no output, so they are outside V and the shaders' cache keys)
 # Environment: XLATE_DEBUG / XLATE_REDUCED (same meaning as in dmsh_build.py, default 1 / 1; non-default options yield a different V, which the host will not load)
 from typing import Any
 import os, sys, ast, hashlib
+from pathlib import Path
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HERE = os.path.dirname(os.path.abspath(__file__)); GFX = os.path.dirname(HERE); HOME = os.path.expanduser('~')
 FILES = ['tools/dmsh_chain.py', 'tools/dmsh_build.py', 'tools/dmsh_atomic.py', 'tools/dmsh_wide.py', 'tools/dmsh_fetch.py', 'tools/dmsh_vin.py', 'tools/dmsh_pull.py', 'tools/dmsh_pull.metal', 'tools/dmsh_alpha.py', 'tools/dmsh_logic.py', 'tools/dmsh_side.py', 'tools/dmsh_rewrite.py', 'tools/dmsh_reflect.py', 'tools/dmsh_entry.py', 'tools/dmsh_geometry.py', 'tools/dmsh_tess.py', 'tools/dmsh_mesh.py', 'tools/dmsh_meshstage.py', 'tools/dmsh_facts.py', 'tools/dmsh_ampere.py', 'nvn/dmsh_abi.h', 'tools/dmsh_abi.py', 'tools/dmsh_xlate/Program.cs', 'tools/dmsh_xlate/dmsh_xlate.csproj', 'tools/dmsh_chain.lock']
@@ -23,7 +25,7 @@ FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
     'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs',
     'Translation/Transforms/GeometryToCompute.cs', 'Translation/ResourceReservations.cs', 'Translation/TranslatorContext.cs', 'Translation/Translator.cs', 'Translation/EmitterContext.cs', 'Translation/ShaderDefinitions.cs', 'CodeGen/Spirv/Instructions.cs',
     'StructuredIr/ShaderProperties.cs', 'Translation/Optimizations/BindlessElimination.cs', 'Translation/Optimizations/Optimizer.cs',
-    'Translation/Optimizations/GlobalToStorage.cs', 'CodeGen/Spirv/SpirvGenerator.cs')]
+    'Translation/Optimizations/GlobalToStorage.cs', 'CodeGen/Spirv/SpirvGenerator.cs', 'CodeGen/Spirv/CodeGenContext.cs', 'CodeGen/Spirv/Declarations.cs', 'Constants.cs')]
 
 # The Mac guest shader tools (vk_shaders.py, gl_shaders.py) compile for the Mac host's minimum macOS (dm/mac/min_os.mk), as the host's own Metal libraries are
 # (dm/host/Makefile MSL_MIN_macosx). The deployment target sets the Metal language version: with none the compiler takes the build Mac's system, so one source compiled on
@@ -50,6 +52,8 @@ def __getattr__(name) -> Any:   # MAC_MIN, MAC_MIN_FLAG and MAC_METAL as the mod
     if name == 'MAC_METAL': return mac_metal()
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 INPUT_TABLES = ['shader_facts.tsv', 'shader_map.tsv', 'shader_map.tsv.conflicts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'bf_want.tsv', 'geo_mesh.tsv', 'dual_want.tsv']   # in the game profile folder
+MSL_VERSION = '30200'
+CROSS_MSL = ['--msl', '--msl-version', MSL_VERSION, '--msl-argument-buffers', '--msl-texture-buffer-native']   # spirv-cross SPIR-V->MSL arguments (tests; the Asahi chain builds SPIR-V only)
 LOCK = os.path.join(HERE, 'dmsh_chain.lock'); HEADER = os.path.join(GFX, 'nvn/dmsh_chain.h')
 STAMP = 'inputs.tsv'   # in the library directory b-<V>/
 # the translator defaults to the in-repo build that matches the lock file (dm/tools/native_tools.sh; a rebuild has another fingerprint)
@@ -119,8 +123,30 @@ def write_stamp(lib, game_id, digest):   # read back by shader_lib.read_stamp (a
     with open(tmp, 'w') as f: f.write(f'# the game and the profile inputs this library was built from (dm/gfx/tools/dmsh_chain.py inputs)\ngame\t{game_id}\ninputs\t{digest}\n')
     os.replace(tmp, os.path.join(lib, STAMP))
 
-def xlate_source_sha():   # same convention as dmsh_xlate --source-sha: the embedded Program.cs and csproj concatenated in that order
-    return hashlib.sha256(b''.join(open(os.path.join(HERE, 'dmsh_xlate', f), 'rb').read() for f in ('Program.cs', 'dmsh_xlate.csproj'))).hexdigest()[:16]
+XLATE_RYU_SUFFIXES = ('.cs', '.csproj', '.glsl', '.props')
+
+def xlate_source_files(gfx_dir=None):
+    """All in-repo source files compiled into dmsh_xlate, sorted by POSIX path relative to dm/."""
+    gfx = Path(gfx_dir) if gfx_dir is not None else Path(GFX)
+    dm_dir = gfx.parent
+    files = [gfx / 'tools/dmsh_xlate/Program.cs', gfx / 'tools/dmsh_xlate/dmsh_xlate.csproj']
+    ryu = dm_dir / 'third_party/ryujinx'
+    if ryu.is_dir():
+        for root, dirs, names in os.walk(ryu):
+            dirs[:] = sorted(d for d in dirs if d not in ('bin', 'obj') and not d.startswith('.'))
+            for name in sorted(names):
+                if name.startswith('.') or not name.endswith(XLATE_RYU_SUFFIXES):
+                    continue
+                files.append(Path(root) / name)
+    return sorted(files, key=lambda p: p.relative_to(dm_dir).as_posix())
+
+def xlate_source_sha(gfx_dir=None):   # stamped into dmsh_xlate by native_tools.sh (dmsh_xlate --source-sha): Program.cs, dmsh_xlate.csproj and all compiled dm/third_party/ryujinx inputs
+    gfx = Path(gfx_dir) if gfx_dir is not None else Path(GFX)
+    dm_dir = gfx.parent
+    h = hashlib.sha256()
+    for p in xlate_source_files(gfx):
+        h.update(p.relative_to(dm_dir).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
+    return h.hexdigest()[:16]
 
 def header_text(v):
     return (f'// Generated file (dm/gfx/tools/dmsh_chain.py --header): the B shader library translation chain version this source tree expects (default options), one for every game;\n'
@@ -133,5 +159,6 @@ if __name__ == '__main__':
         open(HEADER, 'w').write(header_text(version()))
         print(version())
     elif a == ['--inputs']: print(inputs(load_game()))
+    elif a == ['--xlate-source-sha']: print(xlate_source_sha())
     elif not a: print(version())
     else: sys.exit(__doc__ if __doc__ else 'usage: see the file header')
