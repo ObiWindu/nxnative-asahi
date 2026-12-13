@@ -87,8 +87,8 @@ int main(void) {
     CHECK(call(mgr, 0, param, sizeof param, 1, copies, 2, NULL, 0, NULL, 0, NULL, 0) == RES_OK, "OpenAudioRenderer succeeds");
     CHECK(msg[1] >> 31 && (msg[2] >> 5 & 15) == 1 && (msg[2] >> 1 & 15) == 0, "the renderer comes back as one moved handle");
     uint32_t r = msg[3];
-    int slot = sf_slot(r); sv_rnd *rnd = slot >= 0 ? g_sf[slot].ctx : NULL;
-    CHECK(rnd && g_sf[slot].answer == sv_renderer, "the moved handle is a renderer session");
+    int slot = sf_slot(r); sv_rnd *rnd = slot >= 0 && g_sf[slot].obj ? g_sf[slot].obj->ctx : NULL;
+    CHECK(rnd && g_sf[slot].obj->answer == sv_renderer, "the moved handle is a renderer session");
     if (!rnd) { printf("t_audren_sv: %d checks, %d failed\n", checks, fails); return 1; }
     CHECK(call(r, 0, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && rd32(out_raw()) == 48000, "GetSampleRate");
     CHECK(call(r, 1, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && rd32(out_raw()) == 240, "GetSampleCount");
@@ -139,9 +139,43 @@ int main(void) {
     CHECK(update(r) == RES_OK, "an ADPCM voice");
     sv_render(rnd, f);
     CHECK(f[0] == 4 && f[2] == -4 && f[2 * 238] == 4 && f[2 * 239] == -4, "ADPCM: nibble × 2^scale, frame after frame");
+    // REV7 MixInParameterDirtyOnlyUpdate: 0x20-byte {0xcafebabe, dirty_count} header + dirty mixes indexed by mix_id
+    {
+        static uint8_t upd7[HDR + BEH_IN + NMP * MP_IN + NCR * CR_IN + NV * V_IN + NFX * FX_IN + 0x20 + NMIX * MIX_IN + NSINK * SINK_IN + PERF_IO];
+        memset(upd7, 0, sizeof upd7);
+        size_t mix_bytes = 0x20 + NMIX * MIX_IN;
+        wr32(upd7, 0x37564552); wr32(upd7 + 4, BEH_IN); wr32(upd7 + 8, NMP * MP_IN); wr32(upd7 + 0xc, NV * V_IN);
+        wr32(upd7 + 0x10, NCR * CR_IN); wr32(upd7 + 0x14, NFX * FX_IN); wr32(upd7 + 0x18, (uint32_t)mix_bytes);
+        wr32(upd7 + 0x1c, NSINK * SINK_IN); wr32(upd7 + 0x20, PERF_IO); wr32(upd7 + 0x3c, (uint32_t)sizeof upd7);
+        uint8_t *m7 = upd7 + HDR + BEH_IN + NMP * MP_IN + NCR * CR_IN + NV * V_IN + NFX * FX_IN;
+        wr32(m7, 0xcafebabeu); wr32(m7 + 4, 1);
+        wrf(m7 + 0x20, 0.5f); wr32(m7 + 0x20 + 4, 48000); wr32(m7 + 0x20 + 8, 2); m7[0x20 + 0xc] = 1;
+        wr32(m7 + 0x20 + 0x10, 0); wr32(m7 + 0x20 + 0x924, UNUSED_MIX); wr32(m7 + 0x20 + 0x928, 0xffffffffu);
+        uint8_t *s7 = m7 + mix_bytes;
+        s7[0] = 1; s7[1] = 1; wr32(s7 + 0x120, 2); s7[0x124] = 0; s7[0x125] = 1;
+        CHECK(call(r, 4, NULL, 0, 0, NULL, 0, upd7, sizeof upd7, ans,
+                   HDR + NMP * MP_OUT + NV * V_OUT + NFX * FX_OUT + NSINK * SINK_OUT + PERF_IO + BEH_OUT + 0x10, perf, sizeof perf) == RES_OK,
+              "REV7 dirty-only mix update succeeds");
+        CHECK(rdf(rnd->mix) == 0.5f, "REV7 dirty mix updates mix 0 volume");
+        // dirty_count == 0 keeps existing mix 0 state intact
+        size_t sz0 = sizeof upd7 - NMIX * MIX_IN;
+        wr32(upd7 + 0x18, 0x20); wr32(upd7 + 0x3c, (uint32_t)sz0);
+        wr32(m7 + 4, 0);
+        memmove(m7 + 0x20, s7, NSINK * SINK_IN + PERF_IO);
+        CHECK(call(r, 4, NULL, 0, 0, NULL, 0, upd7, sz0, ans,
+                   HDR + NMP * MP_OUT + NV * V_OUT + NFX * FX_OUT + NSINK * SINK_OUT + PERF_IO + BEH_OUT + 0x10, perf, sizeof perf) == RES_OK,
+              "REV7 dirty-only mix update with 0 dirty mixes succeeds");
+        CHECK(rdf(rnd->mix) == 0.5f, "REV7 dirty_count=0 preserves existing mix volume");
+    }
     CHECK(call(r, 6, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && !rnd->started, "Stop");
-    h_sf_Close(r); h_sf_Close(mgr);
-    CHECK(sf_slot(r) < 0, "closing the renderer session ends it");
+    // Duplicate the renderer handle and close the original first: the duplicate still serves commands and destroys the renderer once on final close
+    uint32_t r_dup = 0;
+    CHECK(h_sf_Dup(&r_dup, r) == RES_OK && r_dup && r_dup != r, "duplicate the renderer session handle");
+    h_sf_Close(r);
+    CHECK(sf_slot(r) < 0 && sf_slot(r_dup) >= 0, "closing original leaves duplicate slot open");
+    CHECK(call(r_dup, 0, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && rd32(out_raw()) == 48000, "duplicate renderer answers GetSampleRate after original closes");
+    h_sf_Close(r_dup); h_sf_Close(mgr);
+    CHECK(sf_slot(r_dup) < 0, "closing the last renderer handle ends it");
     (void)signals;
     printf("t_audren_sv: %d checks, %d failed\n", checks, fails);
     return fails != 0;

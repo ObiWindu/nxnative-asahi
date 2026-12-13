@@ -35,9 +35,9 @@ def flag():
             MOV_X1_62GB, STRX(8, 22, (VAR + 8 & 0xfff) // 8), lambda a: bl(a, PLT), RET]
 
 
-def image(engine, option=True, called=False):
+def image(engine, option=ue_region.OPTIONS[0], called=False):
     img = bytearray(END)
-    if option: img[0x8400:0x8400 + 30] = b'SwitchVirtualAddressSpaceSize\0'
+    if option: img[0x8400:0x8400 + len(option) + 1] = option + b'\0'
     # MOD0, the dynamic table: one JUMP_SLOT relocation of AllocateAddressRegion, and nninitStartup defined
     struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'; struct.pack_into('<i', img, 0x24, 0xb800 - 0x20)
     for k, (tag, v) in enumerate(((20, 7), (23, 0x9000), (2, 24), (6, 0x9100), (5, 0x9200), (0, 0))): struct.pack_into('<qQ', img, 0xb800 + 16 * k, tag, v)
@@ -54,37 +54,49 @@ def image(engine, option=True, called=False):
 
 
 def find(img):
-    off, reg, _, why = ue_region.find(bytes(img), TEXT, RO, DATA)
-    return off, reg, why
+    off, reg, _, call, why = ue_region.find(bytes(img), TEXT, RO, DATA)
+    return off, reg, call, why
 
 
 class FindTest(unittest.TestCase):
     def test_csel_form(self):
-        off, reg, why = find(image(csel()))
-        self.assertEqual((off, reg), (ENGINE + 36, 1), why)
+        off, reg, call, why = find(image(csel()))
+        self.assertEqual((off, reg, call), (ENGINE + 36, 1, ENGINE + 40), why)
+
+    def test_sage_option_form(self):
+        # Switch 2 (Sage) Unreal builds (Persona 3 Reload, UE 4.27): -SageVirtualAddressSpaceSize= instead of -SwitchVirtualAddressSpaceSize=
+        off, reg, call, why = find(image(csel(), option=b'SageVirtualAddressSpaceSize'))
+        self.assertEqual((off, reg, call), (ENGINE + 36, 1, ENGINE + 40), why)
+
+    def test_sage_option_broken_chain_is_red(self):
+        words = csel()
+        words[9] = STRX(1, 10, (VAR + 16 & 0xfff) // 8)
+        off, _, call, why = find(image(words, option=b'SageVirtualAddressSpaceSize'))
+        self.assertIsNone(off); self.assertIsNone(call)
+        self.assertTrue(why.startswith('[RED] ') and 'no store of the size' in why, why)
 
     def test_flag_form_stores_x8(self):
-        off, reg, why = find(image(flag()))
-        self.assertEqual((off, reg), (ENGINE + 28, 8), why)
+        off, reg, call, why = find(image(flag()))
+        self.assertEqual((off, reg, call), (ENGINE + 28, 8, ENGINE + 32), why)
 
     def test_engine_function_called_by_nninit(self):
         # Unreal Engine 4.18 (DRAGON QUEST XI S): nninitStartup calls the engine's function; x0 through mov x0, x19
         words = [lambda a: ADRP(25, a, VAR), LDRX(1, 25, (VAR + 8 & 0xfff) // 8), lambda a: cbnz(1, a, a + 12), 0xb25e03e1, STRX(1, 25, (VAR + 8 & 0xfff) // 8),
                  lambda a: ADRP(19, a, VAR), ADDI(19, 19, VAR & 0xfff), 0xaa1303e0, lambda a: bl(a, PLT), RET]   # mov x1, #0x400000000; mov x0, x19
-        off, reg, why = find(image(words, called=True))
-        self.assertEqual((off, reg), (ENGINE + 16, 1), why)
+        off, reg, call, why = find(image(words, called=True))
+        self.assertEqual((off, reg, call), (ENGINE + 16, 1, ENGINE + 32), why)
 
     def test_no_option_is_not_red(self):
-        off, _, why = find(image(csel(), option=False))
-        self.assertIsNone(off)
+        off, _, call, why = find(image(csel(), option=b''))
+        self.assertIsNone(off); self.assertIsNone(call)
         self.assertFalse(why.startswith('[RED] '), why)
 
     def test_same_constant_set_after_the_store(self):
         # TRIANGLE STRATEGY (Unreal Engine 4.27): str x8 of the default, then mov x1 of the same constant: the instruction the rewriter makes mov x1, x8
         words = flag()
         words[6:8] = [words[7], words[6]]
-        off, reg, x1_mov, why = ue_region.find(bytes(image(words)), TEXT, RO, DATA)
-        self.assertEqual((off, reg, x1_mov), (ENGINE + 24, 8, ENGINE + 28), why)
+        off, reg, x1_mov, call, why = ue_region.find(bytes(image(words)), TEXT, RO, DATA)
+        self.assertEqual((off, reg, x1_mov, call), (ENGINE + 24, 8, ENGINE + 28, ENGINE + 32), why)
 
     def test_flag_and_csel_forms_rewrite_nothing(self):
         for words in (flag(), csel()):
@@ -93,27 +105,36 @@ class FindTest(unittest.TestCase):
     def test_x1_written_after_the_store_is_red(self):
         words = flag()
         words[6:8] = [words[7], 0xb25e03e1]   # another constant after the str (mov x1, #0x400000000): the request would not take the size
-        off, _, why = find(image(words))
-        self.assertIsNone(off)
+        off, _, call, why = find(image(words))
+        self.assertIsNone(off); self.assertIsNone(call)
         self.assertTrue(why.startswith('[RED] ') and 'x1 written after' in why, why)
 
     def test_size_register_written_after_the_store_is_red(self):
         words = flag()
         words[6:8] = [words[7], MOV_X8_62GB, MOV_X1_62GB]   # x8 set again after the str: mov x1, x8 would miss the gate's size
-        off, _, why = find(image(words))
-        self.assertIsNone(off)
+        off, _, call, why = find(image(words))
+        self.assertIsNone(off); self.assertIsNone(call)
         self.assertTrue(why.startswith('[RED] '), why)
 
     def test_store_not_beside_the_base_is_red(self):
         words = csel()
         words[9] = STRX(1, 10, (VAR + 16 & 0xfff) // 8)
-        off, _, why = find(image(words))
-        self.assertIsNone(off)
+        off, _, call, why = find(image(words))
+        self.assertIsNone(off); self.assertIsNone(call)
         self.assertTrue(why.startswith('[RED] ') and 'no store of the size' in why, why)
 
+    def test_helper_called_by_branched_engine_function(self):
+        # The Elder Scrolls IV: Oblivion Remastered (UE 5): nninitStartup branches to the engine's startup function, which calls a small helper that rounds/stores the size and calls AllocateAddressRegion
+        helper = 0x1080
+        img = image([lambda a: bl(a, helper), RET])
+        put(img, helper, *at(helper, [lambda a: ADRP(8, a, VAR), lambda a: ADRP(0, a, VAR), ADDI(0, 0, VAR & 0xfff),
+            LDRX(9, 8, (VAR + 8 & 0xfff) // 8), 0x913ffd29, 0x9274cd21, STRX(1, 8, (VAR + 8 & 0xfff) // 8), lambda a: bl(a, PLT), RET]))
+        off, reg, call, why = find(img)
+        self.assertEqual((off, reg, call), (helper + 24, 1, helper + 28), why)
+
     def test_two_reservations_are_red(self):
-        off, _, why = find(image(csel()[:-1] + csel()))
-        self.assertIsNone(off)
+        off, _, call, why = find(image(csel()[:-1] + csel()))
+        self.assertIsNone(off); self.assertIsNone(call)
         self.assertTrue(why.startswith('[RED] ') and '2 reservations' in why, why)
 
 

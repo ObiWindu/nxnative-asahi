@@ -29,6 +29,15 @@ add_library(nxnative_core STATIC
   ${HOST_DIR}/hle_oe.c
   ${HOST_DIR}/hle_offline.c
   ${HOST_DIR}/hle_account.c
+  ${HOST_DIR}/hle_account_users.c
+  # ${HOST_DIR}/hle_ldn.c  # TODO(asahi): needs the kqueue net backend ported to epoll (hle_net_backend.c)
+  ${HOST_DIR}/hle_album.c
+  ${HOST_DIR}/hle_bt_sv.c
+  # ${HOST_DIR}/hle_hid_sv.c  # TODO(asahi): needs upstream hle_svc transfer/stack helpers ported
+  # ${HOST_DIR}/hle_irs.c  # TODO(asahi): needs upstream hle_svc transfer/stack helpers ported
+  # ${HOST_DIR}/hle_err.c  # superseded by hle_offline.c in the fork
+  # ${HOST_DIR}/hle_stack_alloc.c  # TODO(asahi): needs upstream hle_svc transfer/stack helpers ported
+  ${HOST_DIR}/audio_input.c
   ${HOST_DIR}/hle_friends.c
   ${HOST_DIR}/hle_mii.c
   ${HOST_DIR}/hle_uecvar.c

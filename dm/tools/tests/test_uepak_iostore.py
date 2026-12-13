@@ -424,9 +424,7 @@ class OodleTables(unittest.TestCase):
         self.host()
 
     def stop(self):
-        if ss._OODLE:
-            p = ss._OODLE[0]; assert p.stdin
-            p.stdin.close(); p.wait(); ss._OODLE = None
+        ss.oodle_stop()
 
     def host(self, say='', gone=False):
         self.stop()

@@ -5,7 +5,8 @@
 typedef struct {
     int target, format, flags, samples;   // NVNtextureTarget / NVNformat / NVNtextureFlags / sample count (0 or 1 = single-sampled)
     uint32_t width, height, depth, levels, stride;
-    int pkg_layout;                       // Packaged layout byte 0 (log2 block height, log2 block depth) | byte 1's low nibble (log2 width alignment in GOBs) << 8, + 1; 0 = automatic
+    uint16_t pkg_layout;                  // Packaged layout byte 0 | byte 1's low nibble << 8, + 1 (0..0x1000); 0 = automatic
+    uint16_t gob_order;                   // Captured from the owning device: 0 = Tegra X1, 1 = Switch 2; independent of texture usage flags
 } nvn_texdesc;
 
 typedef struct {
@@ -26,3 +27,6 @@ int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint3
 // linear 2D texture over the same memory. One row is n texels, its byte length rounded up to align (the linear-texture row alignment); more rows are full 16384-texel rows. 0 when n or bpb is 0
 #define NVN_TBUF_ROW 16384u
 int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_t *h, uint32_t *row);
+// NVNstorageClass for a texture descriptor: 0x100 (NVN_STORAGE_CLASS_BUFFER) for linear/buffer textures and (on NVN2/Ampere, nvn2 != 0) all non-compressible textures;
+// generic block-linear (0x1FE) for NVN1/Maxwell non-compressible block-linear; distinct classes for compressible
+int nvn_tex_storage_class(const nvn_texdesc *d, int nvn2);

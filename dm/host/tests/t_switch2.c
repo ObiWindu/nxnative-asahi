@@ -49,6 +49,31 @@ int main(void) {
         CHECK(s2_clock_sample(&c, 1210, base + 400 * ms, &lost) == base + 340 * ms);   // arriving late: held to 60 ms behind the arrival
         CHECK(s2_clock_sample(&c, 9000, base + 9000 * ms, &lost) == base + 9000 * ms && lost == 0);   // seconds of silence: starts over at the arrival
         CHECK(s2_clock_sample(&c, 100, base + 9030 * ms, &lost) == base + 9030 * ms);   // the clock went back: starts over too
+        // A low-latency link (15 ms): a 30 ms step is one report lost, 45 ms two. Under the old fixed 30 ms both counted as none or one
+        s2_clock f = {0};
+        CHECK(s2_clock_interval(&f) == 30 && s2_clock_reports(&f, 1000) == 33);   // before the first step: the default interval
+        s2_clock_sample(&f, 2000, base, &lost); s2_clock_sample(&f, 2015, base + 15 * ms, &lost);
+        CHECK(lost == 0 && s2_clock_interval(&f) == 15 && s2_clock_reports(&f, 1000) == 66);
+        s2_clock_sample(&f, 2045, base + 45 * ms, &lost); CHECK(lost == 1);
+        s2_clock_sample(&f, 2090, base + 90 * ms, &lost); CHECK(lost == 2);
+        s2_clock_sample(&f, 2093, base + 93 * ms, &lost); CHECK(lost == 0 && s2_clock_interval(&f) == 15);   // a step under S2_CLOCK_MIN_MS is not an interval
+        // A single short outlier (e.g. during a link-parameter update) or occasional host-clock bursts (side reports) do not drag the interval down
+        { s2_clock b = {0}; uint32_t bt = 1000; s2_clock_sample(&b, bt, base, &lost);
+          const uint32_t bs[16] = {30, 30, 30, 7, 30, 30, 6, 30, 30, 30, 8, 30, 30, 30, 30, 30};
+          for (int i = 0; i < 16; i++) { bt += bs[i]; s2_clock_sample(&b, bt, base + (bt - 1000) * ms, &lost); }
+          CHECK(s2_clock_interval(&b) == 30 && s2_clock_reports(&b, 1000) == 33);
+          // Connecting at 30 ms then moving to 15 ms: follows within a window
+          for (unsigned i = 0; i < S2_CLOCK_WINDOW; i++) { bt += 15; s2_clock_sample(&b, bt, base + (bt - 1000) * ms, &lost); }
+          CHECK(s2_clock_interval(&b) == 15 && s2_clock_reports(&b, 1000) == 66); }
+        // The host moves the link back to 30 ms: within a window the interval follows, and a 30 ms step is no longer a loss
+        for (unsigned i = 1; i <= S2_CLOCK_WINDOW; i++) s2_clock_sample(&f, 2093 + 30 * i, base + (93 + 30 * i) * ms, &lost);
+        CHECK(s2_clock_interval(&f) == 30 && lost == 0);
+        // The controller's clock jitters by a millisecond: neither a long step nor a short one is a loss; a doubled step still is
+        s2_clock j = {0}; const uint32_t steps[] = {15, 16, 14, 15, 16, 15};
+        uint32_t at = 3000; s2_clock_sample(&j, at, base, &lost); unsigned jl = 0;
+        for (int i = 0; i < 6; i++) { at += steps[i]; s2_clock_sample(&j, at, base + (at - 3000) * ms, &lost); jl += lost; }
+        CHECK(jl == 0 && s2_clock_interval(&j) == 15);
+        at += 30; s2_clock_sample(&j, at, base + (at - 3000) * ms, &lost); CHECK(lost == 1);
         // steady reports with jittered arrivals integrate a constant rotation exactly: 34 reports of 30 ms at 100 counts
         s2_clock d = {0}; uint64_t prev = 0; double deg = 0;
         for (int i = 0; i < 34; i++) {
@@ -147,6 +172,23 @@ int main(void) {
     uint8_t done_rep[] = {0x15, 0x01, 0x01, 0x03, 0x10, 0x78, 0x00, 0x00, 0x01};   // the controller's answer to the last step, as recorded
     CHECK(s2_reply_is(done_rep, sizeof done_rep, S2_CMD_PAIR));
 
+    // Factory shipping mode (0x1FD000): 00 00 00 00 followed by 0xFF filler; console BLE init commands 0x07/0x01 and 0x16/0x01
+    {
+        uint8_t sh[S2_SHIPMENT_CHECK]; memset(sh, 0xFF, sizeof sh);
+        CHECK(!s2_shipment_active(sh, sizeof sh) && s2_shipment_cleared(sh, sizeof sh));   // cleared (all 0xFF)
+        memset(sh, 0, 4);
+        CHECK(s2_shipment_active(sh, sizeof sh) && !s2_shipment_cleared(sh, sizeof sh));   // factory shipping mode
+        CHECK(!s2_shipment_active(sh, 0x1F) && !s2_shipment_active(NULL, sizeof sh));      // too short or NULL
+        sh[12] = 0x00; CHECK(!s2_shipment_active(sh, sizeof sh));                          // non-0xFF after marker: not shipping mode
+        memset(sh, 0, sizeof sh); CHECK(!s2_shipment_active(sh, sizeof sh) && !s2_shipment_cleared(sh, sizeof sh));   // all-zero filler
+        memset(sh, 0xFF, sizeof sh); sh[0] = 0x01; CHECK(!s2_shipment_active(sh, sizeof sh) && !s2_shipment_cleared(sh, sizeof sh));
+        memset(sh, 0xFF, 4); CHECK(!s2_shipment_cleared(sh, 3) && !s2_shipment_cleared(NULL, 4));
+        uint8_t init07[8], init16[8];
+        unhex("0791010100000000", init07); unhex("1691010100000000", init16);
+        CHECK(s2_command(f, sizeof f, S2_CMD_INIT_07, S2_SUB_INIT, NULL, 0) == 8 && !memcmp(f, init07, 8));
+        CHECK(s2_command(f, sizeof f, S2_CMD_INIT_16, S2_SUB_INIT, NULL, 0) == 8 && !memcmp(f, init16, 8));
+    }
+
     // The info block of the right Joy-Con (after the reply's 16 header bytes): serial at 2, ids at 18 and 20
     uint16_t vid, pid; char serial[15];
     n = unhex("0100484357353130303432333437323400007e0566200108023232", b);
@@ -200,23 +242,23 @@ int main(void) {
     // Pads
     s2_pad_state pad; uint64_t m; int32_t st[4];
     memset(&pad, 0, sizeof pad); CHECK(!s2_pad_input(&pad, &m, st) && !s2_pad_motion_dev(&pad, 1));
-    // A Pro Controller 2: its own buttons, both sticks
+    // A Pro Controller 2: its own buttons (including GL / GR), both sticks
     pad.pro.have = 1; pad.pro.pid = S2_PID_PRO; s2_cal_default(&pad.pro.cal[0]); s2_cal_default(&pad.pro.cal[1]);
-    pad.pro.r.buttons = S2_A | S2_ZL | S2_SL_L; pad.pro.r.lx = 2048 + 1200; pad.pro.r.ly = 2048; pad.pro.r.rx = 2048; pad.pro.r.ry = 2048 - 600;
-    CHECK(s2_pad_input(&pad, &m, st) && m == (DM_BTN_A | DM_BTN_ZL) && st[0] == DM_STICK_MAX && st[1] == 0 && st[2] == 0 && abs(st[3] + (int32_t)lrintf(0.4f / 0.9f * DM_STICK_MAX)) <= 1);
+    pad.pro.r.buttons = S2_A | S2_ZL | S2_SL_L | S2_GL | S2_GR; pad.pro.r.lx = 2048 + 1200; pad.pro.r.ly = 2048; pad.pro.r.rx = 2048; pad.pro.r.ry = 2048 - 600;
+    CHECK(s2_pad_input(&pad, &m, st) && m == (DM_BTN_A | DM_BTN_ZL | DM_BTN_GL | DM_BTN_GR) && st[0] == DM_STICK_MAX && st[1] == 0 && st[2] == 0 && abs(st[3] + (int32_t)lrintf(0.4f / 0.9f * DM_STICK_MAX)) <= 1);
     CHECK(s2_pad_motion_dev(&pad, 1) == &pad.pro && s2_pad_motion_dev(&pad, 0) == &pad.pro);
-    // Two Joy-Cons: the left's d-pad and stick, the right's face buttons and stick
+    // Two Joy-Cons (e.g. in a charging grip): the left's d-pad, GL and stick, the right's face buttons, GR and stick
     memset(&pad, 0, sizeof pad);
-    pad.left.have = 1; pad.left.pid = S2_PID_JOYCON_L; s2_cal_default(&pad.left.cal[0]); pad.left.r.buttons = S2_UP | S2_L | S2_SR_L; pad.left.r.lx = 2048 - 1200; pad.left.r.ly = 2048;
-    pad.right.have = 1; pad.right.pid = S2_PID_JOYCON_R; s2_cal_default(&pad.right.cal[0]); pad.right.r.buttons = S2_B | S2_ZR | S2_PLUS | S2_SL_R; pad.right.r.rx = 2048; pad.right.r.ry = 2048 + 1200;
+    pad.left.have = 1; pad.left.pid = S2_PID_JOYCON_L; s2_cal_default(&pad.left.cal[0]); pad.left.r.buttons = S2_UP | S2_L | S2_SR_L | S2_GL; pad.left.r.lx = 2048 - 1200; pad.left.r.ly = 2048;
+    pad.right.have = 1; pad.right.pid = S2_PID_JOYCON_R; s2_cal_default(&pad.right.cal[0]); pad.right.r.buttons = S2_B | S2_ZR | S2_PLUS | S2_SL_R | S2_GR; pad.right.r.rx = 2048; pad.right.r.ry = 2048 + 1200;
     pad.left.r.rx = pad.left.r.ry = 4095; pad.right.r.lx = pad.right.r.ly = 4095;   // the other fields of a Joy-Con's report are not its stick
-    CHECK(s2_pad_input(&pad, &m, st) && m == (DM_BTN_UP | DM_BTN_L | DM_BTN_B | DM_BTN_ZR | DM_BTN_PLUS));   // rail buttons are not shoulders in a pair
+    CHECK(s2_pad_input(&pad, &m, st) && m == (DM_BTN_UP | DM_BTN_L | DM_BTN_B | DM_BTN_ZR | DM_BTN_PLUS | DM_BTN_GL | DM_BTN_GR));   // rail buttons are not shoulders in a pair
     CHECK(st[0] == -DM_STICK_MAX && st[1] == 0 && st[2] == 0 && st[3] == DM_STICK_MAX);
     CHECK(s2_pad_motion_dev(&pad, 1) == &pad.right && s2_pad_motion_dev(&pad, 0) == &pad.left);
     // One Joy-Con alone is held sideways: rail buttons are L / R, its stick the left stick
-    pad.left.have = 0; CHECK(s2_pad_input(&pad, &m, st) && m == (DM_BTN_B | DM_BTN_ZR | DM_BTN_PLUS | DM_BTN_L) && st[0] == 0 && st[1] == DM_STICK_MAX && st[2] == 0 && st[3] == 0);
+    pad.left.have = 0; CHECK(s2_pad_input(&pad, &m, st) && m == (DM_BTN_B | DM_BTN_ZR | DM_BTN_PLUS | DM_BTN_L | DM_BTN_GR) && st[0] == 0 && st[1] == DM_STICK_MAX && st[2] == 0 && st[3] == 0);
     CHECK(s2_pad_motion_dev(&pad, 0) == &pad.right);
-    pad.right.have = 0; pad.left.have = 1; CHECK(s2_pad_input(&pad, &m, st) && m == (DM_BTN_UP | DM_BTN_L | DM_BTN_R) && st[0] == -DM_STICK_MAX);
+    pad.right.have = 0; pad.left.have = 1; CHECK(s2_pad_input(&pad, &m, st) && m == (DM_BTN_UP | DM_BTN_L | DM_BTN_R | DM_BTN_GL) && st[0] == -DM_STICK_MAX);
 
     // Motion. A right Joy-Con 2 held upright, face up and still: gravity reads +1 G on raw z, which is the Switch frame's (0, 0, -1)
     int16_t raw[6] = {100, 200, 4096, 10, 20, 30}; float acc[3], rot[3];
@@ -250,6 +292,10 @@ int main(void) {
     s2_rest big; memset(&big, 0, sizeof big); int16_t z[6] = {0, 0, 4096, 200, 0, 0};
     for (int i = 0; i < S2_REST_N; i++) s2_rest_update(&big, z);
     CHECK(!big.have);   // 200 counts (14 degrees per second) is a turn, not rest
+    // At 15 ms a report the second of rest is 66 samples: 65 still ones are not rest yet
+    s2_rest fast; memset(&fast, 0, sizeof fast); fast.need = 66; int16_t still[6] = {0, 0, 4096, 18, -20, -4};
+    for (int i = 0; i < 65; i++) s2_rest_update(&fast, still);
+    CHECK(!fast.have); s2_rest_update(&fast, still); CHECK(fast.have && fabsf(fast.bias[0] - 18.f) < 0.01f);
     int8_t mp[6] = {1, 2, 3, 4, 5, 6};
     CHECK(s2_map_parse("3,-2,1,6,-5,4", mp) && mp[0] == 3 && mp[1] == -2 && mp[2] == 1 && mp[3] == 6 && mp[4] == -5 && mp[5] == 4);
     CHECK(!s2_map_parse("1,2,3,4,5", mp) && !s2_map_parse("1,2,3,4,5,7", mp) && !s2_map_parse("1,2,3,4,5,0", mp) && !s2_map_parse("1,2,3,4,5,6,7", mp) && !s2_map_parse("x", mp) && !s2_map_parse(NULL, mp) && mp[0] == 3);
@@ -304,9 +350,9 @@ int main(void) {
         s2_rumble_resync(&c, 1000 * ms, 5 * ms); CHECK(c.end == 980 * ms);   // a tick long after: starts again
         s2_rumble_resync(&c, 1010 * ms, 5 * ms); CHECK(c.end == 980 * ms); }   // within a packet: the slots carry on
 
-    // A Joy-Con on its own: its side's buttons with the rail buttons as NpadButtons 24..27
-    CHECK(s2_joy_buttons(S2_A | S2_SL_R | S2_SR_R | S2_UP, 1) == (DM_BTN_A | DM_BTN_RSL | DM_BTN_RSR));
-    CHECK(s2_joy_buttons(S2_UP | S2_SL_L | S2_A, 0) == (DM_BTN_UP | DM_BTN_LSL));
+    // A Joy-Con on its own: its side's buttons with the rail buttons as NpadButtons 24..27 and its own side's back button (GL / GR)
+    CHECK(s2_joy_buttons(S2_A | S2_SL_R | S2_SR_R | S2_UP | S2_GL | S2_GR, 1) == (DM_BTN_A | DM_BTN_RSL | DM_BTN_RSR | DM_BTN_GR));
+    CHECK(s2_joy_buttons(S2_UP | S2_SL_L | S2_A | S2_GL | S2_GR, 0) == (DM_BTN_UP | DM_BTN_LSL | DM_BTN_GL));
     // The choosing gestures, held three seconds: SL + SR on a Joy-Con of a pair splits it; L (left) or R (right) on one alone joins; a short or broken hold does nothing
     CHECK(s2_gesture(S2_SL_R | S2_SR_R, 1, 1) == S2_GESTURE_SPLIT && s2_gesture(S2_SL_R, 1, 1) == S2_GESTURE_NONE && s2_gesture(S2_SL_L | S2_SR_L, 0, 1) == S2_GESTURE_SPLIT);
     CHECK(s2_gesture(S2_SL_R | S2_SR_R, 1, 0) == S2_GESTURE_NONE && s2_gesture(S2_R, 1, 0) == S2_GESTURE_JOIN && s2_gesture(S2_L, 0, 0) == S2_GESTURE_JOIN);
@@ -327,7 +373,52 @@ int main(void) {
     s2_pad_ab(&pad, &ha, &hb); CHECK(s2_pad_home(&pad) && ha && !hb);
     pad.right.r.buttons = 0xE0000000u; pad.left.r.buttons = 0xE0000000u | S2_HOME; ha = hb = 0;
     s2_pad_ab(&pad, &ha, &hb); CHECK(s2_pad_home(&pad) && !ha && !hb);
-    memset(&pad, 0, sizeof pad); CHECK(!s2_pad_home(&pad));
+    pad.left.r.buttons = 0xE0000000u | S2_CAPTURE; CHECK(s2_pad_capture(&pad));
+    memset(&pad, 0, sizeof pad); CHECK(!s2_pad_home(&pad) && !s2_pad_capture(&pad));
+    // The console's command path (s2_command_vc): the report ID, an idle 16-byte rumble block, then the command as s2_command frames it
+    {
+        uint8_t f[64], pl[8]; s2_memory_payload(pl, 0x40, S2_ADDR_INFO);
+        size_t k = s2_command_vc(f, sizeof f, S2_CMD_MEMORY, S2_SUB_MEMORY_READ, pl, 8);
+        uint8_t want[16]; unhex("0291010400080000407e000000300100", want);
+        CHECK(k == S2_VC_PREFIX + 16 && f[0] == 0 && f[16] == 0 && !memcmp(f + S2_VC_PREFIX, want, 16));
+        uint8_t z[16] = {0}; CHECK(!memcmp(f + 1, z, 16));
+        CHECK(!s2_command_vc(f, S2_VC_PREFIX + 7, S2_CMD_MEMORY, S2_SUB_MEMORY_READ, pl, 8) && !s2_command_vc(NULL, 64, 1, 1, NULL, 0));
+    }
+    // Side reports from a NYXI Hyperion 3 (it answers only on the console's channel and sends only its side report), rewritten as the common report. Two reports of the right
+    // Joy-Con lying still, 0.15 s apart (120 ticks of its 800 Hz clock), then two while it was being turned; the expected rates come from an independent decoder of the same bytes
+    {
+        const float grad = S2_GYRO_DPS * 3.14159265358979323846f / 180.f;
+        uint8_t s0[63], s1[63], c[63]; s2_side_motion sm = {0}; s2_report rr;
+        unhex("fa1c00000700f87f000000000000001e7680010c00766c72012ed5bf80d3e68000001b0b000041000000680b00000000000000000000000000000000000000", s0);
+        unhex("ff1c00000700f87f000000000000001eee80010c004280720194dcbf805fea800000120b000031000000610b00000000000000000000000000000000000000", s1);
+        CHECK(s2_side_to_common(s0, 63, 1, 1000, grad, &sm, c) && s2_report_parse(c, 63, &rr));
+        CHECK(sm.have && rr.raw[3] == 0 && rr.raw[4] == 0 && rr.raw[5] == 0);   // the first report: no rate yet
+        CHECK(rr.buttons == 0xE0000000u && rr.rx == 2048 && rr.ry == 2047 && rr.lx == 0 && rr.clock_ms == 1000);   // the stick at rest in the right Joy-Con's slot
+        CHECK(s2_side_to_common(s1, 63, 1, 1150, grad, &sm, c) && s2_report_parse(c, 63, &rr));
+        CHECK(rr.raw[0] == 2834 && rr.raw[1] == 49 && rr.raw[2] == 2913);   // about 1 g, tilted
+        CHECK(abs(rr.raw[3]) <= 3 && abs(rr.raw[4]) <= 3 && abs(rr.raw[5]) <= 3);   // at rest
+        float n = sqrtf(sm.q[0] * sm.q[0] + sm.q[1] * sm.q[1] + sm.q[2] * sm.q[2] + sm.q[3] * sm.q[3]); CHECK(fabsf(n - 1.f) < 1e-3f);
+        uint8_t t0[63], t1[63]; s2_side_motion tm = {0};
+        unhex("a81c00000700f87f000000000000001ec688010c01cc10e401a7ca9c808fb3ac0000b5f9000055010000d9f100000000000000000000000000000000000000", t0);
+        unhex("ad1c00000700f87f000000000000001e3e89010c016c23a001259e5380f134fe0000c5fb0000800d00000d0000000000000000000000000000000000000000", t1);
+        CHECK(s2_side_to_common(t0, 63, 1, 0, grad, &tm, c) && s2_side_to_common(t1, 63, 1, 150, grad, &tm, c) && s2_report_parse(c, 63, &rr));
+        CHECK(abs(rr.raw[3] + 6309) <= 3 && abs(rr.raw[4] + 3847) <= 3 && abs(rr.raw[5] - 2220) <= 3);
+        CHECK(rr.raw[0] == -1083 && rr.raw[1] == 3456 && rr.raw[2] == 13);
+        // a gap of seconds (or a first report after a reconnect) gives no rate rather than a jump
+        s2_side_motion gap = tm; gap.st = (gap.st + 2000) & 0xFFF;
+        CHECK(s2_side_to_common(t1, 63, 1, 0, grad, &gap, c) && s2_report_parse(c, 63, &rr) && rr.raw[3] == 0 && rr.raw[4] == 0 && rr.raw[5] == 0);
+        // buttons: the right Joy-Con's A (byte 2 bit 1), Home (byte 3 bit 0), GR (byte 3 bit 2) and SL (byte 3 bit 7); the left one's Down, ZL and GL (byte 3 bit 2), its stick in the left slot
+        uint8_t b2[63]; memcpy(b2, s1, 63); b2[2] = 0x02; b2[3] = 0x85;
+        CHECK(s2_side_to_common(b2, 63, 1, 0, grad, NULL, c) && s2_report_parse(c, 63, &rr) && (rr.buttons & S2_A) && (rr.buttons & S2_HOME) && (rr.buttons & S2_GR) && (rr.buttons & S2_SL_R) && !(rr.buttons & (S2_B | S2_GL)));
+        CHECK(s2_joy_buttons(rr.buttons, 1) == (DM_BTN_A | DM_BTN_RSL | DM_BTN_GR));
+        memcpy(b2, s1, 63); b2[2] = 0x21; b2[3] = 0x04; b2[0x0E] = 0; b2[0x0F] = 0;
+        CHECK(s2_side_to_common(b2, 63, 0, 0, grad, NULL, c) && s2_report_parse(c, 63, &rr) && (rr.buttons & S2_DOWN) && (rr.buttons & S2_ZL) && (rr.buttons & S2_GL) && !(rr.buttons & (S2_A | S2_GR)));
+        CHECK(s2_joy_buttons(rr.buttons, 0) == (DM_BTN_DOWN | DM_BTN_ZL | DM_BTN_GL));
+        CHECK(rr.lx == 2048 && rr.ly == 2047 && rr.rx == 0 && rr.raw[0] == 0);   // no motion length: no motion
+        CHECK(!s2_side_to_common(s1, 7, 1, 0, grad, NULL, c) && !s2_side_to_common(NULL, 63, 1, 0, grad, NULL, c));
+        CHECK(s2_side_to_common(s1, 0x2C, 1, 0, grad, NULL, c) && s2_report_parse(c, 63, &rr) && rr.raw[0] == 0);   // cut short: buttons and stick, no motion
+        CHECK(s2_clamp16(NAN) == 0 && s2_clamp16(50000.f) == 32767 && s2_clamp16(-50000.f) == -32767);
+    }
     printf("t_switch2: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

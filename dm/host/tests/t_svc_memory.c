@@ -11,6 +11,7 @@
 
 static int memory_mprotect(void *addr, size_t size, int prot);
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset);
+static int memory_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg);
 static _Noreturn void memory_abort(void);
 static int memory_getpagesize(void) {
 #ifdef TEST_PAGE_16K
@@ -23,12 +24,26 @@ static int memory_getpagesize(void) {
 #define getpagesize memory_getpagesize
 #define mprotect memory_mprotect
 #define mmap memory_mmap
+#define pthread_create memory_pthread_create
 #define abort memory_abort
 #include "../hle_svc.c"
 #undef abort
+#undef pthread_create
 #undef mprotect
 #undef mmap
 #undef getpagesize
+
+static int file_worker_starts;
+static int memory_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg) {
+    if (entry == guest_file_thread) {
+        // Check the state at creation so the result does not depend on when the watcher first runs.
+        assert(g_gf_n > 0);
+        assert(g_heap && g_stack && g_alias && g_alias_cap);
+        assert(g_alias_bits && g_alias_exposed && g_alias_rel && g_alias_aged);
+        ++file_worker_starts;
+    }
+    return pthread_create(thread, attr, entry, arg);
+}
 
 static module_t test_modules[2];
 module_t *g_mod = test_modules;
@@ -36,7 +51,33 @@ int g_nmod;
 struct dm_flags g_flag;
 void hlecount_svc(int num) { (void)num; }
 int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
+static const uint8_t readonly_bytes[0x8000] = { 0x53, [0x7fff] = 0x49 };
+static const hle_readonly_shmem readonly_memory = { readonly_bytes, sizeof readonly_bytes };
+const hle_readonly_shmem *hle_get_readonly_shmem(uint32_t handle) { return handle == 0x1042 ? &readonly_memory : NULL; }
+static hle_transfer_memory transfer_memory;
+uint32_t hle_new_transfer_memory(hle_transfer_memory memory) { transfer_memory = memory; return 0x1043; }
+int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) {
+    if (handle != 0x1043 || !transfer_memory.size) return 0;
+    *memory = transfer_memory;
+    return 1;
+}
 void dm_backtrace(uint64_t fp) { (void)fp; }
+// No exlaunch plugin in this fixture (hle_exl.c): no stand-in rtld, and no module code a MapProcessMemory view could be made of
+const uint32_t dm_exl_process_handle = 0xFFFF8001u;
+int dm_exl_rtld_query(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) { (void)addr; (void)base; (void)size; (void)state; (void)perm; return 0; }
+uint64_t dm_exl_rtld_base(void) { return 0; }
+uint64_t dm_exl_rtld_size(void) { return 0; }
+int dm_exl_view_source_ok(uint64_t src, uint64_t size) { (void)src; (void)size; return 0; }
+void dm_exl_code_prepare(uint64_t src) { (void)src; }
+int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
+int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
+int dm_sdk_ounce(void) {
+#ifdef TEST_SDK_OUNCE
+    return TEST_SDK_OUNCE;
+#else
+    return 0;
+#endif
+}
 void guest_clock_read_wait(void) {}
 uint64_t guest_ns(void) { return 0; }
 uint64_t guest_ticks(void) { return 0; }
@@ -50,7 +91,7 @@ module_t *module_of(const void *p) {
     for (int i = 0; i < g_nmod; ++i) {
         uintptr_t b = (uintptr_t)g_mod[i].base;
         if (a >= b && a - b < g_mod[i].size) return &g_mod[i];
-        if (g_mod[i].patch_off < 0 && a >= b + g_mod[i].patch_off && a < b) return &g_mod[i];
+        if (g_mod[i].patch_off < 0 && a >= b + g_mod[i].patch_off && a < b + g_mod[i].patch_off + g_mod[i].patch_len) return &g_mod[i];
     }
     return NULL;
 }
@@ -80,7 +121,8 @@ void dm_guest_write_prepare(void *addr, size_t size) {
     }
 }
 
-static int fail_protect, fail_mmap;
+static int fail_protect, fail_mmap, fail_mmap_after;
+static size_t mmap_size_limit;
 static uint64_t *failure_regs, failure_input[3];
 static int64_t failure_mapped;
 static size_t failure_heap;
@@ -94,7 +136,8 @@ static int memory_mprotect(void *addr, size_t size, int prot) {
     return mprotect(addr, size, prot);
 }
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
-    if (fail_mmap) { errno = ENOMEM; return MAP_FAILED; }
+    if (fail_mmap || (mmap_size_limit && size > mmap_size_limit)) { errno = ENOMEM; return MAP_FAILED; }
+    if (fail_mmap_after > 0 && --fail_mmap_after == 0) { errno = ENOMEM; return MAP_FAILED; }
     return mmap(addr, size, prot, flags, fd, offset);
 }
 static _Noreturn void memory_abort(void) {
@@ -131,6 +174,61 @@ static memory_info query(uintptr_t a) {
 static void expect(uintptr_t a, uintptr_t base, size_t size, unsigned state, unsigned attr, unsigned perm) {
     memory_info m = query(a);
     assert(m.base == base && m.size == size && m.state == state && m.attr == attr && m.perm == perm);
+}
+static uint32_t shared_svc(int svc, uint32_t handle, uintptr_t addr, size_t size, unsigned permission) {
+    uint64_t regs[31] = { handle, addr, size, permission };
+    svc_dispatch(svc, regs, 0);
+    return (uint32_t)regs[0];
+}
+static void readonly_shared_memory(void) {
+    uintptr_t addr = stack + 0x10000;
+    size_t size = sizeof readonly_bytes;
+    assert(shared_svc(0x13, 0, addr, size, 1) == 0xe401u);
+    assert(shared_svc(0x13, 0x1042, addr, size, 3) == 0xd801u);
+    assert(shared_svc(0x13, 0x1042, heap, size, 1) == 0xdc01u);
+    assert(shared_svc(0x13, 0x1042, alias, size, 1) == 0xdc01u);
+    assert(shared_svc(0x13, 0x1042, alias - memory_getpagesize(), size, 1) == 0xdc01u);
+    assert(!pages(1, alias, size));
+    assert(!map(addr, alias, size));
+    assert(shared_svc(0x13, 0x1042, addr, size, 1) == BAD);
+    assert(!unmap(addr, alias, size));
+    const uintptr_t destinations[] = {addr, (uintptr_t)g_as};
+    for (size_t i = 0; i < sizeof destinations / sizeof *destinations; i++) {
+        uintptr_t dst = destinations[i];
+        assert(!shared_svc(0x13, 0x1042, dst, size, 1));
+        expect(dst, dst, size, 6, 0, 1);
+        assert(!memcmp((void *)dst, readonly_bytes, size));
+        assert(shared_svc(0x13, 0x1042, dst, size, 1) == BAD);
+        assert(!shared_svc(0x14, 0x1042, dst, size, 0));
+        assert(query(dst).state == 0);
+    }
+    assert(!pages(0, alias, size));
+}
+static void transfer_memory_setup(void) {
+    uintptr_t addr = alias + 0x10000;
+    size_t size = memory_getpagesize();
+    assert(shared_svc(0x15, 0, addr, size, 0) == BAD);   // unbacked
+    assert(!pages(1, addr, size));
+    assert(shared_svc(0x15, 0, addr + 1, size, 0) == 0xcc01u);
+    assert(shared_svc(0x15, 0, addr, size - 1, 0) == 0xca01u);
+    assert(shared_svc(0x15, 0, addr, size, 2) == 0xd801u);
+    uint64_t regs[31] = {0, addr, size, 0};
+    svc_dispatch(0x15, regs, 0);
+    assert(!regs[0] && regs[1] == 0x1043 && transfer_memory.address == addr);
+    *(uint8_t *)addr = 0x42;
+    hle_transfer_mapping mapping = {0};
+    assert(hle_map_transfer_memory(&mapping, 0x1043, size, 0));
+    assert(mapping.address == addr && *(uint8_t *)mapping.address == 0x42);
+    assert(!hle_map_transfer_memory(&mapping, 0x1042, size, 0));
+    assert(!hle_map_transfer_memory(&mapping, 0x1043, size * 2, 0));
+    assert(!hle_map_transfer_memory(&mapping, 0x1043, size, 1));
+    transfer_memory.size = 0;   // The guest closed its own handle.
+    assert(pages(0, addr, size) == BAD);
+    hle_unmap_transfer_memory(&mapping);
+    hle_unmap_transfer_memory(&mapping);
+    assert(!pages(0, addr, size));
+    transfer_memory = (hle_transfer_memory){addr, size, 0};
+    assert(!hle_map_transfer_memory(&mapping, 0x1043, size, 0));
 }
 static void fatal(unsigned svc, uint64_t x0, uint64_t x1, uint64_t x2) {
     fflush(NULL); pid_t pid = fork(); assert(pid >= 0);
@@ -185,8 +283,7 @@ static void alias_lifecycle(void) {
     assert(pages(1, alias + g_alias_cap - P, 2 * P) == BAD);
 }
 
-// Device-shared memory (an NVN memory pool's storage, hle_nvn.c) is not given back: UnmapPhysicalMemory or a shrinking SetHeapSize over any page of it fails with InvalidCurrentMemory and
-// leaves every page and byte as it was, as on Horizon; once the pool is gone (each registration removed) both work again (PR #1616, Monster Jam Steel Titans 2)
+// Device-shared memory (an NVN memory pool's storage, hle_nvn.c) stays mapped until the last pool releases it.
 static void device_shared_refused(void) {
     assert(!pages(1, alias, 16 * P));
     memset((void *)alias, 0x6d, 16 * P);
@@ -210,6 +307,51 @@ static void device_shared_refused(void) {
     assert(resize(0) == BAD);
     dm_device_share((void *)(heap + 1024 * 1024), P, 0);
     assert(!resize(0));
+
+    size_t pg = memory_getpagesize(), size = 2 * pg - P;
+    uintptr_t dst = stack + P;
+    assert(!pages(1, alias, size));
+    memset((void *)alias, 0x43, size);
+    assert(!map(dst, alias, size));
+    *(uint8_t *)dst = 0x52;
+    // The first guest page can block the unmap even when it is outside the whole host pages being reclaimed.
+    dm_device_share((void *)dst, P, 1);
+    assert(unmap(dst, alias, size) == BAD);
+    expect(dst, dst, size, 0xb, 0, 3);
+    assert(*(uint8_t *)alias == 0x43 && *(uint8_t *)dst == 0x52);
+    dm_device_share((void *)dst, P, 0);
+    assert(!unmap(dst, alias, size) && *(uint8_t *)alias == 0x52);
+    assert(!pages(0, alias, size));
+}
+
+// Unmap the middle mapping while the 4 KiB neighbors on both sides are still live.
+static void stack_pages_released(void) {
+    size_t pg = memory_getpagesize(), last = 3 * pg - P, size = last - P;
+    uintptr_t dst = stack + P, src = alias + P;
+    assert(!pages(1, alias, 3 * pg));
+    memset((void *)src, 0x5a, size);
+    *(uint8_t *)alias = 0x18;
+    *(uint8_t *)(alias + last) = 0x29;
+    assert(!map(stack, alias, P) && !map(stack + last, alias + last, P));
+    assert(!map(dst, src, size));
+    memset((void *)dst, 0x6b, size);
+    assert(!unmap(dst, src, size));
+    assert(*(uint8_t *)src == 0x6b && *(uint8_t *)(src + size - 1) == 0x6b);
+    assert(*(uint8_t *)stack == 0x18 && *(uint8_t *)(stack + last) == 0x29);
+    if (g_gf_n) {
+        assert(*(uint8_t *)(stack + pg) == 0x6b);
+    } else {
+        size_t native_pg = (size_t)getpagesize();
+        for (uintptr_t p = stack + pg; p < stack + 2 * pg; p += native_pg) {
+            char resident;
+            assert(!mincore((void *)p, native_pg, &resident) && !(resident & MINCORE_INCORE));
+        }
+    }
+    memset((void *)src, 0x7c, size);
+    assert(!map(dst, src, size) && *(uint8_t *)dst == 0x7c && *(uint8_t *)(dst + size - 1) == 0x7c);
+    assert(!unmap(dst, src, size));
+    assert(!unmap(stack, alias, P) && !unmap(stack + last, alias + last, P));
+    assert(!pages(0, alias, 3 * pg));
 }
 
 static void ownership(void) {
@@ -231,7 +373,6 @@ static void ownership(void) {
     assert(!pages(1, alias + 15 * P, 2 * P));
     expect(alias + P, alias + P, 2 * P, 5, 1, 0);
     assert(*(uint8_t *)(alias + P) == 0x34);
-    expect(UINTPTR_MAX, UINTPTR_MAX - P + 1, P, 0, 0, 0);
     assert(call(2, alias + P, P, 3) == BAD && call(3, alias + P, P, 0) == BAD);
     assert(unmap(stack + P, alias + P, P) == BAD);
     assert(unmap(stack + P, alias + 4 * P, 2 * P) == BAD);
@@ -295,6 +436,7 @@ static void module_back_patch(void) {
     assert(!mprotect(b + 0x10000, 0x4000, PROT_READ));
     assert(!mprotect(b + 0x20000, 0x8000, PROT_READ));
     expect((uintptr_t)b - 0x8000, (uintptr_t)b - 0x8000, 0x4000, 4, 0, 5);
+    expect((uintptr_t)b - 0x4000, (uintptr_t)b - 0x4000, 0x4000, 0, 0, 0);
     expect((uintptr_t)b + 0x4000, (uintptr_t)b + 0x4000, 0xc000, 4, 0, 3);
     expect((uintptr_t)b + 0x14000, (uintptr_t)b + 0x14000, 0xc000, 4, 0, 3);
     expect((uintptr_t)b + 0x20000, (uintptr_t)b + 0x20000, 0x8000, 4, 0, 5);
@@ -304,6 +446,38 @@ static void module_back_patch(void) {
     assert(!map(stack, (uintptr_t)b + 0x14000, P));
     assert(!unmap(stack, (uintptr_t)b + 0x14000, P));
     g_nmod = 0; memset(g_mod, 0, sizeof test_modules); assert(!munmap(a, 0x30000));
+}
+
+// The SDK's module parser starts at zero and advances to each returned block's end.
+static void process_memory_walk(void) {
+    const uintptr_t nso = 0x10000, nro = 0x30000;
+    g_mod[0] = (module_t){.base = (uint8_t *)nro, .size = 3 * P, .ro_off = P, .data_off = 2 * P, .nro = 1};
+    g_mod[1] = (module_t){.base = (uint8_t *)nso, .size = 3 * P, .ro_off = P, .data_off = 2 * P, .loaded = 1};
+    g_nmod = 2;
+    expect(0, 0, nso, 0, 0, 0);
+    expect(nso, nso, P, 3, 0, 5);
+    expect(nso + P, nso + P, P, 3, 0, 1);
+    assert(query(nro).state == 0);
+    g_mod[0].loaded = 1;
+    expect(nro - 1, nso + 3 * P, nro - (nso + 3 * P), 0, 0, 0);
+    expect(nro, nro, P, 3, 0, 5);
+
+    uintptr_t cursor = 0;
+    unsigned code_blocks = 0;
+    for (unsigned i = 0; i < 20; ++i) {
+        memory_info m = query(cursor);
+        code_blocks += m.state == 3;
+        uintptr_t next = m.base + m.size;
+        if (!next) {
+            assert(m.state == 0x10 && m.perm == 0 && code_blocks == 4);
+            expect(UINTPTR_MAX, m.base, m.size, 0x10, 0, 0);
+            g_nmod = 0; memset(g_mod, 0, sizeof test_modules);
+            return;
+        }
+        assert(next > cursor);
+        cursor = next;
+    }
+    assert(!"whole-process QueryMemory walk did not terminate");
 }
 
 // Apple has no pthread_barrier. The gate makes races deterministic at entry,
@@ -330,9 +504,9 @@ static void concurrency(void) {
     for (unsigned i = 0; i < 40; ++i) {
         task h = {.svc=1, .b=8 * 1024 * 1024}, p = {.svc=0x2c, .a=alias, .b=8 * 1024 * 1024};
         race(&h, &p);
-        if (DM_GAME_MEM_MAP_LIMIT) assert((!h.result && p.result == LIMIT) || (h.result == LIMIT && !p.result));
+        if (mem_map_limit_on()) assert((!h.result && p.result == LIMIT) || (h.result == LIMIT && !p.result));
         else assert(!h.result && !p.result);
-        assert(info(I_UsedMem) == DM_GAME_MEM_USED + g_heap_cur + (DM_GAME_MEM_MAP_LIMIT ? g_alias_mapped : 0));
+        assert(info(I_UsedMem) == DM_GAME_MEM_USED + g_heap_cur + (mem_map_limit_on() ? g_alias_mapped : 0));
         assert(!pages(0, alias, p.b) && !resize(0));
         assert(!pages(1, alias, P));
         task m = {.svc=4, .a=stack, .b=alias, .c=P}, d = {.svc=0x2d, .a=alias, .b=P};
@@ -527,12 +701,198 @@ static void file_sweep(void) {
     assert(!pages(0, a, 8 * pg));
     guest_file_sweep(); guest_file_sweep();
 }
+static int region_external_pager(const void *addr) {
+    vm_address_t a = (vm_address_t)addr; vm_size_t sz = 0; natural_t depth = 0;
+    vm_region_submap_info_data_64_t in; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+    for (;;) {
+        assert(vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&in, &cnt) == KERN_SUCCESS);
+        if (in.is_submap) { depth++; continue; }
+        assert(a <= (vm_address_t)addr && (vm_address_t)addr < a + sz);
+        return in.external_pager != 0;
+    }
+}
+static void file_bss(void) {
+    size_t pg = memory_getpagesize();
+    size_t bss_len = (g_gf_n && g_gf_chunk_pref <= (64ull << 20)) ? g_gf_chunk_pref + 2 * pg : 8 * pg;
+    size_t total = pg + bss_len + pg;   // [w_page | bss | key_page]
+    uint8_t *img = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(img != MAP_FAILED);
+    uint8_t *w_page = img, *bss = img + pg, *key_page = bss + bss_len;
+    memset(w_page, 0x11, pg);
+    memset(key_page, 0x22, pg);
+
+    // Unaligned base or length is always rejected and left anonymous.
+    assert(!dm_guest_file_map_bss("bad", bss + 0x100, pg));
+    assert(!dm_guest_file_map_bss("bad", bss, pg + 0x100));
+    assert(!dm_guest_file_map_bss("empty", bss, 0));
+
+    if (!g_gf_n) {
+        // DM_GUEST_FILE inactive: module .bss stays anonymous.
+        assert(!dm_guest_file_map_bss("main", bss, bss_len));
+        assert(!dm_guest_file_active() && !region_external_pager(bss));
+        assert(!munmap(img, total));
+        return;
+    }
+
+    // mmap failure leaves .bss anonymous and writable without disturbing neighbors.
+    fail_mmap = 1;
+    assert(!dm_guest_file_map_bss("main", bss, bss_len));
+    fail_mmap = 0;
+    assert(atomic_load(&g_gf_nbss) == 0 && !region_external_pager(bss));
+    bss[0] = 0x33;
+    assert(bss[0] == 0x33 && w_page[0] == 0x11 && key_page[0] == 0x22);
+
+    // Partial-chunk mmap failure (chunk 0 maps, chunk 1 fails) rolls chunk 0 back to anonymous RW.
+    if (bss_len > g_gf_chunk_pref) {
+        fail_mmap_after = 2;
+        assert(!dm_guest_file_map_bss("main", bss, bss_len));
+        fail_mmap_after = 0;
+        assert(atomic_load(&g_gf_nbss) == 0 && !region_external_pager(bss) && !region_external_pager(bss + bss_len - pg));
+        bss[0] = 0x44;
+        assert(bss[0] == 0x44 && w_page[0] == 0x11 && key_page[0] == 0x22);
+    }
+
+    // Active DM_GUEST_FILE backs .bss with sparse shared files (multi-chunk when bss_len > chunk).
+    assert(dm_guest_file_map_bss("main", bss, bss_len) == 1);
+    assert(atomic_load(&g_gf_nbss) == 1 && dm_guest_file_active());
+    int want_chunks = bss_len > g_gf_chunk_pref ? 2 : 1;
+    assert(g_gf_bss[0].nfds == want_chunks && g_gf_bss[0].base == bss && g_gf_bss[0].size == bss_len);
+    assert(!region_external_pager(w_page) && !region_external_pager(key_page));
+    assert(region_external_pager(bss) && region_external_pager(bss + bss_len - pg));
+    assert(w_page[0] == 0x11 && w_page[pg - 1] == 0x11 && key_page[0] == 0x22 && key_page[pg - 1] == 0x22);
+    // Fresh sparse file reads all zero (previous anonymous byte 0x33 is replaced).
+    assert(bss[0] == 0 && bss[bss_len - 1] == 0);
+
+    // Touch pages in the first and last chunks: guest_file_dirty counts them and msync allocates file blocks.
+    double d0 = guest_file_dirty(NULL, pg);
+    assert(d0 >= 0);
+    memset(bss, 0x5a, pg);
+    memset(bss + bss_len - pg, 0xa5, pg);
+    double d1 = guest_file_dirty(NULL, pg);
+    assert(d1 >= d0 + 2.0 * pg);
+    guest_file_scan(NULL, pg);
+    assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
+    double bss_blocks = 0;
+    for (int k = 0; k < g_gf_bss[0].nfds; k++) {
+        struct stat st;
+        assert(!fstat(g_gf_bss[0].fds[k], &st));
+        bss_blocks += st.st_blocks * 512.0;
+    }
+    assert(bss_blocks >= 2.0 * pg);
+
+    guest_file_bss_untrack(bss);
+    assert(atomic_load(&g_gf_nbss) == 0);
+    assert(!munmap(img, total));
+}
 static void heap_regrow(void) {
     assert(!resize(4 * 1024 * 1024));
     memset((void *)(heap + 3 * 1024 * 1024), 0x5a, P);
     assert(!resize(2 * 1024 * 1024) && !resize(4 * 1024 * 1024));
     for (size_t i = 0; i < P; ++i) assert(((uint8_t *)heap)[3 * 1024 * 1024 + i] == 0);
     assert(!resize(0));
+}
+typedef struct { uint64_t addr; size_t size, guard; } pending_probe_t;
+static void *pending_probe_worker(void *arg) {
+    pending_probe_t *p = arg;
+    p->addr = dm_stack_alloc(p->size, P, 0, p->guard);
+    return NULL;
+}
+static void assert_stack_guards_free(uint64_t dst, size_t size, size_t guard) {
+    memory_info lo = query(dst - guard), hi = query(dst + size);
+    assert(lo.state == 0 && lo.base <= dst - guard && lo.base + lo.size >= dst);
+    assert(hi.state == 0 && hi.base <= dst + size && hi.base + hi.size >= dst + size + guard);
+}
+static void stack_placement(void) {
+    const size_t G = 0x10000, M = 1024 * 1024;
+    size_t pg = memory_getpagesize(), stack_cap = info(I_StackSize);
+    assert(dm_stack_region_matches(stack, stack + stack_cap));
+    assert(!dm_stack_region_matches(stack, stack + stack_cap - P));
+    assert(!dm_stack_region_matches(alias, alias + DM_GAME_MEM_ALIAS));
+    assert(!dm_stack_region_matches(heap, heap + g_heap_cap));
+    assert(!dm_stack_alloc(0, P, 0, G) && !dm_stack_alloc(P, 0, 0, G) && !dm_stack_alloc(P, 0x800, 0, G) && !dm_stack_alloc(stack_cap, P, 0, G));
+
+    // Back 14 MB in the alias region (APP_POOL 16 MB - MEM_USED 2 MB).
+    assert(!pages(1, alias, 14 * M));
+
+    // Dual-ended packing: small stacks (< 2 MB) pack bottom-up, large stacks (>= 2 MB) top-down,
+    // each host-page aligned with exact guard pages verified through QueryMemory.
+    uint64_t s0 = dm_stack_alloc(M, P, 0, G);
+    assert(s0 == stack + G && !(s0 & (pg - 1)) && !map(s0, alias, M));
+    assert_stack_guards_free(s0, M, G);
+
+    uint64_t big0 = dm_stack_alloc(2 * M, P, 0, G);
+    assert(big0 == stack + stack_cap - G - 2 * M && !(big0 & (pg - 1)) && !map(big0, alias + M, 2 * M));
+    assert_stack_guards_free(big0, 2 * M, G);
+
+    uint64_t s1 = dm_stack_alloc(M, P, 0, G);
+    assert(s1 == s0 + M + G && !(s1 & (pg - 1)) && !map(s1, alias + 3 * M, M));
+    assert_stack_guards_free(s1, M, G);
+
+    uint64_t big1 = dm_stack_alloc(2 * M, P, 0, G);
+    assert(big1 == big0 - G - 2 * M && !(big1 & (pg - 1)) && !map(big1, alias + 4 * M, 2 * M));
+    assert_stack_guards_free(big1, 2 * M, G);
+
+    // Churn small and large stacks across waves: 20 MB region holds 14 MB live (four 2 MB + six 1 MB) without fragmentation failure.
+    uint64_t smalls[6] = {s0, s1}, bigs[4] = {big0, big1};
+    uint64_t ssrc[6] = {alias, alias + 3 * M}, bsrc[4] = {alias + M, alias + 4 * M};
+    for (int i = 2; i < 6; ++i) {
+        ssrc[i] = alias + (6 + (size_t)(i - 2)) * M;
+        smalls[i] = dm_stack_alloc(M, P, 0, G);
+        assert(smalls[i] && !map(smalls[i], ssrc[i], M));
+        assert_stack_guards_free(smalls[i], M, G);
+    }
+    for (int i = 2; i < 4; ++i) {
+        bsrc[i] = alias + (10 + 2 * (size_t)(i - 2)) * M;
+        bigs[i] = dm_stack_alloc(2 * M, P, 0, G);
+        assert(bigs[i] && !map(bigs[i], bsrc[i], 2 * M));
+        assert_stack_guards_free(bigs[i], 2 * M, G);
+    }
+
+    // Exhaustion: 14 MB + 10 guards live leaves less than (stack_cap - 14 MB) contiguous, so a request larger than the gap returns 0 cleanly.
+    assert(!dm_stack_alloc(stack_cap - 14 * M, P, 0, G));
+
+    // Unmap alternating small/large stacks and reallocate repeatedly: freed gaps are reused cleanly.
+    for (int round = 0; round < 16; ++round) {
+        int si = round % 6, bi = round % 4;
+        assert(!unmap(smalls[si], ssrc[si], M));
+        assert(!unmap(bigs[bi], bsrc[bi], 2 * M));
+        smalls[si] = dm_stack_alloc(M, P, 0, G);
+        bigs[bi] = dm_stack_alloc(2 * M, P, 0, G);
+        assert(smalls[si] && bigs[bi]);
+        assert(!map(smalls[si], ssrc[si], M) && !map(bigs[bi], bsrc[bi], 2 * M));
+        assert_stack_guards_free(smalls[si], M, G);
+        assert_stack_guards_free(bigs[bi], 2 * M, G);
+    }
+    for (int i = 0; i < 6; ++i) assert(!unmap(smalls[i], ssrc[i], M));
+    for (int i = 0; i < 4; ++i) assert(!unmap(bigs[i], bsrc[i], 2 * M));
+
+    // Concurrent in-flight hint: a second thread asking before the first maps gets a disjoint slot,
+    // and both MapMemory calls succeed without collision.
+    pending_probe_t probe = {.size = 2 * M, .guard = G};
+    pthread_t pt; assert(!pthread_create(&pt, NULL, pending_probe_worker, &probe));
+    assert(!pthread_join(pt, NULL));
+    assert(probe.addr != 0);
+    uint64_t second = dm_stack_alloc(2 * M, P, 0, G);
+    assert(second && (second + 2 * M + G <= probe.addr || probe.addr + 2 * M + G <= second));
+    assert(!map(probe.addr, alias, 2 * M) && !map(second, alias + 2 * M, 2 * M));
+    assert(!unmap(probe.addr, alias, 2 * M) && !unmap(second, alias + 2 * M, 2 * M));
+
+    // Pass-2 fallback: a stale pending hint from an exited thread cannot cause false OOM when the region needs that space.
+    if (stack_cap == DM_GAME_MEM_STACK) {
+        pending_probe_t stale = {.size = 11 * M, .guard = G};
+        assert(!pthread_create(&pt, NULL, pending_probe_worker, &stale));
+        assert(!pthread_join(pt, NULL));
+        assert(stale.addr != 0);
+        uint64_t reclaim = dm_stack_alloc(11 * M, P, 0, G);
+        assert(reclaim && !map(reclaim, alias, 11 * M) && !unmap(reclaim, alias, 11 * M));
+    }
+
+    // Explicit non-zero align_offset is respected (SDK 12+ AllocateSpace contract).
+    uint64_t aligned = dm_stack_alloc(P, 0x10000, 0x3000, 0x4000);
+    assert(aligned && ((aligned - 0x3000) % 0x10000) == 0 && !map(aligned, alias, P) && !unmap(aligned, alias, P));
+
+    assert(!pages(0, alias, 14 * M));
+    assert(!g_nmap && !g_alias_mapped);
 }
 // Exercise the real host helper through SDK-shaped test entry points. Its stack
 // allocation must reach MapMemory as guest backing and outlive SDK copyback.
@@ -542,6 +902,7 @@ static void *helper_arg, *helper_stack;
 static size_t helper_size;
 static int helper_started, helper_destroyed, helper_freed;
 void dm_thread_mark_host(void) {}
+void dm_thread_register_host(int prio) { (void)prio; }
 uint32_t thr_cur_handle(void) { return 0x1001; }
 static void *helper_malloc(size_t n) {
     assert(n < 0x200000); assert(!resize(0x200000));
@@ -578,14 +939,238 @@ static void guest_helper(void) {
     dm_guest_thread_join(tt); assert(helper_freed && !g_nmap && !g_heap_cur);
 }
 static void *init_worker(void *arg) { *(uint64_t *)arg = info(I_AliasAddr); return NULL; }
-// The block: 256 MB in front, the heap region, the stack region, the alias region up to its end. The heap and stack sizes are the profile's, whatever the alias region's size
+// The block: 256 MB in front, the heap region, the stack region, the alias region up to its end. The heap size is the profile's, whatever the stack and alias regions' sizes.
 static void layout_order(void) {
+    assert(file_worker_starts == (g_gf_n > 0));
     assert(info(I_HeapAddr) == (uint64_t)(uintptr_t)g_as + 0x10000000);
     assert(info(I_HeapSize) == DM_GAME_MEM_RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000);
-    assert(info(I_StackAddr) == info(I_HeapAddr) + info(I_HeapSize) && info(I_StackSize) == DM_GAME_MEM_STACK);
+    assert(info(I_StackAddr) == info(I_HeapAddr) + info(I_HeapSize) && info(I_StackSize) == g_stack_cap);
     assert(info(I_AliasAddr) == info(I_StackAddr) + info(I_StackSize));
+    if (DM_GAME_MEM_ALIAS_ALIGN) assert(info(I_AliasAddr) % DM_GAME_MEM_ALIAS_ALIGN == 0);
     assert(info(I_AliasAddr) + info(I_AliasSize) == info(I_AslrAddr) + info(I_AslrSize));
     assert(info(I_AslrAddr) == (uint64_t)(uintptr_t)g_as && info(I_AslrSize) == g_reserve);
+}
+static void ios_va_expansion(void) {
+    // Alias policy predicate: only VAM profiles (sys_resource != 0 and mem_alias > 256 MB) under 16 GiB with DM_ALIAS_SIZE unset.
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, 0x98000000) == 1);
+    assert(ios_alias_expand_allowed("", 0x1800000, 0x98000000) == 1);
+    assert(ios_alias_expand_allowed("0x98000000", 0x1800000, 0x98000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0, 0x98000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x2000000, 0x10000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, IOS_PROBE_ALIAS) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, IOS_PROBE_ALIAS + 0x10000000) == 0);
+
+    // Stack policy predicate: any profile under Horizon's 2 GiB stack region with DM_STACK_SIZE unset.
+    assert(ios_stack_expand_allowed(NULL, 0x10000000) == 1);
+    assert(ios_stack_expand_allowed("", 0x28000000) == 1);
+    assert(ios_stack_expand_allowed("0x10000000", 0x10000000) == 0);
+    assert(ios_stack_expand_allowed(NULL, DM_SWITCH_STACK) == 0);
+    assert(ios_stack_expand_allowed(NULL, DM_SWITCH_STACK + 0x10000000) == 0);
+
+    // TotK's iOS VAM layout: stack_offset = 2.375 GiB (256 MB front + 2.125 GiB heap), base_stack = 256 MB, base_alias = 2.375 GiB.
+    const size_t vam_off = 0x98000000ull, base_st = 0x10000000ull, base_al = 0x98000000ull;
+    // Non-VAM layout (GRID Autosport): stack_offset = 3.50 GiB (256 MB front + 3.25 GiB heap), base_stack = 256 MB, base_alias = 256 MB.
+    const size_t nvam_off = 0xe0000000ull, nvam_al = 0x10000000ull;
+    size_t got_st = 0, got_al = 0;
+
+    // Entitled iOS task (64 GiB single-mmap ceiling): VAM profile expands both stack (2 GiB) and alias (16 GiB), trimming 16 GiB headroom.
+    mmap_size_limit = (size_t)64 << 30;
+    uint8_t *p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == IOS_PROBE_ALIAS);
+    assert(!munmap(p, vam_off + got_st + got_al));
+
+    // Entitled iOS task on non-VAM profile (GRID Autosport): expands stack to 2 GiB while keeping 256 MB alias.
+    p = reserve_guest_as(nvam_off, base_st, nvam_al, 0, 1, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == nvam_al);
+    assert(!munmap(p, nvam_off + got_st + got_al));
+
+    // Alignment padding is included in the probe and preserved in the returned mapping.
+    size_t pad = (size_t)0x100000000ull - (size_t)memory_getpagesize();
+    p = reserve_guest_as(vam_off, base_st, base_al, pad, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == IOS_PROBE_ALIAS);
+    assert(!munmap(p, vam_off + got_st + got_al + pad));
+
+    // Unentitled iOS task (6 GiB ceiling): probe fails cleanly and falls back to the 5.0 GiB VAM / 4.0 GiB non-VAM profile blocks.
+    mmap_size_limit = (size_t)6 << 30;
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == base_al);
+    assert(!munmap(p, vam_off + got_st + got_al));
+    p = reserve_guest_as(nvam_off, base_st, nvam_al, 0, 1, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == nvam_al);
+    assert(!munmap(p, nvam_off + got_st + got_al));
+
+    // Borderline VA (enough for expanded block alone, not enough for +16 GiB headroom): falls back to preserve headroom.
+    mmap_size_limit = vam_off + DM_SWITCH_STACK + IOS_PROBE_ALIAS + ((size_t)4 << 30);
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == base_al);
+    assert(!munmap(p, vam_off + got_st + got_al));
+
+    // Independent overrides: DM_STACK_SIZE keeps base stack while expanding alias; DM_ALIAS_SIZE keeps base alias while expanding stack; both off keeps base.
+    mmap_size_limit = (size_t)64 << 30;
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 0, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == IOS_PROBE_ALIAS);
+    assert(!munmap(p, vam_off + got_st + got_al));
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == base_al);
+    assert(!munmap(p, vam_off + got_st + got_al));
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 0, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == base_al);
+    assert(!munmap(p, vam_off + got_st + got_al));
+
+    // Profile already >= 16 GiB alias (20 GiB): keeps 20 GiB alias untouched while still expanding stack to 2 GiB when headroom fits.
+    const size_t wide = (size_t)20 << 30;
+    p = reserve_guest_as(vam_off, base_st, wide, 0, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == wide);
+    assert(!munmap(p, vam_off + got_st + got_al));
+
+    // Very wide profile (50 GiB alias) on 64 GiB ceiling: stack probe with +16 GiB headroom fails cleanly and keeps base block.
+    const size_t very_wide = (size_t)50 << 30;
+    p = reserve_guest_as(vam_off, base_st, very_wide, 0, 1, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == very_wide);
+    assert(!munmap(p, vam_off + got_st + got_al));
+
+    // When even the base reservation exceeds the task limit, return MAP_FAILED with base sizes recorded.
+    mmap_size_limit = (size_t)1 << 30;
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 1, &got_st, &got_al);
+    assert(p == MAP_FAILED && got_st == base_st && got_al == base_al && errno == ENOMEM);
+    mmap_size_limit = 0;
+}
+static void snowdrop_pools_gate(void) {
+    // Exercise OBS_SNOWDROP_POOLS and OBS_SNOWDROP_PAGES across Mac (64 GB), entitled iOS (16 GB),
+    // unentitled iOS (4.375 GB), DM_KEEP_ALIAS_CUTS=1 (region_check), and fail-safe field validation.
+    size_t saved_cap = g_alias_cap;
+    const char *prev_keep = getenv("DM_KEEP_ALIAS_CUTS");
+    char saved_keep[64]; int had_keep = prev_keep != NULL;
+    if (had_keep) snprintf(saved_keep, sizeof saved_keep, "%s", prev_keep);
+    unsetenv("DM_KEEP_ALIAS_CUTS");
+
+    struct { uint8_t pad[0x90]; uint64_t sizes[3]; } obj;
+    const int param = 19 | (22 << 5) | ((0x90 >> 3) << 10);
+    uint64_t regs[31];
+
+    // 1. Mac (64 GB) and entitled iOS (16 GB): alias_room() >= 12 GB keeps native 4/4/4 GB and 65,536 pages.
+    for (size_t cap_gb = 16; cap_gb <= 64; cap_gb += 48) {
+        g_alias_cap = cap_gb << 30;
+        obj.sizes[0] = obj.sizes[1] = obj.sizes[2] = SNOWDROP_POOL_ORIG;
+        memset(regs, 0, sizeof regs);
+        regs[19] = (uint64_t)(uintptr_t)&obj;
+        regs[22] = SNOWDROP_TOTAL_ORIG;
+        snowdrop_pools(regs, param);
+        assert(obj.sizes[0] == SNOWDROP_POOL_ORIG && obj.sizes[1] == SNOWDROP_POOL_ORIG && obj.sizes[2] == SNOWDROP_POOL_ORIG);
+        assert(regs[0] == SNOWDROP_TOTAL_ORIG && regs[22] == SNOWDROP_TOTAL_ORIG);
+        snowdrop_pages(regs, 0);
+        assert(regs[5] == 0x10000);
+    }
+
+    // 2. Unentitled iOS (4.375 GB): alias_room() < 12 GB writes the compact profile split and matching page limit.
+    g_alias_cap = UINT64_C(0x118000000);
+    obj.sizes[0] = obj.sizes[1] = obj.sizes[2] = SNOWDROP_POOL_ORIG;
+    memset(regs, 0, sizeof regs);
+    regs[19] = (uint64_t)(uintptr_t)&obj;
+    regs[22] = SNOWDROP_TOTAL_ORIG;
+    snowdrop_pools(regs, param);
+    uint64_t want_total = DM_GAME_SNOWDROP_LARGE + DM_GAME_SNOWDROP_512K + DM_GAME_SNOWDROP_64K;
+    assert(obj.sizes[0] == DM_GAME_SNOWDROP_64K && obj.sizes[1] == DM_GAME_SNOWDROP_512K && obj.sizes[2] == DM_GAME_SNOWDROP_LARGE);
+    assert(regs[0] == want_total && regs[22] == want_total);
+    snowdrop_pages(regs, 0);
+    assert(regs[5] == (DM_GAME_SNOWDROP_LARGE >> 16));
+
+    // 3. DM_KEEP_ALIAS_CUTS=1 on 64 GB Mac (region_check): forces compact layout.
+    g_alias_cap = SWITCH_ALIAS;
+    setenv("DM_KEEP_ALIAS_CUTS", "1", 1);
+    obj.sizes[0] = obj.sizes[1] = obj.sizes[2] = SNOWDROP_POOL_ORIG;
+    memset(regs, 0, sizeof regs);
+    regs[19] = (uint64_t)(uintptr_t)&obj;
+    regs[22] = SNOWDROP_TOTAL_ORIG;
+    snowdrop_pools(regs, param);
+    assert(obj.sizes[0] == DM_GAME_SNOWDROP_64K && obj.sizes[1] == DM_GAME_SNOWDROP_512K && obj.sizes[2] == DM_GAME_SNOWDROP_LARGE);
+    assert(regs[0] == want_total && regs[22] == want_total);
+    snowdrop_pages(regs, 0);
+    assert(regs[5] == (DM_GAME_SNOWDROP_LARGE >> 16));
+    unsetenv("DM_KEEP_ALIAS_CUTS");
+
+    // 4. Fail-safe: unexpected field values are left untouched and keep native 12 GB / 65,536 pages.
+    g_alias_cap = UINT64_C(0x118000000);
+    obj.sizes[0] = 0x1234; obj.sizes[1] = SNOWDROP_POOL_ORIG; obj.sizes[2] = SNOWDROP_POOL_ORIG;
+    memset(regs, 0, sizeof regs);
+    regs[19] = (uint64_t)(uintptr_t)&obj;
+    regs[22] = SNOWDROP_TOTAL_ORIG;
+    snowdrop_pools(regs, param);
+    assert(obj.sizes[0] == 0x1234 && regs[0] == SNOWDROP_TOTAL_ORIG && regs[22] == SNOWDROP_TOTAL_ORIG);
+    snowdrop_pages(regs, 0);
+    assert(regs[5] == 0x10000);
+
+    g_alias_cap = saved_cap;
+    if (had_keep) setenv("DM_KEEP_ALIAS_CUTS", saved_keep, 1);
+}
+static void monolith_region_gate(void) {
+    // Exercise OBS_MONOLITH_REGION across Mac (128 GB Switch 2 alias), entitled iOS (16 GB single-container
+    // and 34 GB dual-container with and without SDK region tracking), unentitled iOS (4.375 GB), and zero-room fallback.
+    size_t saved_cap = g_alias_cap;
+    int saved_calls = atomic_load(&g_monolith_calls);
+    uint64_t saved_res = atomic_load(&g_monolith_reserved);
+    int saved_nrgn = g_nrgn;
+    uint64_t regs[31];
+
+    // 1. Mac 128 GB alias: single and dual containers both keep native 60 GB.
+    g_alias_cap = SWITCH2_ALIAS;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    monolith_region(regs, 1);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+    region_t r1 = {.off = 0x3e00000, .size = MONOLITH_REGION_ORIG};
+    region_t *saved_rgn = g_rgn; int saved_rgn_cap = g_rgn_cap;
+    g_rgn = &r1; g_nrgn = 1; g_rgn_cap = 1;
+    monolith_region(regs, 2);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 2. Entitled iOS 16 GB probed alias (XC3 / XCX SW2, 1 container): gets 15.6875 GB (0x3ec000000),
+    // leaving 256+ MB for the 64 MB extra region and keeping the 4 GB first arena + 9 GB physical probe viable.
+    g_alias_cap = IOS_PROBE_ALIAS;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == UINT64_C(0x3ec000000));
+
+    // 3. Entitled iOS 34 GB alias (XC2 SW2, 2 containers): splits evenly (~16.84 GB each) with g_rgn tracking.
+    g_alias_cap = UINT64_C(0x880000000);
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    uint64_t c1 = regs[0];
+    assert(c1 == UINT64_C(0x436000000));
+    r1.off = 0x3e00000; r1.size = c1;
+    g_rgn = &r1; g_nrgn = 1; g_rgn_cap = 1;
+    monolith_region(regs, 2);
+    uint64_t c2 = regs[0];
+    assert(c2 == UINT64_C(0x436000000));
+    assert(0x3e00000 + c1 + c2 + 0x10000000 <= g_alias_cap);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 4. Fallback when SDK region gates did not populate g_rgn: call 2 still accounts for call 1's reservation.
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    assert(regs[0] == UINT64_C(0x436000000));
+    monolith_region(regs, 2);
+    assert(regs[0] == UINT64_C(0x436000000));
+
+    // 5. Unentitled iOS 4.375 GB alias and zero-room edge case (never returns 0).
+    g_alias_cap = UINT64_C(0x118000000);
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == UINT64_C(0x104000000));
+    g_alias_cap = 0x10000000;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+
+    g_alias_cap = saved_cap;
+    atomic_store(&g_monolith_calls, saved_calls);
+    atomic_store(&g_monolith_reserved, saved_res);
+    g_nrgn = saved_nrgn;
 }
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--heap-probe")) {
@@ -596,28 +1181,54 @@ int main(int argc, char **argv) {
         assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + 0x200000) == LIMIT);
         return 0;
     }
-    if (argc == 2 && !strcmp(argv[1], "--alias-probe")) {   // DM_ALIAS_SIZE sets the alias region; the heap and stacks stay as the profile has them
+    if (argc == 2 && !strcmp(argv[1], "--alias-probe")) {   // DM_ALIAS_SIZE sets the alias region; the heap stays as the profile has it
         mem_init();
         assert(info(I_AliasSize) == 0x10000000);
         layout_order();
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--stack-probe")) {   // DM_STACK_SIZE sets the stack region; exercises compact-region exhaustion and pass-2 stale-hint reclaim
+        mem_init();
+        alias = info(I_AliasAddr); stack = info(I_StackAddr); heap = info(I_HeapAddr);
+        assert(info(I_StackSize) == DM_GAME_MEM_STACK);
+        layout_order();
+        stack_placement();
+        return 0;
+    }
+    // SVC 0x07 ExitProcess: the SDK's exit/_exit path ends with it, and it must end the process rather than return into nn::diag::Abort
+    // (Portal 2's LAN crash: Plat_ExitProcess → _exit → svcExitProcess fell through to an empty diag abort). A child process checks the exit status.
+    { pid_t p = fork(); assert(p >= 0);
+      if (!p) { uint64_t regs[31] = {0}; svc_dispatch(0x07, regs, 0); _exit(99); }
+      int st = 0; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
     pthread_t threads[8]; uint64_t addresses[8];
     for (unsigned i = 0; i < 8; ++i) assert(!pthread_create(&threads[i], NULL, init_worker, &addresses[i]));
     for (unsigned i = 0; i < 8; ++i) { assert(!pthread_join(threads[i], NULL)); assert(addresses[i] == addresses[0]); }
     alias = addresses[0]; stack = info(I_StackAddr); heap = info(I_HeapAddr);
+    assert(info(I_CoreMask) == (dm_sdk_ounce() ? 0x3f : 0x7));
 #if !TARGET_OS_IPHONE
-    if (!getenv("DM_ALIAS_SIZE")) assert(info(I_AliasSize) == SWITCH_ALIAS);   // the Mac's alias region is a Switch's, whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
+    if (!getenv("DM_STACK_SIZE"))
+        assert(info(I_StackSize) == DM_SWITCH_STACK);
+    if (!getenv("DM_ALIAS_SIZE")) {
+        size_t want_alias = dm_sdk_ounce() ? SWITCH2_ALIAS : SWITCH_ALIAS;
+        assert(info(I_AliasSize) == want_alias);   // the Mac's alias region is the console's (64 GB Switch 1, 128 GB Switch 2), whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
+#if !__has_feature(address_sanitizer)
+        assert((uint64_t)(uintptr_t)g_as + g_reserve < UINT64_C(1) << 40);
 #endif
-    layout_order();
-    lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); module_sources(); module_back_patch(); failures(); release_fallback(); file_rule(); file_sweep(); heap_regrow(); concurrency(); fragmented_queries();
+    }
+#endif
+    layout_order(); readonly_shared_memory(); transfer_memory_setup();
+    lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); file_bss(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
     guest_helper();
-    if (!DM_GAME_MEM_MAP_LIMIT) metadata_limit();
+    if (!mem_map_limit_on()) metadata_limit();
 #ifdef TEST_REAL_DIRTY
     dirty_integration();
 #endif
     assert(!g_nmap && !g_alias_mapped && !g_heap_cur);
     assert(info(I_UsedMem) == DM_GAME_MEM_USED);
+    uint64_t unknown_info[31] = {0, 0x55};
+    svc_dispatch(0x29, unknown_info, 0);
+    assert(unknown_info[0] == 0xf001 && unknown_info[1] == 0x55);
     // Offline NRO copies are not extra guest memory: the game allocates their buffers in its heap. Ordinary modules' large bss still counts.
     g_nmod = 2;
     g_mod[0] = (module_t){.size=0x10000000, .file_image_len=0x100000, .patch_off=-0x2000000};
@@ -634,7 +1245,10 @@ int main(int argc, char **argv) {
     assert(room <= g_heap_cap && !resize(room) && info(I_UsedMem) == DM_GAME_MEM_USED + room && !resize(0));
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
+    snowdrop_pools_gate();
+    monolith_region_gate();
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
-    printf("memory SVCs passed (map limit=%d, host page=%d, guest files %d)\n", DM_GAME_MEM_MAP_LIMIT, memory_getpagesize(), g_gf_n);
+    ios_va_expansion();
+    printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);
     return 0;
 }

@@ -278,7 +278,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
 }
 // The window retains this logical receipt until it reacquires or finalizes that image.
 // Only replay turns it into a physical display ticket; present never waits on the guest thread.
-uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int crop[4]) {
+uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int crop[4],int origin_ll) { (void)origin_ll; // TODO(asahi): Vulkan present origin flip when replay honours lower-left windows
     nvn_cap_queue(q->serial,0);
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue present allocation failed");
     j->receipt=nq_new(); j->frame=dm_nvn_frame_count(); { void mtl_present_recorded(uint64_t); mtl_present_recorded(j->frame); }   // the game's own present count, for the screen wait (nvn_mtl.m)

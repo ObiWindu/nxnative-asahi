@@ -1,6 +1,30 @@
 // hle_audio.c unit test (silent sink): release events wake the reader, which drains the buffers in order.
 // Expected values are computed directly from the sample rate and block length: 4800 frames / 48 kHz = 100 ms.
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+static _Atomic int g_fail_sem_create, g_fail_pthread_create, g_pthread_creates, g_pthread_joins;
+static dispatch_semaphore_t test_sem_create(long v) {
+    if (atomic_exchange(&g_fail_sem_create, 0)) return NULL;
+    return dispatch_semaphore_create(v);
+}
+static int test_pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    if (atomic_exchange(&g_fail_pthread_create, 0)) return EAGAIN;
+    atomic_fetch_add(&g_pthread_creates, 1);
+    return pthread_create(th, attr, fn, arg);
+}
+static int test_pthread_join(pthread_t th, void **ret) {
+    atomic_fetch_add(&g_pthread_joins, 1);
+    return pthread_join(th, ret);
+}
+#define dispatch_semaphore_create test_sem_create
+#define pthread_create test_pthread_create
+#define pthread_join test_pthread_join
 #include "../hle_audio.c"
+#undef pthread_join
+#undef pthread_create
+#undef dispatch_semaphore_create
 #include <time.h>
 #include <sys/mman.h>
 __thread _Atomic int dm_host_work;   // defined by the graphics host in a full build
@@ -9,9 +33,11 @@ static struct { const void *k; void *v; } om[8];
 void *objmap_get(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) return om[i].v; return NULL; }
 void objmap_put(const void *k, void *v) { for (int i = 0; i < 8; i++) if (!om[i].k) { om[i].k = k; om[i].v = v; return; } }
 void *objmap_del(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) { om[i].k = 0; return om[i].v; } return NULL; }
-static _Atomic int g_sig;
+static _Atomic int g_sig, g_binds;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst); }
-void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }   // the real implementation needs a guest thread + SDK kernel event; the unit test only counts triggers
+int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
+void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; atomic_fetch_add_explicit(&g_binds, 1, memory_order_seq_cst); }   // the real implementation needs a guest thread + SDK kernel event; the unit test only counts triggers
+void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }   // call sites in the log: no guest modules in the unit test
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }   // hle_svc.c: no guest address space in the unit test, so the big-stack take-overs (Start / Stop / CloseAudioOut, hle_bigstack.c) run on the calling host stack
 void dm_host_helper_qos(qos_class_t q) { (void)q; }   // hle_thread.c: the helper threads keep the default class in the unit test
@@ -119,8 +145,307 @@ static int test_output_lifetime(void) {
     printf("AudioOut fields and lifetime (%s): %d guarded open / close / unmap / resume cycles, no consumer left\n", real_audio() ? "real output" : "silent sink", CYCLES);
     return 0;
 }
+// audout takes 0 or 48000 and refuses any other rate with 0x699 (ResultInvalidSampleRate). Mega Man Legacy Collection (SDK 3.7) asks for 44.1 kHz first and opens again with the
+// defaults when refused: the refused open leaves no output and the guest AudioOut as it was, and the second one opens at 48 kHz
+static int test_rate_refused(void) {
+    uint32_t out[16] = {0}; uint8_t prm[16];
+    h_au_InitParam(prm); *(int32_t *)prm = 44100;
+    Result r = h_au_OpenDef0(out, prm);
+    if (r != 0x699 || objmap_get(out) || out[0] || out[1]) { printf("FAIL 44.1 kHz open: result %#x, output %p, guest fields %u %u (0x699, none, 0 0 expected)\n", r, objmap_get(out), out[0], out[1]); return 1; }
+    for (int k = 0; k < AOMAX; k++) if (g_aos[k]) { puts("FAIL 44.1 kHz open: a consumer is registered"); return 1; }
+    *(int32_t *)prm = 0;
+    if (h_au_OpenDef0(out, prm) || out[0] != RATE || h_au_Rate(out) != RATE) { puts("FAIL the open with the default rate after the refusal"); return 1; }
+    h_au_Close(out);
+    *(int32_t *)prm = RATE;
+    if (h_au_OpenDef0(out, prm)) { puts("FAIL a 48 kHz open"); return 1; }
+    h_au_Close(out);
+    puts("AudioOut rate: 44.1 kHz refused with 0x699 and nothing opened; 0 and 48000 open at 48 kHz");
+    return 0;
+}
+// DM_AUDIO_DUMP: each output's accepted blocks go to a file of their own (<file> for #0, <file>.<N> after it), blocks refused by a full queue are omitted,
+// and a host DeviceSink output unpacks its 2-channel stereo fold on the silent sink instead of dumping the 8-slot internal layout.
+static int test_dump_per_output(void) {
+    char path[512]; snprintf(path, sizeof path, "%s/t_audio_dump_%d.raw", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    setenv("DM_AUDIO_DUMP", path, 1);
+    char o1[64], o2[64], ev[64]; uint8_t prm[16]; aout_buf b1[2], b2[2], bs; static int16_t p1[2][480], p2[2][480], ps[257 * DM_AUDIO_SINK_CHANNELS];
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 480; j++) { p1[i][j] = 1; p2[i][j] = 2; }
+    for (int i = 0; i < 257; i++) for (int j = 0; j < DM_AUDIO_SINK_CHANNELS; j++) ps[i * DM_AUDIO_SINK_CHANNELS + j] = (int16_t)(1000 * j + i);
+    h_au_InitParam(prm);
+    int o1_open = !h_au_Open(o1, ev, NULL, prm), o2_open = o1_open && !h_au_Open(o2, ev, NULL, prm);
+    if (!o2_open) { if (o1_open) h_au_Close(o1); unsetenv("DM_AUDIO_DUMP"); return 1; }
+    void *sink = dm_pcmout_open_sink();
+    int id1 = ao(o1)->id, id2 = ao(o2)->id, ids = ao(sink)->id, ok = 1;
+    for (int i = 0; ok && i < 2; i++) {   // appended in turn, as Divinity's two outputs were
+        set_buf(&b1[i], p1[i], sizeof p1[i], sizeof p1[i]); set_buf(&b2[i], p2[i], sizeof p2[i], sizeof p2[i]);
+        ok &= h_au_Append(o1, &b1[i]) && h_au_Append(o2, &b2[i]);
+    }
+    // Fill o1's queue to QMAX with empty descriptors, then verify a refused non-empty block is not written to o1's dump
+    aout_buf pad[QMAX], refused; static int16_t bad[480];
+    for (int j = 0; j < 480; j++) bad[j] = 9;
+    set_buf(&refused, bad, sizeof bad, sizeof bad);
+    for (int i = 2; ok && i < QMAX; i++) { set_buf(&pad[i], NULL, 0, 0); ok &= h_au_Append(o1, &pad[i]) != 0; }
+    if (ok && h_au_Append(o1, &refused)) { puts("FAIL DM_AUDIO_DUMP: full queue accepted an extra block"); ok = 0; }
+    set_buf(&bs, ps, sizeof ps, sizeof ps);
+    if (ok) ok &= dm_pcmout_append(sink, &bs) != 0;
+    h_au_Close(o1); h_au_Close(o2); dm_pcmout_close(sink); unsetenv("DM_AUDIO_DUMP");
+    for (int k = 0; k < 2; k++) {
+        char p[600]; int id = k ? id2 : id1;
+        if (id) snprintf(p, sizeof p, "%s.%d", path, id); else snprintf(p, sizeof p, "%s", path);
+        FILE *f = fopen(p, "rb"); int16_t v[2000]; size_t n = f ? fread(v, 2, 2000, f) : 0; if (f) fclose(f); unlink(p);
+        int same = n == 960; for (size_t i = 0; i < n; i++) same &= v[i] == (k ? 2 : 1);
+        if (!same) { printf("FAIL DM_AUDIO_DUMP: output #%d's file %s holds %zu samples, not its own 960\n", id, p, n); ok = 0; }
+    }
+    char sp[600]; snprintf(sp, sizeof sp, "%s.%d", path, ids);
+    FILE *sf = fopen(sp, "rb"); int16_t sv[257 * DM_AUDIO_SINK_CHANNELS]; size_t sn = sf ? fread(sv, 2, sizeof sv / 2, sf) : 0; if (sf) fclose(sf); unlink(sp);
+    int sink_ok = sn == 257 * 2;
+    for (int i = 0; sink_ok && i < 257; i++) sink_ok &= sv[2 * i] == 6000 + i && sv[2 * i + 1] == 7000 + i;
+    if (!sink_ok) { printf("FAIL DM_AUDIO_DUMP: DeviceSink #%d's file %s holds %zu samples, not the 2-channel stereo fold\n", ids, sp, sn); ok = 0; }
+    if (ok) printf("DM_AUDIO_DUMP: outputs #%d, #%d and DeviceSink #%d each in a file of their own\n", id1, id2, ids);
+    return !ok;
+}
+// Every accepted descriptor must have a guaranteed slot in the released queue: admission bounds total in-flight
+// descriptors (pending + unreclaimed released) to QMAX across uint32_t counter wraparound, playback drain and Stop.
+static int test_inflight_limit(void) {
+    uint32_t out[16] = {0}; uint8_t prm[16];
+    h_au_InitParam(prm);
+    if (h_au_OpenDef0(out, prm)) return 1;
+    aout *a = ao(out);
+    atomic_store(&a->state, STATE_STARTED);   // drive playback deterministically with pull()
+    uint32_t base = UINT32_MAX - 3;
+    atomic_store(&a->q_head, base); atomic_store(&a->q_tail, base);
+    atomic_store(&a->q_played, base);
+    atomic_store(&a->rel_head, base); atomic_store(&a->rel_tail, base);
+
+    int16_t pcm[QMAX + 2][2], played[QMAX * 2];
+    aout_buf b[QMAX + 2] = {0};
+    for (int i = 0; i < QMAX + 2; i++) {
+        pcm[i][0] = (int16_t)(i + 1); pcm[i][1] = (int16_t)-(i + 1);
+        set_buf(&b[i], pcm[i], sizeof pcm[i], sizeof pcm[i]);
+    }
+    for (int i = 0; i < QMAX; i++)
+        if (!h_au_Append(out, &b[i])) { printf("FAIL inflight: append %d refused\n", i); h_au_Close(out); return 1; }
+    if (h_au_Append(out, &b[QMAX])) { puts("FAIL inflight: 65th pending append accepted"); h_au_Close(out); return 1; }
+
+    // Play all 64 frames without reclaiming: pending is 0, released is 64, so a 65th append must still be refused.
+    pull(a, (uint8_t *)played, QMAX * sizeof pcm[0]);
+    if (h_au_BufCount(out) != 0) { puts("FAIL inflight: pending count not drained"); h_au_Close(out); return 1; }
+    if (h_au_Append(out, &b[QMAX])) { puts("FAIL inflight: 65th append accepted while 64 released unreclaimed"); h_au_Close(out); return 1; }
+
+    // Reclaim one -> exactly one slot opens; Stop flushes the newly appended buffer into that slot without overflow.
+    if (h_au_Released(out) != &b[0]) { puts("FAIL inflight: first reclaim wrong descriptor"); h_au_Close(out); return 1; }
+    if (!h_au_Append(out, &b[QMAX])) { puts("FAIL inflight: append after one reclaim refused"); h_au_Close(out); return 1; }
+    if (h_au_Append(out, &b[QMAX + 1])) { puts("FAIL inflight: second append after one reclaim accepted"); h_au_Close(out); return 1; }
+    h_au_Stop(out);
+    for (int i = 1; i <= QMAX; i++) {
+        aout_buf *r = h_au_Released(out);
+        if (r != &b[i]) { printf("FAIL inflight: stop reclaim %d wrong descriptor\n", i); h_au_Close(out); return 1; }
+    }
+    if (h_au_Released(out) != NULL) { puts("FAIL inflight: extra descriptor after stop drain"); h_au_Close(out); return 1; }
+
+    // Second pass: exercise full playback drain of 64 descriptors split across two 32-buffer pulls without reclaim.
+    atomic_store(&a->state, STATE_STARTED);
+    for (int i = 0; i < QMAX / 2; i++) if (!h_au_Append(out, &b[i])) { puts("FAIL inflight: half1 append"); h_au_Close(out); return 1; }
+    pull(a, (uint8_t *)played, (QMAX / 2) * sizeof pcm[0]);
+    for (int i = QMAX / 2; i < QMAX; i++) if (!h_au_Append(out, &b[i])) { puts("FAIL inflight: half2 append"); h_au_Close(out); return 1; }
+    if (h_au_Append(out, &b[QMAX])) { puts("FAIL inflight: 65th append accepted across half-played queue"); h_au_Close(out); return 1; }
+    pull(a, (uint8_t *)played, (QMAX / 2) * sizeof pcm[0]);
+    for (int i = 0; i < QMAX; i++) {
+        aout_buf *r = h_au_Released(out);
+        if (r != &b[i]) { printf("FAIL inflight: drain reclaim %d wrong descriptor\n", i); h_au_Close(out); return 1; }
+    }
+    if (h_au_Released(out) != NULL) { puts("FAIL inflight: extra descriptor after playback drain"); h_au_Close(out); return 1; }
+
+    h_au_Close(out);
+    puts("AudioOut in-flight limit: 64-descriptor cap verified across wraparound, playback drain and Stop");
+    return 0;
+}
+// Guest notification worker is created only for outputs with a guest event; creation failures unwind cleanly before binding or publishing.
+static int test_notify_worker_lifecycle(void) {
+    uint32_t out[16] = {0}; uint8_t prm[16], ev[64] = {0};
+    int16_t pcm[2] = {123, -123}, played[2] = {0};
+    aout_buf b = {0}; set_buf(&b, pcm, sizeof pcm, sizeof pcm);
+    h_au_InitParam(prm);
+
+    // (1) Semaphore creation failure on eventful open unwinds cleanly before bind/publish.
+    int binds0 = atomic_load(&g_binds), creates0 = atomic_load(&g_pthread_creates), joins0 = atomic_load(&g_pthread_joins);
+    atomic_store(&g_fail_sem_create, 1);
+    if (h_au_Open(out, ev, NULL, prm) == RES_OK || objmap_get(out) || out[0] ||
+        atomic_load(&g_binds) != binds0 || atomic_load(&g_pthread_creates) != creates0 || atomic_load(&g_pthread_joins) != joins0) {
+        puts("FAIL notify lifecycle: semaphore creation failure did not unwind cleanly"); return 1;
+    }
+    for (int k = 0; k < AOMAX; k++) if (g_aos[k]) { puts("FAIL notify lifecycle: g_aos slot leaked on sem failure"); return 1; }
+
+    // (2) pthread_create failure (EAGAIN) on eventful open unwinds cleanly before bind/publish.
+    atomic_store(&g_fail_pthread_create, 1);
+    if (h_au_Open(out, ev, NULL, prm) == RES_OK || objmap_get(out) || out[0] ||
+        atomic_load(&g_binds) != binds0 || atomic_load(&g_pthread_creates) != creates0 || atomic_load(&g_pthread_joins) != joins0) {
+        puts("FAIL notify lifecycle: pthread_create failure did not unwind cleanly"); return 1;
+    }
+    for (int k = 0; k < AOMAX; k++) if (g_aos[k]) { puts("FAIL notify lifecycle: g_aos slot leaked on thread failure"); return 1; }
+
+    // (3) OutputStream eventful open failure unwinds its wrapper cleanly.
+    char stream[0x350] = {0}; int32_t fmt[3] = {OS_PCM16, 2, RATE};
+    atomic_store(&g_fail_pthread_create, 1);
+    if (h_os_Open(stream, ev, NULL, 0, VDEV_OUT, fmt, 480, 0, 0) == RES_OK || h_os_State(stream) != OS_NONE ||
+        atomic_load(&g_binds) != binds0 || atomic_load(&g_pthread_joins) != joins0) {
+        puts("FAIL notify lifecycle: OutputStream open failure did not unwind cleanly"); return 1;
+    }
+    for (int k = 0; k < AOMAX; k++) if (g_aos[k]) { puts("FAIL notify lifecycle: g_aos slot leaked on OutputStream failure"); return 1; }
+
+    // (4) Retry eventful open succeeds, wakes the guest event on release, and joins on close.
+    int sig0 = atomic_load(&g_sig);
+    if (h_au_Open(out, ev, NULL, prm) != RES_OK || !ao(out)->notify_sem ||
+        atomic_load(&g_binds) != binds0 + 1 || atomic_load(&g_pthread_creates) != creates0 + 1) {
+        puts("FAIL notify lifecycle: eventful retry did not open with notifier"); return 1;
+    }
+    atomic_store(&ao(out)->state, STATE_STARTED);
+    if (!h_au_Append(out, &b)) { h_au_Close(out); return 1; }
+    pull(ao(out), (uint8_t *)played, sizeof played);
+    uint64_t t0 = now_ns();
+    while (atomic_load(&g_sig) == sig0 && now_ns() - t0 < 2000000000ull) usleep(1000);
+    if (atomic_load(&g_sig) == sig0 || h_au_Released(out) != &b) { puts("FAIL notify lifecycle: eventful release did not wake guest"); h_au_Close(out); return 1; }
+    h_au_Close(out);
+    if (atomic_load(&g_pthread_joins) != joins0 + 1) { puts("FAIL notify lifecycle: eventful close did not join worker"); return 1; }
+
+    // (5) Polling output creates no notify worker or semaphore, still returns buffers and closes cleanly.
+    creates0 = atomic_load(&g_pthread_creates); joins0 = atomic_load(&g_pthread_joins);
+    memset(out, 0, sizeof out);
+    if (h_au_OpenDef0(out, prm) != RES_OK || ao(out)->notify_sem != NULL || atomic_load(&g_pthread_creates) != creates0) {
+        puts("FAIL notify lifecycle: polling output created a notify worker"); return 1;
+    }
+    atomic_store(&ao(out)->state, STATE_STARTED);
+    if (!h_au_Append(out, &b)) { h_au_Close(out); return 1; }
+    pull(ao(out), (uint8_t *)played, sizeof played);
+    if (h_au_Released(out) != &b) { puts("FAIL notify lifecycle: polling output did not return buffer"); h_au_Close(out); return 1; }
+    h_au_Close(out);
+    if (atomic_load(&g_pthread_joins) != joins0) { puts("FAIL notify lifecycle: polling close tried to join"); return 1; }
+
+    // (6) Renderer output creates no guest notify worker, keeps its own rel_sem, wakes dm_pcmout_wait, and closes cleanly.
+    void *pcmout = dm_pcmout_open(2);
+    if (!pcmout || ao(pcmout)->notify_sem != NULL || ao(pcmout)->rel_sem == NULL || atomic_load(&g_pthread_creates) != creates0) {
+        puts("FAIL notify lifecycle: renderer output notifier/rel_sem state wrong"); return 1;
+    }
+    atomic_store(&ao(pcmout)->state, STATE_STARTED);
+    if (!dm_pcmout_append(pcmout, &b)) { dm_pcmout_close(pcmout); return 1; }
+    pull(ao(pcmout), (uint8_t *)played, sizeof played);
+    t0 = now_ns();
+    dm_pcmout_wait(pcmout, 500);
+    if (now_ns() - t0 >= 400000000ull || dm_pcmout_released(pcmout) != &b) {
+        puts("FAIL notify lifecycle: renderer wait did not wake promptly or buffer missing"); dm_pcmout_close(pcmout); return 1;
+    }
+    dm_pcmout_close(pcmout);
+    if (atomic_load(&g_pthread_joins) != joins0) { puts("FAIL notify lifecycle: renderer close tried to join"); return 1; }
+
+    puts("AudioOut notify worker lifecycle: eventful, polling, renderer and open-failure unwind verified");
+    return 0;
+}
+// When a stall drains multiple buffers into rel[], auto-clear WaitSystemEvent coalesces their signals into one wake.
+// A guest audio loop that reclaims one buffer per WaitSystemEvent (e.g. UE4 Switch AudioOut) would otherwise leave the remaining
+// released buffer unclaimed and stay stuck at one block in flight, underrunning every cycle. Re-signaling must happen synchronously
+// before GetReleasedAudioOutBuffer returns, and must not fire when reclaiming the last buffer.
+static int test_resignal_remaining_released(void) {
+    uint32_t out[16] = {0}; char ev[64] = {0}; uint8_t prm[16];
+    h_au_InitParam(prm);
+    if (h_au_Open(out, ev, NULL, prm)) return 1;
+    aout *a = ao(out);
+    atomic_store(&a->state, STATE_STARTED);
+    int16_t pcm[2][64 * 2] = {0}, played[128 * 2];
+    aout_buf b[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        set_buf(&b[i], pcm[i], sizeof pcm[i], sizeof pcm[i]);
+        if (!h_au_Append(out, &b[i])) { h_au_Close(out); return 1; }
+    }
+    int sig0 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    pull(a, (uint8_t *)played, sizeof played);
+    uint64_t t0 = now_ns();
+    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0 && now_ns() - t0 < 2000000000ull) usleep(1000);
+    int sig1 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    if (sig1 == sig0) { puts("FAIL resignal: initial release signal missing"); h_au_Close(out); return 1; }
+    // Reclaim the first buffer while the second remains in rel[]: the event must be signaled synchronously before return.
+    if (h_au_Released(out) != &b[0]) { puts("FAIL resignal: first buffer mismatch"); h_au_Close(out); return 1; }
+    int sig2 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    if (sig2 != sig1 + 1) { printf("FAIL resignal: expected synchronous re-signal (%d -> %d, got %d)\n", sig1, sig1 + 1, sig2); h_au_Close(out); return 1; }
+    // Reclaiming the last buffer (or an empty queue) must not trigger an extra signal.
+    if (h_au_Released(out) != &b[1] || h_au_Released(out) != NULL) { puts("FAIL resignal: second buffer or tail mismatch"); h_au_Close(out); return 1; }
+    if (atomic_load_explicit(&g_sig, memory_order_acquire) != sig2) { puts("FAIL resignal: last buffer or empty queue signaled unexpectedly"); h_au_Close(out); return 1; }
+    h_au_Close(out);
+    puts("AudioOut release event: remaining released buffer re-signals synchronously; empty tail stays quiet");
+    return 0;
+}
+// Live process-wide mute (DM_AUDIO_MUTE / dm_audio_mute_set): au_render zeroes output samples while muted and restores them after unmuting,
+// while continuing to pull buffers, signal release events, and write unmuted PCM to DM_AUDIO_DUMP.
+static int test_live_mute(void) {
+    enum { FRAMES = 64 };
+    int16_t in[3][FRAMES * 2], out_buf[FRAMES * 2];
+    for (int k = 0; k < 3; k++)
+        for (int i = 0; i < FRAMES * 2; i++) in[k][i] = (int16_t)(1000 + k * 500 + i);
+    char dump_path[128];
+    snprintf(dump_path, sizeof dump_path, "/tmp/dm_test_mute_dump_%d.pcm", (int)getpid());
+    unlink(dump_path);
+    setenv("DM_AUDIO", "0", 1);
+    setenv("DM_AUDIO_MUTE", "1", 1);
+    setenv("DM_AUDIO_DUMP", dump_path, 1);
+    atomic_store(&g_muted, -1);   // reset lazy init so DM_AUDIO_MUTE=1 is read from the environment
+
+    char out[64] = {0}, ev[64] = {0}; uint8_t prm[16] = {0};
+    h_au_InitParam(prm);
+    if (h_au_Open(out, ev, NULL, prm) != RES_OK) { puts("FAIL live mute: open"); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    if (!dm_audio_muted()) { puts("FAIL live mute: DM_AUDIO_MUTE=1 not latched"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    aout *a = ao(out);
+    atomic_store(&a->state, STATE_STARTED);
+    aout_buf b[3] = {0};
+    for (int k = 0; k < 3; k++) {
+        set_buf(&b[k], in[k], sizeof in[k], sizeof in[k]);
+        if (!h_au_Append(out, &b[k])) { puts("FAIL live mute: append"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    }
+    AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof out_buf, out_buf}}};
+
+    // Block 0: starts muted via DM_AUDIO_MUTE=1 -> output buffer must be all zero, guest buffer still released and signaled.
+    int sig0 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    memset(out_buf, 0x5a, sizeof out_buf);
+    au_render(a, NULL, NULL, 0, FRAMES, &bl);
+    for (int i = 0; i < FRAMES * 2; i++) if (out_buf[i] != 0) { puts("FAIL live mute: block 0 not zero while muted"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    uint64_t wait0 = now_ns();
+    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0 && now_ns() - wait0 < 2000000000ull) usleep(1000);
+    if (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0) { puts("FAIL live mute: block 0 release event not signaled while muted"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    if (h_au_Released(out) != &b[0]) { puts("FAIL live mute: block 0 not released while muted"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+
+    // Block 1: unmute live -> audio samples return immediately.
+    dm_audio_mute_set(0);
+    if (dm_audio_muted()) { puts("FAIL live mute: unmute state mismatch"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    memset(out_buf, 0, sizeof out_buf);
+    au_render(a, NULL, NULL, 0, FRAMES, &bl);
+    for (int i = 0; i < FRAMES * 2; i++) if (out_buf[i] != in[1][i]) { puts("FAIL live mute: block 1 did not return audio after unmute"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    if (h_au_Released(out) != &b[1]) { puts("FAIL live mute: block 1 not released"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+
+    // Block 2: mute live again -> output buffer zeroed again, buffer still released.
+    dm_audio_mute_set(1);
+    if (!dm_audio_muted()) { puts("FAIL live mute: re-mute state mismatch"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    memset(out_buf, 0x5a, sizeof out_buf);
+    au_render(a, NULL, NULL, 0, FRAMES, &bl);
+    for (int i = 0; i < FRAMES * 2; i++) if (out_buf[i] != 0) { puts("FAIL live mute: block 2 not zero after re-mute"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+    if (h_au_Released(out) != &b[2]) { puts("FAIL live mute: block 2 not released"); h_au_Close(out); unsetenv("DM_AUDIO_DUMP"); unsetenv("DM_AUDIO_MUTE"); return 1; }
+
+    // Dump file is named <base>.<id> when a->id > 0; check that DM_AUDIO_DUMP still captured the unmuted guest PCM.
+    char actual_dump[160];
+    if (a->id) snprintf(actual_dump, sizeof actual_dump, "%s.%d", dump_path, a->id);
+    else snprintf(actual_dump, sizeof actual_dump, "%s", dump_path);
+    h_au_Close(out);
+    FILE *df = fopen(actual_dump, "rb");
+    int16_t dumped[FRAMES * 2] = {0};
+    int dump_ok = df && fread(dumped, 1, sizeof dumped, df) == sizeof dumped && memcmp(dumped, in[0], sizeof dumped) == 0;
+    if (df) fclose(df);
+    unlink(actual_dump);
+    unsetenv("DM_AUDIO_DUMP");
+    unsetenv("DM_AUDIO_MUTE");
+    dm_audio_mute_set(0);
+    if (!dump_ok) { puts("FAIL live mute: DM_AUDIO_DUMP did not preserve unmuted PCM"); return 1; }
+    puts("live mute: DM_AUDIO_MUTE latch, live mute/unmute zeroing, buffer releases and DM_AUDIO_DUMP verified");
+    return 0;
+}
 int main(void) {
-    if (test_buffer_layout() || test_surround_output() || test_output_lifetime()) return 1;
+    if (test_dump_per_output()) return 1;
+    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute()) return 1;
     char out[64], ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;
@@ -149,8 +474,11 @@ int main(void) {
     int got2 = 0, seen2 = 0, susp = 0, resumed = 0;
     while (got2 < 6 && now_ns() - t0 < 10000000000ull) {
         uint64_t ms = (now_ns() - t0) / 1000000;
+        if (ms >= 50 && ms < 250 && !dm_audio_muted()) dm_audio_mute_set(1);
+        else if (ms >= 250 && dm_audio_muted()) dm_audio_mute_set(0);
         if (!susp && ms >= 150) { dm_audio_suspend(1); susp = 1; }
-        if (susp && !resumed && ms >= 350) { dm_audio_suspend(0); resumed = 1; }
+        // Stopping the AudioUnit can take past the resume deadline while buffers finish.
+        if (susp && !resumed && (now_ns() - t0) / 1000000 >= 350) { dm_audio_suspend(0); resumed = 1; }
         order_ok = drain_signaled(out2, b2, 6, &got2, &seen2);
         if (!order_ok) break;
         if (got2 < 6) usleep(1000);
@@ -196,3 +524,5 @@ int main(void) {
     printf("device stall: released %d/20 in order=%d in %.0f ms (expected 1900-5000), AudioUnit restarted and calling back again=%d (silent sink stood in %d times, %.0f ms) %s\n", got3, order3, total3, back, standins, waited3, ok3 ? "✓" : "✗");
     return !ok3;
 }
+
+void dm_audio_device_changed(void) {}   // renderer notification delivery is checked by t_audren_work

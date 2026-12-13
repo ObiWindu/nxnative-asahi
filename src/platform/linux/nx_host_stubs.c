@@ -117,3 +117,13 @@ void dm_native_image_blank_free(uint32_t handle) {
     free(g_blank[k].p); g_blank[k].p = NULL; g_blank[k].n = 0;
     pthread_mutex_unlock(&g_blank_mu);
 }
+
+// Linux replacements for Metal-only helpers referenced by the shared host code.
+__attribute__((weak)) int mtl_hdr_vi(uint16_t *peak) { if (peak) *peak = 0; return 0; }
+__attribute__((weak)) int mtl_hdr_vi_answer(void) { return 0; }
+__attribute__((weak)) int mtl_hdr_requested(void) { return 0; }
+__attribute__((weak)) int mtl_gpu_done(uint64_t f, uint64_t *t1) { (void)f; if (t1) *t1 = 0; return -1; }
+__attribute__((weak)) void dm_gfx_memtrim(void) {}
+__attribute__((weak)) int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) { (void)users; (void)count; (void)allow_create; (void)allow_skip; return FRONT_USER_CANCEL; }
+__attribute__((weak)) int dm_net_enabled(void) { return 0; }  // fork net stays offline; LDN backend not ported yet
+__attribute__((weak)) void dm_audio_input_device_changed(void) {}  // no audio-input device on Asahi yet

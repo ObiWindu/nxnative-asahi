@@ -139,8 +139,8 @@ class ExeFSNames(unittest.TestCase):
                     tree = {'exefs': {name: b'overwritten'}}
                     write_nup(archive, [(0, TID, 0, tree, b'')])
                     try:
-                        with pack_nup.Nup(archive) as n:
-                            with self.assertRaisesRegex(pack_nup.Error, 'invalid ExeFS name'):
+                        with self.assertRaisesRegex(pack_nup.Error, 'invalid file name'):
+                            with pack_nup.Nup(archive) as n:
                                 pack_nup.exefs(n, n.packages[0], dst)
                     finally:
                         self.assertEqual(target.read_bytes(), b'original')
@@ -190,7 +190,7 @@ class Read(Base):
     def test_standalone_updates_keep_identity_and_version_checks(self):
         for packages, error in (([(1, TID, 0, version(), b'')], 'update of version 0'),
                                 ([(1, TID, VER, version(), b'')] * 2, 'two updates of version'),
-                                ([(1, TID, VER, version(), b''), (1, TID + 0x2000, VER + 1, version(tid=TID + 0x2000), b'')], 'different program IDs')):
+                                ([(1, TID, VER, version(), b''), (1, TID + 0x2000, VER + 1, version(tid=TID + 0x2000), b'')], 'different applications')):
             with self.subTest(error=error):
                 write_nup(self.path, packages, update_flags=pack_nup.STANDALONE)
                 with pack_nup.Nup(self.path) as n, self.assertRaisesRegex(pack_nup.Error, error): pack_nup.scan(n)
@@ -441,7 +441,7 @@ class Pack(Base):
 
     def test_mismatched_program_ids_refused(self):
         write_nup(self.path, [(0, TID, 0, version(), b''), (1, TID, VER, version(tid=TID + 0x2000), b'')])
-        with self.assertRaisesRegex(pack_nup.Error, 'different program IDs'): pack_nup.scan(self.open())
+        with self.assertRaisesRegex(pack_nup.Error, 'different applications'): pack_nup.scan(self.open())
 
     def test_update_packed_on_its_own_with_control_data(self):
         n = self.open(); app, base, vers, _ = pack_nup.scan(n)

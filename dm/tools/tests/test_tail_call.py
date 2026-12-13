@@ -11,7 +11,7 @@ from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-from nso_asm import ADDI, BR, LDP, LDP_POST, LDRX, STP, STP_PRE, STUR, STRX
+from nso_asm import ADDI, BR, LDP, LDP_POST, LDRX, NOP, STP, STP_PRE, STUR, STRX
 
 tree = ast.parse((TOOLS / 'patch_nso.py').read_text())
 scope = {'re': re}
@@ -100,25 +100,52 @@ class TailCall(unittest.TestCase):
     def test_padded_straight_line_pointer_tail(self):
         for load in (LDRX(18, 0, 3), LDP(18, 17, 0, 16)):
             words = [ADDI(0, 0, 8), load, STP(1, 2, 31, 8), BR(18)]
-            for padding in (1, 2, 3):
+            for padding in ([0], [0, 0], [0, 0, 0], [NOP], [NOP, NOP], [NOP, NOP, NOP],
+                            [0, NOP, 0], [NOP, 0, NOP]):
                 with self.subTest(load=hex(load), padding=padding):
-                    self.assertTrue(self.check(words + [0] * padding, 3))
+                    self.assertTrue(self.check(words + padding, 3))
             self.assertEqual(self.check([load, BR(18)], 1), load == LDRX(18, 0, 3))
 
-    def test_padded_tail_requires_straight_line_and_no_frame(self):
-        for word in (0xb4000061, 0x94000400, 0x14000001, BR(0), 0xd63f0000,
-                     0xd65f03c0, 0, ADDI(31, 31, 16), STP_PRE(29, 30, 31, -16),
-                     LDP_POST(0, 1, 31, 16), LDP(29, 30, 31, 0), 0xaa0003fd,
-                     0xaa0003fe, 0x110003ff, 0x2a0003fd, 0x2a0003fe):
+    def test_padded_tail_allows_narrow_and_unscaled_stack_moves(self):
+        # Byte/halfword and unscaled stack-argument copies in an unframed IL2CPP thunk
+        # (Dungeons 4 main+0x9e84f10..0x9e84f60 uses ldrb/strb with NOP padding).
+        for move in (
+            [0x3940a3ec, 0x3900a3ec],   # ldrb w12, [sp, #0x28]; strb w12, [sp, #0x28]
+            [0x794053ec, 0x790053ec],   # ldrh w12, [sp, #0x28]; strh w12, [sp, #0x28]
+            [0xf84103ec, 0xf80103ec],   # ldur x12, [sp, #0x10]; stur x12, [sp, #0x10]
+            [0x384103ec, 0x380103ec],   # ldurb w12, [sp, #0x10]; sturb w12, [sp, #0x10]
+            [0x784103ec, 0x780103ec],   # ldurh w12, [sp, #0x10]; sturh w12, [sp, #0x10]
+        ):
+            words = [LDRX(18, 0, 3), *move, BR(18), NOP, NOP]
+            with self.subTest(move=[hex(w) for w in move]):
+                self.assertTrue(self.check(words, 3))
+        # Narrow loads into x18/w18 still cannot satisfy the pointer-load check.
+        self.assertFalse(self.check([0x3940a3f2, BR(18), NOP], 1))   # ldrb w18, [sp, #0x28]
+        self.assertFalse(self.check([0xf84103f2, BR(18), NOP], 1))   # ldur x18, [sp, #0x10]
+
+    def test_nop_suffix_must_be_only_padding(self):
+        # A NOP before live code or a nonzero trap does not make the whole suffix padding.
+        for word in (0xaa0003e0, 0x94000400, BR(0), 0xd65f03c0, 1):
             with self.subTest(word=hex(word)):
-                self.assertFalse(self.check([word, LDP(18, 17, 0, 16), BR(18), 0], 2))
-        for word in (0x52800012, 0xaa0003f2, 0x2a0003f2, ADDI(18, 18, 4)):
-            self.assertFalse(self.check([LDP(18, 17, 0, 16), word, BR(18), 0], 2))
+                self.assertFalse(self.check([LDRX(18, 0, 3), BR(18), NOP, word, NOP], 1))
+
+    def test_padded_tail_requires_straight_line_and_no_frame(self):
+        for padding in (0, NOP):
+            # cbz x1, #0xc and b #0xc enter the suffix instead of taking the tail call.
+            for word in (0xb4000061, 0x14000003, 0x94000400, 0x14000001, BR(0), 0xd63f0000,
+                         0xd65f03c0, 0, ADDI(31, 31, 16), STP_PRE(29, 30, 31, -16),
+                         LDP_POST(0, 1, 31, 16), LDP(29, 30, 31, 0), 0xaa0003fd,
+                         0xaa0003fe, 0x110003ff, 0x2a0003fd, 0x2a0003fe):
+                with self.subTest(word=hex(word), padding=hex(padding)):
+                    self.assertFalse(self.check([word, LDP(18, 17, 0, 16), BR(18), padding], 2))
+            for word in (0x52800012, 0xaa0003f2, 0x2a0003f2, ADDI(18, 18, 4)):
+                with self.subTest(word=hex(word), padding=hex(padding)):
+                    self.assertFalse(self.check([LDP(18, 17, 0, 16), word, BR(18), padding], 2))
+            ins = decode([LDP(18, 17, 0, 16), ADDI(0, 0, 8), BR(18), padding])
+            del ins[1]
+            self.assertFalse(cast(Callable[[list, int], bool], scope['tail_call'])(ins, 1))
         self.assertFalse(self.check([LDP(18, 17, 0, 16), BR(18), 1], 1))
         self.assertFalse(self.check([LDP(18, 17, 0, 16), BR(18), 0x94000400], 1))
-        ins = decode([LDP(18, 17, 0, 16), ADDI(0, 0, 8), BR(18), 0])
-        del ins[1]
-        self.assertFalse(cast(Callable[[list, int], bool], scope['tail_call'])(ins, 1))
 
     def test_stores_must_not_overwrite_saved_frame(self):
         for base in (31, 29):   # sp and the unchanged frame pointer

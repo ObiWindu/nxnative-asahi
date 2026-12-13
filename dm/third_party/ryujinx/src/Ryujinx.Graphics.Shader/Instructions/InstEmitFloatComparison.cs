@@ -403,8 +403,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (ftz)
             {
-                srcA = FlushDenormal(context, srcA);
-                srcB = FlushDenormal(context, srcB);
+                (srcA, srcB) = FlushDenormalForCompare(context, srcA, srcB, ftz: true);
             }
 
             Operand res = GetFPComparison(context, cmpOp, srcA, srcB, fpType);
@@ -455,8 +454,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (ftz)
             {
-                srcA = FlushDenormal(context, srcA);
-                srcB = FlushDenormal(context, srcB);
+                (srcA, srcB) = FlushDenormalForCompare(context, srcA, srcB, ftz: true);
             }
 
             Operand p0Res = GetFPComparison(context, cmpOp, srcA, srcB, fpType);
@@ -543,6 +541,33 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             Operand res;
 
+            // nxnative: fold float self-comparisons cmp(x, x) directly to true/false/IsNan(x)/!IsNan(x).
+            // Under Metal -fmetal-math-mode=relaxed, the Metal frontend canonicalizes x == x / !(x == x) / x <= x / x >= x
+            // to LLVM AIR fcmp nsz arcp afn ord/uno float %x, 0.0, which Apple's AGX GPU backend miscompiles to constant
+            // true/false even when x is NaN (breaking Maxwell/Ampere FSETP.NEU/EQ R, R NaN guards). isnan(x) lowers to
+            // @air.isnan.f32 and evaluates NaN accurately while also avoiding redundant FTZ flushes.
+            if (IsSameFloatOperand(srcA, srcB))
+            {
+                Operand v = UnwrapForIsNan(srcA);
+                bool isConstF32 = fpType == Instruction.FP32 && v.Type == OperandType.Constant;
+
+                return cond switch
+                {
+                    FComp.F or FComp.Lt or FComp.Gt or FComp.Ne => Const(IrConsts.False),
+                    FComp.T or FComp.Equ or FComp.Leu or FComp.Geu => Const(IrConsts.True),
+                    FComp.Nan or FComp.Neu or FComp.Ltu or FComp.Gtu => isConstF32
+                        ? Const(float.IsNaN(v.AsFloat()) ? IrConsts.True : IrConsts.False)
+                        : context.IsNan(v, fpType),
+                    FComp.Num or FComp.Eq or FComp.Le or FComp.Ge => isConstF32
+                        ? Const(float.IsNaN(v.AsFloat()) ? IrConsts.False : IrConsts.True)
+                        : context.BitwiseNot(context.IsNan(v, fpType)),
+                    _ => throw new ArgumentException($"Unexpected condition \"{cond}\"."),
+                };
+            }
+
+            bool aNonNan = fpType == Instruction.FP32 && IsNonNanConstF32(srcA);
+            bool bNonNan = fpType == Instruction.FP32 && IsNonNanConstF32(srcB);
+
             if (cond == FComp.T)
             {
                 res = Const(IrConsts.True);
@@ -553,12 +578,42 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (cond is FComp.Nan or FComp.Num)
             {
-                res = context.BitwiseOr(context.IsNan(srcA, fpType), context.IsNan(srcB, fpType));
+                if (aNonNan && bNonNan)
+                {
+                    res = Const(IrConsts.False);
+                }
+                else if (aNonNan)
+                {
+                    res = context.IsNan(srcB, fpType);
+                }
+                else if (bNonNan)
+                {
+                    res = context.IsNan(srcA, fpType);
+                }
+                else
+                {
+                    res = context.BitwiseOr(context.IsNan(srcA, fpType), context.IsNan(srcB, fpType));
+                }
 
                 if (cond == FComp.Num)
                 {
                     res = context.BitwiseNot(res);
                 }
+            }
+            else if ((cond & FComp.Nan) != 0 && (cond & ~FComp.Nan) != FComp.Eq)
+            {
+                // nxnative: every unordered comparison except EQU is the exact IEEE negation of an ordered comparison
+                // (e.g. LTU === !(>=), NEU === !(==)), lowering to 1 compare instead of cmp || isnan(a) || isnan(b).
+                Instruction negatedOrdered = (cond & ~FComp.Nan) switch
+                {
+                    FComp.Lt => Instruction.CompareGreaterOrEqual,
+                    FComp.Le => Instruction.CompareGreater,
+                    FComp.Gt => Instruction.CompareLessOrEqual,
+                    FComp.Ne => Instruction.CompareEqual,
+                    FComp.Ge => Instruction.CompareLess,
+                    _ => throw new ArgumentException($"Unexpected condition \"{cond}\"."),
+                };
+                res = context.BitwiseNot(context.Add(negatedOrdered | fpType, Local(), srcA, srcB));
             }
             else
             {
@@ -576,8 +631,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if ((cond & FComp.Nan) != 0)
                 {
-                    res = context.BitwiseOr(res, context.IsNan(srcA, fpType));
-                    res = context.BitwiseOr(res, context.IsNan(srcB, fpType));
+                    if (!aNonNan)
+                    {
+                        res = context.BitwiseOr(res, context.IsNan(srcA, fpType));
+                    }
+                    if (!bNonNan)
+                    {
+                        res = context.BitwiseOr(res, context.IsNan(srcB, fpType));
+                    }
                 }
             }
 

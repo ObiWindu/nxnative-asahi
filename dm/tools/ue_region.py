@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Unreal Engine 4 / 5's engine address region in main, found by the engine's own code, without a build ID: patch_nso.py puts observation gate OBS_UE_REGION on the store of the
 region's size right before nninitStartup reserves it, and the host gives the region what the alias region has room for there (dm/host/hle_svc.c "Unreal's engine region"). The
-engine reserves 62 GB by default (16 GB in Unreal Engine 4.18), sized for the Switch's 64 GB alias region. -SwitchVirtualAddressSpaceSize= sets the size, but it is no general way
+engine reserves 62 GB by default (16 GB in Unreal Engine 4.18), sized for the Switch's 64 GB alias region. -SwitchVirtualAddressSpaceSize= (or -SageVirtualAddressSpaceSize= on Switch 2 Sage builds) sets the size, but it is no general way
 to give it: UE 4.26's nninitStartup reserves the region only when the option is absent (its size variable is also its "reserved" flag; Pikmin 4), so the base stays 0 with it.
 
 The chain, each link unique or nothing is gated:
-- the option's name, "SwitchVirtualAddressSpaceSize" (ASCII), in ro: a main without it has no engine region of this kind;
+- the option's name, "SwitchVirtualAddressSpaceSize" or "SageVirtualAddressSpaceSize" (ASCII), in ro: a main without either has no engine region of this kind;
 - nninitStartup, the defined symbol: a b to the engine's function, or that function itself, whose bounds the FDEs give;
 - in that function, the one bl to the PLT stub of nn::os::AllocateAddressRegion(uintptr_t *, size_t) whose straight-line code (back to the branch before it) sets x0 to the region's
   base variable (adrp + add, or a mov of one) and stores the size in the word after it, the region's size variable: the last str xS, [xB, #lo + 8] before the call. x1 at the call
@@ -18,7 +18,7 @@ Usage on its own: ue_region.py <module>... (what the chain finds in each)"""
 import bisect, re, struct, sys, os
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
 
-OPTION = b'SwitchVirtualAddressSpaceSize'
+OPTIONS = (b'SwitchVirtualAddressSpaceSize', b'SageVirtualAddressSpaceSize')
 ALLOCATE = '_ZN2nn2os21AllocateAddressRegionEPmm'
 
 def branch(ins):
@@ -93,18 +93,18 @@ def plt_stubs(img, text_end, name):
     return out
 
 def find(img, text_end, ro_off, data_off):
-    """(gate site, size register, the instruction to make mov x1, xS or None, reason) when the chain holds; (None, None, None, why not) otherwise, with why starting '[RED] ' when the
+    """(gate site, size register, the instruction to make mov x1, xS or None, reservation bl offset, reason) when the chain holds; (None, None, None, None, why not) otherwise, with why starting '[RED] ' when the
     option is there but the reservation is not found (the engine would ask for its whole default)"""
-    if img.find(OPTION, ro_off, data_off) < 0: return None, None, None, 'no engine region option'
+    if not any(img.find(o, ro_off, data_off) >= 0 for o in OPTIONS): return None, None, None, None, 'no engine region option'
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from nso_syms import defined
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
     syms = defined(img)
     sym = syms.get('nninitStartup')
-    if not sym: return None, None, None, '[RED] Unreal\'s engine region option but no nninitStartup symbol'
+    if not sym: return None, None, None, None, '[RED] Unreal\'s engine region option but no nninitStartup symbol'
     stubs = plt_stubs(img, text_end, ALLOCATE)
-    if not stubs: return None, None, None, '[RED] Unreal\'s engine region option but no nn::os::AllocateAddressRegion import'
+    if not stubs: return None, None, None, None, '[RED] Unreal\'s engine region option but no nn::os::AllocateAddressRegion import'
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     target = lambda a: a + (((word(a) & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
     # Function starts: the targets of every bl and the defined symbols. A function here runs from its start to the next one (many have no FDE: DRAGON QUEST VII Reimagined's
@@ -115,9 +115,16 @@ def find(img, text_end, ro_off, data_off):
         if a % 4 == 0 and word(a) >> 26 == 0x25: starts.add(target(a))
     starts = sorted(starts)
     end = lambda a: starts[bisect.bisect_right(starts, a)] if bisect.bisect_right(starts, a) < len(starts) else text_end
-    # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6) or calls it first (DRAGON QUEST XI S, 4.18): the function itself and those it jumps to or calls
+    # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6) or calls it first (DRAGON QUEST XI S, 4.18); that function may itself call a reservation helper (The Elder Scrolls IV: Oblivion Remastered, UE 5)
     entry = sym[0]
-    fns = [target(entry)] if word(entry) >> 26 == 0x05 else [entry] + [target(a) for a in range(entry, entry + sym[1], 4) if word(a) >> 26 == 0x25]
+    roots = [target(entry)] if word(entry) >> 26 == 0x05 else [entry] + [target(a) for a in range(entry, entry + sym[1], 4) if word(a) >> 26 == 0x25]
+    fns, seen = [], set()
+    for r in roots:
+        if r not in seen: seen.add(r); fns.append(r)
+        for a in range(r, end(r), 4):
+            if word(a) >> 26 == 0x25:
+                t = target(a)
+                if t not in stubs and t not in seen and 0 <= t < text_end: seen.add(t); fns.append(t)
     found, why = [], []
     for start in fns:
         for p in range(start, end(start), 4):
@@ -126,9 +133,9 @@ def find(img, text_end, ro_off, data_off):
             if got: found.append((p, start, *got))
             else: why.append(f'{p:#x}: {no}')
     if len(found) != 1:
-        return None, None, None, f'[RED] Unreal\'s engine region: {len(found)} reservations in nninitStartup ({", ".join(f"{f:#x}" for f in fns)})' + ''.join(f'; {x}' for x in why)
+        return None, None, None, None, f'[RED] Unreal\'s engine region: {len(found)} reservations in nninitStartup ({", ".join(f"{f:#x}" for f in fns)})' + ''.join(f'; {x}' for x in why)
     call, start, off, s, x1_mov = found[0]
-    return off, s, x1_mov, f'Unreal\'s engine region: reserved at {call:#x} in nninitStartup\'s {start:#x}, its size stored from x{s} at {off:#x}' + (f', x1 set from it at {x1_mov:#x}' if x1_mov is not None else '')
+    return off, s, x1_mov, call, f'Unreal\'s engine region: reserved at {call:#x} in nninitStartup\'s {start:#x}, its size stored from x{s} at {off:#x}' + (f', x1 set from it at {x1_mov:#x}' if x1_mov is not None else '')
 
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -136,5 +143,5 @@ if __name__ == '__main__':
     for path in sys.argv[1:]:
         try: m = nso.read(path)
         except nso.Error as e: print(f'{path}\t-\t{e}'); continue
-        off, s, x1_mov, why = find(bytes(m.image), m.text_end, m.segments[1][0], m.segments[2][0])
+        off, s, x1_mov, call, why = find(bytes(m.image), m.text_end, m.segments[1][0], m.segments[2][0])
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

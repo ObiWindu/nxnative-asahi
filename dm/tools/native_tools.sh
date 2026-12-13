@@ -10,7 +10,7 @@
 # Usage: native_tools.sh [dmsh_xlate] [nx_extract]   (default: both)   Environment: WORK=folder for the intermediate files, DOTNET=dotnet
 set -eu
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-WORK=${WORK:-$(mktemp -d -t native_tools)}
+WORK=${WORK:-$(mktemp -d -t native_tools.XXXXXXXXXX)}
 DOTNET=${DOTNET:-dotnet}
 mkdir -p "$WORK"
 command -v "$DOTNET" > /dev/null || { echo '[RED] building the native tools needs the .NET SDK 10 (https://dotnet.microsoft.com/download/dotnet/10.0); running them does not' >&2; exit 1; }

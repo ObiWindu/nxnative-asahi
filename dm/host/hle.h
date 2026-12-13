@@ -4,6 +4,24 @@
 #pragma once
 #include "dm.h"
 #include <stddef.h>
+#include <fcntl.h>
+#include <unistd.h>
+static inline int dm_control_read(off_t off, void *out, size_t len, char *path_out, size_t path_cap) {
+    char p[1100]; const char *e = getenv("DM_CONTROL_NACP");
+    if (e && *e) snprintf(p, sizeof p, "%s", e);
+    else {
+        const char *rom = getenv("DM_ROMFS");
+        if (rom) snprintf(p, sizeof p, "%s", rom);
+        else snprintf(p, sizeof p, "%s%s/romfs", getenv("DM_ROOT") ?: (getenv("HOME") ?: ""), getenv("DM_ROOT") ? "" : "/dm-work");
+        size_t k = strlen(p); while (k > 1 && p[k - 1] == '/') p[--k] = 0;
+        char *sl = strrchr(p, '/'); if (sl) sl[1] = 0; else p[0] = 0;
+        strlcat(p, "control.nacp", sizeof p);
+    }
+    if (path_out && path_cap) strlcpy(path_out, p, path_cap);
+    int fd = open(p, O_RDONLY); ssize_t r = fd < 0 ? -1 : pread(fd, out, len, off);
+    if (fd >= 0) close(fd);
+    return r == (ssize_t)len ? 0 : (fd < 0 ? -1 : -2);
+}
 typedef struct { const char *name; void *fn; } hle_ent;
 #define HLE(mangled, ret, cname, ...)                                                             \
     static ret cname(__VA_ARGS__);                                                                \
@@ -12,6 +30,7 @@ typedef struct { const char *name; void *fn; } hle_ent;
 
 typedef uint32_t Result;   // nn::Result: w0, 0 = success
 #define RES_OK 0u
+enum { DM_APPLET_RESOURCE_USER_ID = 0x80 };
 #define RES_FAIL 0x2A2u      // Generic failure (cut features such as networking uniformly return this)
 
 // Guest address → host object side table
@@ -19,6 +38,7 @@ void *objmap_get(const void *guest);
 void objmap_put(const void *guest, void *host);
 void *objmap_del(const void *guest);
 uint64_t now_ns(void);
+const char *dm_system_dir(char *buf, size_t n);  // hle_fs.c
 // A blocking native HLE wait releases the guest core. With the condition mutex
 // held, enter with 1 before waiting and balance with 0 after reacquiring it.
 void dm_thread_native_wait(int entering);
