@@ -1568,7 +1568,14 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
     if (depth_fmt) {
         if (f & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) { usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; can_attach = 1; }
     } else if (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; can_attach = 1; }
+    if (can_attach && (usage & VK_IMAGE_USAGE_SAMPLED_BIT) && g_vk.caps.attachment_feedback_loop &&
+        nx_env_bool("NX_VK_FEEDBACK_LOOP", 0))
+        usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    // Omit VK_IMAGE_USAGE_STORAGE_BIT on render targets unless flagged
+    // NVN_TEXTURE_FLAGS_IMAGE (or registered via mtl_reg_image) so Honeykrisp
+    // can enable Apple Silicon AGX lossless framebuffer compression.
     if ((f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+        (!can_attach || (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) || (e->t.d.flags & NVN_TEXTURE_FLAGS_IMAGE)) &&
         (samples == 1 || g_vk.caps.features.shaderStorageImageMultisample))
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
@@ -2558,11 +2565,14 @@ void mtl_reg_image(int id, const tex_t *t, const view_t *v) {
         e = &g_imgids[g_nimg]; memset(e, 0, sizeof *e); e->id = id;
         img_hash_put(g_nimg); g_nimg++;
     }
-    e->t = *t; e->gone = 0;
+    e->t = *t; e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; e->gone = 0;
     e->has_view = v != NULL;
     if (v) e->v = *v;
+    tex_ent *te = tex_find_locked(t->serial);
+    if (te) te->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    tex_t copy = e->t;
     mu_unlock();
-    mtl_tex_init(t);
+    mtl_tex_init(&copy);
 }
 void mtl_reg_samp(int id, const samp_par *p) {
     mu_lock();

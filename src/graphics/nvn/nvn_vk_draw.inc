@@ -1251,6 +1251,10 @@ static VkPipeline pvk_pipeline(prog_vk *pv, VkRenderPass rp, int ncolor, const V
     ds.dynamicStateCount = 8; ds.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    if (g_vk.caps.attachment_feedback_loop) {
+        ci.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |
+                    VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    }
     ci.stageCount = (uint32_t)ns; ci.pStages = st;
     ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia;
     ci.pViewportState = &vps; ci.pRasterizationState = &rs; ci.pMultisampleState = &ms;
@@ -1883,10 +1887,11 @@ typedef struct {
 typedef struct {
     tex_ent image;
     uint64_t source, fence, barrier, upload, draw;
+    uint32_t mip0, mips, layer0, layers;
 } feedback_snapshot;
 
 static uint64_t g_feedback_draw, g_feedback_barrier;
-static feedback_snapshot g_feedback_snapshots[16];
+static feedback_snapshot g_feedback_snapshots[64];
 extern uint64_t nvn_new_serial(void);
 
 static int feedback_view_overlaps(const tex_ent *e, const view_t *attachment,
@@ -1949,7 +1954,8 @@ static int feedback_allocate(tex_ent *dst, const tex_ent *src) {
     return 1;
 }
 
-static void feedback_copy(VkCommandBuffer cb, tex_ent *dst, tex_ent *src) {
+static void feedback_copy(VkCommandBuffer cb, tex_ent *dst, tex_ent *src,
+                          uint32_t mip0, uint32_t mips, uint32_t layer0, uint32_t layers) {
     nvkd_rp_close();
     // Keep the source in GENERAL outside its passes and publish its stored
     // tiles before the transfer. Finish older reads of a recycled snapshot
@@ -1958,7 +1964,9 @@ static void feedback_copy(VkCommandBuffer cb, tex_ent *dst, tex_ent *src) {
         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
           .oldLayout = src->layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-          .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+          .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+          .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
           .image = src->img, .subresourceRange = tex_subresources(src) },
         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
           .oldLayout = dst->layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1967,16 +1975,28 @@ static void feedback_copy(VkCommandBuffer cb, tex_ent *dst, tex_ent *src) {
           .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
           .image = dst->img, .subresourceRange = tex_subresources(dst) },
     };
-    tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, src, &barriers[0]);
-    tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, dst, &barriers[1]);
+    tex_barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, src, &barriers[0]);
+    tex_barrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, dst, &barriers[1]);
 
-    VkExtent3D extent = {src->t.d.width, src->t.d.height,
-                        src->view_type == VK_IMAGE_VIEW_TYPE_3D ? src->t.d.depth : 1};
-    for (uint32_t mip = 0; mip < src->levels; mip++) {
+    if (mip0 >= src->levels) mip0 = 0;
+    if (!mips || mip0 + mips > src->levels) mips = src->levels - mip0;
+    if (layer0 >= src->layers) layer0 = 0;
+    if (!layers || layer0 + layers > src->layers) layers = src->layers - layer0;
+    uint32_t w = src->t.d.width >> mip0, h = src->t.d.height >> mip0;
+    uint32_t d = src->view_type == VK_IMAGE_VIEW_TYPE_3D ? (src->t.d.depth >> mip0) : 1;
+    if (!w) w = 1;
+    if (!h) h = 1;
+    if (!d) d = 1;
+    VkExtent3D extent = {w, h, d};
+    for (uint32_t mip = mip0; mip < mip0 + mips; mip++) {
         VkImageCopy copy = {.extent = extent};
         for (VkImageAspectFlags aspects = src->aspect; aspects; aspects &= aspects - 1) {
             VkImageAspectFlags aspect = aspects & (0u - aspects);
-            copy.srcSubresource = copy.dstSubresource = (VkImageSubresourceLayers){aspect, mip, 0, src->layers};
+            copy.srcSubresource = copy.dstSubresource = (VkImageSubresourceLayers){aspect, mip, layer0, layers};
             vkCmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         }
@@ -1986,13 +2006,20 @@ static void feedback_copy(VkCommandBuffer cb, tex_ent *dst, tex_ent *src) {
     }
     barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    barriers[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barriers[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     barriers[0].newLayout = barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    tex_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, src, &barriers[0]);
-    tex_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst, &barriers[1]);
+    tex_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                src, &barriers[0]);
+    tex_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                dst, &barriers[1]);
     dst->layout = src->layout = VK_IMAGE_LAYOUT_GENERAL;
     src->rgen = src->wgen;
     if (g_profile) g_feedback_copies++;
@@ -2007,12 +2034,24 @@ static tex_ent *feedback_sample(const feedback_draw *draw, tex_ent *src, const v
         if (a->texture == src && feedback_view_overlaps(src, a->view, view, type)) break;
     }
     if (i == draw->count) return src;
+    static int fb_loop_direct = -1;
+    if (fb_loop_direct < 0)
+        fb_loop_direct = g_vk.caps.attachment_feedback_loop && nx_env_bool("NX_VK_FEEDBACK_LOOP", 0);
+    if (fb_loop_direct) return src;
+
+    uint32_t mip0 = view && view->set_levels ? view->base_level : 0;
+    uint32_t mips = view && view->set_levels && view->nlevels ? view->nlevels : src->levels - (mip0 < src->levels ? mip0 : 0);
+    uint32_t layer0 = view && view->set_layers ? view->min_layer : 0;
+    uint32_t layers = view && view->set_layers && view->nlayers ? view->nlayers : src->layers - (layer0 < src->layers ? layer0 : 0);
+    if (type == VK_IMAGE_VIEW_TYPE_2D) layers = 1;
 
     feedback_snapshot *available = NULL, *compatible = NULL;
     for (size_t j = 0; j < sizeof g_feedback_snapshots / sizeof *g_feedback_snapshots; j++) {
         feedback_snapshot *s = &g_feedback_snapshots[j];
         if (s->source == src->serial && s->fence == g_logical_fence &&
-            s->barrier == g_feedback_barrier && s->upload == src->up_flush) {
+            s->barrier == g_feedback_barrier && s->upload == src->up_flush &&
+            mip0 >= s->mip0 && mip0 + mips <= s->mip0 + s->mips &&
+            layer0 >= s->layer0 && layer0 + layers <= s->layer0 + s->layers) {
             s->draw = draw->draw;
             return &s->image;
         }
@@ -2026,12 +2065,13 @@ static tex_ent *feedback_sample(const feedback_draw *draw, tex_ent *src, const v
     // Keep the snapshot visible until an NVN ordering point. Its view must
     // keep the original format and channel mapping even when storage is reused.
     if (s->source != src->serial) s->image.t = src->t;
-    feedback_copy(draw->cb, &s->image, src);
+    feedback_copy(draw->cb, &s->image, src, mip0, mips, layer0, layers);
     s->source = src->serial;
     s->fence = g_logical_fence;
     s->barrier = g_feedback_barrier;
     s->upload = src->up_flush;
     s->draw = draw->draw;
+    s->mip0 = mip0; s->mips = mips; s->layer0 = layer0; s->layers = layers;
     return &s->image;
 }
 
@@ -4924,6 +4964,10 @@ static VkPipeline clear_pipeline(const clr_key *k, VkRenderPass rp) {
     ds.dynamicStateCount = 3; ds.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    if (g_vk.caps.attachment_feedback_loop) {
+        ci.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |
+                    VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    }
     ci.stageCount = 2; ci.pStages = st;
     ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia;
     ci.pViewportState = &vps; ci.pRasterizationState = &rs;
@@ -5581,6 +5625,10 @@ static VkPipeline draw_tex_pipeline(VkRenderPass rp, uint32_t mask, uint32_t sam
     ds.dynamicStateCount = 2; ds.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    if (g_vk.caps.attachment_feedback_loop) {
+        ci.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |
+                    VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    }
     ci.stageCount = 2; ci.pStages = st;
     ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia;
     ci.pViewportState = &vps; ci.pRasterizationState = &rs;

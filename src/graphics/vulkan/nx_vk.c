@@ -282,9 +282,18 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         vk->caps.map_memory_unmap_reserve = placed_feat.memoryUnmapReserve;
         vk->caps.min_placed_alignment = placed_prop.minPlacedMemoryMapAlignment;
     }
-    NX_LOGI("buffer device address: %d (extension path: %d), maintenance9: %d, map_memory_placed: %d (unmap_reserve: %d, align: %llu)",
+    if (has_device_ext(vk->physical, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME)) {
+        VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fb_feat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+        };
+        VkPhysicalDeviceFeatures2 pf2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fb_feat};
+        vkGetPhysicalDeviceFeatures2(vk->physical, &pf2);
+        vk->caps.attachment_feedback_loop = fb_feat.attachmentFeedbackLoopLayout;
+    }
+    NX_LOGI("buffer device address: %d (extension path: %d), maintenance9: %d, map_memory_placed: %d (unmap_reserve: %d, align: %llu), feedback_loop: %d",
             (int)want_bda, (int)bda_ext, (int)want_m9, (int)vk->caps.map_memory_placed,
-            (int)vk->caps.map_memory_unmap_reserve, (unsigned long long)vk->caps.min_placed_alignment);
+            (int)vk->caps.map_memory_unmap_reserve, (unsigned long long)vk->caps.min_placed_alignment,
+            (int)vk->caps.attachment_feedback_loop);
     vkGetPhysicalDeviceMemoryProperties(vk->physical, &vk->caps.memory);
     vk->caps.api_version = vk->caps.props.apiVersion;
     vk->caps.driver_version = vk->caps.props.driverVersion;
@@ -348,6 +357,7 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         VK_EXT_HDR_METADATA_EXTENSION_NAME,
         VK_KHR_MAP_MEMORY_2_EXTENSION_NAME,
         VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME,
+        VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME,
     };
     for (size_t i = 0; i < sizeof wanted / sizeof *wanted && next_ext < sizeof dexts / sizeof *dexts - 1; i++) {
         if (i == 0 && !cfg->enable_swapchain && !vk->surface) continue;
@@ -463,6 +473,14 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     if (vk->caps.map_memory_placed) {
         placed_enable.pNext = (void *)dci.pNext;
         dci.pNext = &placed_enable;
+    }
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fb_enable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+        .attachmentFeedbackLoopLayout = vk->caps.attachment_feedback_loop,
+    };
+    if (vk->caps.attachment_feedback_loop) {
+        fb_enable.pNext = (void *)dci.pNext;
+        dci.pNext = &fb_enable;
     }
     if (vk->swap_maintenance) {
         maintenance.pNext = (void *)dci.pNext;
@@ -715,6 +733,23 @@ int nx_vk_create_image(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D exte
     ci.usage = usage;
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = initial;
+    VkFormat fmt_list[2];
+    VkImageFormatListCreateInfo flci = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+        !(flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
+        !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+        (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        (vk->caps.api_version >= VK_API_VERSION_1_2 || nx_vk_supports_extension(vk, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME))) {
+        fmt_list[0] = fmt;
+        uint32_t nf = 1;
+        if (fmt == VK_FORMAT_R8G8B8A8_UNORM) fmt_list[nf++] = VK_FORMAT_R8G8B8A8_SRGB;
+        else if (fmt == VK_FORMAT_R8G8B8A8_SRGB) fmt_list[nf++] = VK_FORMAT_R8G8B8A8_UNORM;
+        else if (fmt == VK_FORMAT_B8G8R8A8_UNORM) fmt_list[nf++] = VK_FORMAT_B8G8R8A8_SRGB;
+        else if (fmt == VK_FORMAT_B8G8R8A8_SRGB) fmt_list[nf++] = VK_FORMAT_B8G8R8A8_UNORM;
+        flci.viewFormatCount = nf;
+        flci.pViewFormats = fmt_list;
+        ci.pNext = &flci;
+    }
     VkResult r = vkCreateImage(vk->device, &ci, NULL, img);
     if (r != VK_SUCCESS) { NX_LOGE("vkCreateImage(%dx%dx%d fmt %d) failed: %d", extent.width, extent.height, extent.depth, (int)fmt, (int)r); return -1; }
     VkMemoryRequirements req;

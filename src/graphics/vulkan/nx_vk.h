@@ -32,6 +32,7 @@ typedef struct {
     VkBool32 map_memory_placed;
     VkBool32 map_memory_unmap_reserve;
     VkDeviceSize min_placed_alignment;
+    VkBool32 attachment_feedback_loop;
     uint32_t queue_family;
     uint32_t queue_count;
     VkQueueFlags queue_flags;
