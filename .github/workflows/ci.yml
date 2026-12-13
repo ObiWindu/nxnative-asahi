@@ -102,7 +102,7 @@ jobs:
         run: >
           dnf install -y --setopt=install_weak_deps=False
           cmake ninja-build gcc python3 rpm-build tar gzip
-          vulkan-loader-devel vulkan-headers
+          vulkan-loader-devel vulkan-headers libavcodec-free-devel libavutil-free-devel libvpx-devel
       - name: Build the platform RPM
         run: RPM_OUT=dist/platform packaging/build_rpm.sh
       - name: Build the profile RPM

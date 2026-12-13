@@ -138,8 +138,10 @@ Those are the next blocks, listed below.
 ## Test evidence
 
 `ctest --test-dir build-asahi --output-on-failure` on the reference machine
-(Apple M2 Pro, Fedora Asahi Remix 44, kernel 7.2.12, Mesa 26.2.8 Honeykrisp,
-Vulkan 1.4.354): **43 tests passed**. The SDL offscreen and headless surface tests skip their present checks when the driver cannot present to those surfaces.
+(Apple M2 Pro, Fedora Asahi Remix 44, kernel 7.3.4, Mesa 26.2.8 Honeykrisp,
+Vulkan 1.4.354): **44 tests passed** (2026-12-12, together with a headless
+BOTW `resurrection-controls` run of a fresh profile host build: 26.6 fps in
+the 42–65 s window, 0 red lines). The SDL offscreen and headless surface tests skip their present checks when the driver cannot present to those surfaces.
 
 | Test | What it proves |
 |---|---|
@@ -219,8 +221,11 @@ need end-to-end testing.
 6. **Movie codecs beyond the tested Linux path, web applet, controller applet,
    software keyboard and camera** remain partial or stubbed.
 7. **Packaging.** `packaging/build_rpm.sh` builds a local Fedora RPM
-   (platform+launcher, or one profile's host); no signed repository or public
-   release artifact was produced.
+   (platform+launcher, or one profile's host) — both paths verified locally
+   2026-12-12 (`--without movies` on a machine without the ffmpeg devel
+   packages; the spec's movie deps are now a `movies` bcond). No signed
+   repository or public release artifact was produced, and an installed-RPM
+   run outside the source tree is still unverified.
 
 ## How to run
 

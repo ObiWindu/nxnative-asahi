@@ -134,6 +134,20 @@ verified only when the checked-in test or a current local run exercises it.
   scene target holds content; 60 fps needs another 1.5-2 ms in that scene.
 - Both prepared games were supplied legally and their keys work; no game file
   is part of this repository.
+- Follow-up (2026-12-12, kernel 7.3.4): full local re-verification of the port
+  — `scripts/build_asahi.sh` 44/44 CTest on Honeykrisp and 43/43 on lavapipe
+  (CI mode, `nvn_tbuf` excluded), `python3 -m pytest dm/tools/tests` 1,307
+  passed / 56 skipped after regenerating `docs/env_switches.tsv` (new rows
+  `DM_GL_CAPTURE`, `DM_VK_CAPTURE` with meanings). A fresh BOTW-profile host
+  build ran the headless `resurrection-controls` route at 26.6 fps, 0 red
+  lines. Packaging fixed and verified: `build_rpm.sh` now excludes the local
+  `games/` folder (37 GiB of NSPs broke the source tar locally) and the
+  spec's ffmpeg/libvpx BuildRequires are a `movies` bcond (`--without movies`
+  via `RPMBUILD_ARGS`); both the platform and per-profile RPMs build. CI's
+  package job installs the movie devel packages. Still open from the matrix
+  below: real direct-Vulkan and OpenGL titles, NVN2 mesh/task, bindless/pool
+  and runtime descriptor arrays, transform feedback, sparse pools, multi-game
+  single binary, signed release packaging, and installed-RPM verification.
 
 ## Gap matrix
 

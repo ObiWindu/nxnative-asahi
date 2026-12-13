@@ -1,4 +1,7 @@
 %global _lto_cflags %{nil}
+# The movie library needs libavcodec/libvpx headers; rpmbuild --without movies
+# builds the same package without them (the host then stubs movie playback).
+%bcond_without movies
 # Draft Fedora Asahi Remix packaging. Not a release artifact yet.
 Name:           nxnative-asahi
 Version:        0.1.0
@@ -14,9 +17,11 @@ BuildRequires:  python3
 BuildRequires:  vulkan-loader-devel
 BuildRequires:  vulkan-headers
 BuildRequires:  fontconfig-devel
+%if %{with movies}
 BuildRequires:  libavcodec-free-devel
 BuildRequires:  libavutil-free-devel
 BuildRequires:  libvpx-devel
+%endif
 Requires:       vulkan-loader
 Requires:       mesa-vulkan-drivers
 Requires:       SDL3
@@ -28,7 +33,7 @@ files and keys; no Nintendo material is included.
 %prep
 %setup -q
 %build
-%cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DNXNATIVE_BUILD_TESTS=OFF -DNXNATIVE_BUILD_HOST=%{?game:ON}%{!?game:OFF} -DNXNATIVE_GAME=%{?game}
+%cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DNXNATIVE_BUILD_TESTS=OFF -DNXNATIVE_BUILD_HOST=%{?game:ON}%{!?game:OFF} -DNXNATIVE_GAME=%{?game} -DNXNATIVE_MOVIES=%{with movies}
 %cmake_build
 %install
 %cmake_install
