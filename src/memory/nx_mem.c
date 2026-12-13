@@ -82,14 +82,17 @@ static int recompute_host_page(NxMemRange *r, size_t hp, int *approximate) {
         u |= NX_PAGE_MAPPED;
     }
     int prot = perm_to_prot(u);
+    if (r->host_prot[hp] == (uint8_t)prot) return 0;
     /* W^X is enforced by Fedora's SELinux in some configurations. A host page
        that genuinely needs both is requested as RWX; if the kernel refuses it,
        report the failure rather than silently dropping execute or write. */
     if (prot == (PROT_READ | PROT_WRITE | PROT_EXEC)) {
         void *addr = r->base + hp * hp_size;
-        if (mprotect(addr, hp_size, prot) != 0 && errno == EACCES) {
-            nx_log(NX_LOG_ERROR, "host page %p needs RWX for mixed 4 KiB guest permissions and the kernel refused it: %s", addr, strerror(errno));
-            return EACCES;
+        if (mprotect(addr, hp_size, prot) != 0) {
+            int e = errno;
+            if (e == EACCES)
+                nx_log(NX_LOG_ERROR, "host page %p needs RWX for mixed 4 KiB guest permissions and the kernel refused it: %s", addr, strerror(e));
+            return e;
         }
         r->host_prot[hp] = (uint8_t)prot;
         return 0;
@@ -204,30 +207,34 @@ int nx_mem_protect(NxMemRange *r, uint64_t addr, size_t len, int prot) {
 }
 
 int nx_mem_dirty_track(NxMemRange *r, uint64_t addr, size_t len) {
-    if (!r) return EINVAL;
+    if (!r || !len || addr < (uint64_t)(uintptr_t)r->base) return EINVAL;
     size_t off = (size_t)(addr - (uintptr_t)r->base);
     if (off >= r->size) return EINVAL;
     if (len > r->size - off) len = r->size - off;
     size_t hp = nx_host_page_size();
     size_t h0 = off / hp, h1 = (off + len - 1) / hp;
-    for (size_t h = h0; h <= h1 && h < r->host_pages; h++) {
-        if (mprotect(r->base + h * hp, hp, PROT_READ) != 0) return errno;
+    if (h1 >= r->host_pages) h1 = r->host_pages - 1;
+    if (mprotect(r->base + h0 * hp, (h1 - h0 + 1) * hp, PROT_READ) != 0) return errno;
+    size_t per = hp / g_guest_page;
+    for (size_t h = h0; h <= h1; h++) {
         r->host_prot[h] = PROT_READ;
-        size_t first = h * hp / g_guest_page, per = hp / g_guest_page;
-        if (first + per > r->guest_pages) per = r->guest_pages - first;
-        for (size_t i = 0; i < per; i++) r->perm[first + i] |= NX_PAGE_TRACKED;
+        size_t first = h * per;
+        size_t cnt = per;
+        if (first + cnt > r->guest_pages) cnt = r->guest_pages - first;
+        for (size_t i = 0; i < cnt; i++) r->perm[first + i] |= NX_PAGE_TRACKED;
     }
     return 0;
 }
 
 int nx_mem_dirty_commit(NxMemRange *r, uint64_t fault_addr, uint64_t *first_dirty, size_t *dirty_len) {
-    if (!r) return EINVAL;
+    if (!r || fault_addr < (uint64_t)(uintptr_t)r->base) return EINVAL;
     size_t hp = nx_host_page_size();
     size_t off = (size_t)(fault_addr - (uintptr_t)r->base);
     if (off >= r->size) return EINVAL;
     size_t h = off / hp;
-    if (mprotect(r->base + h * hp, hp, PROT_READ | PROT_WRITE) != 0) return errno;
-    r->host_prot[h] = PROT_READ | PROT_WRITE;
+    int prot = PROT_READ | PROT_WRITE | (r->host_prot[h] & PROT_EXEC);
+    if (mprotect(r->base + h * hp, hp, prot) != 0) return errno;
+    r->host_prot[h] = (uint8_t)prot;
     size_t first = h * hp / g_guest_page, per = hp / g_guest_page;
     if (first + per > r->guest_pages) per = r->guest_pages - first;
     for (size_t i = 0; i < per; i++) { r->perm[first + i] |= NX_PAGE_DIRTY | NX_PAGE_TRACKED; }
@@ -275,7 +282,8 @@ int nx_mem_effective_host_prot(const NxMemRange *r, uint64_t addr) {
 }
 
 int nx_mem_approximate_pages(const NxMemRange *r) {
-    if (!r || !nx_mem_page_is_host_aligned()) return (int)r->host_pages;
+    if (!r) return 0;
+    if (!nx_mem_page_is_host_aligned()) return (int)r->host_pages;
     int n = 0;
     size_t per = nx_host_page_size() / g_guest_page;
     for (size_t h = 0; h < r->host_pages; h++) {
@@ -304,7 +312,11 @@ int nx_mem_validate(const NxMemRange *r) {
 void nx_icache_flush(void *addr, size_t len) { __builtin___clear_cache((char *)addr, (char *)addr + len); }
 
 int nx_mem_make_executable(void *addr, size_t len) {
-    if (mprotect(addr, len, PROT_READ | PROT_EXEC) != 0) return errno;
+    if (!len) return 0;
+    size_t hp = nx_host_page_size();
+    uintptr_t a = (uintptr_t)addr & ~(hp - 1);
+    size_t n = (((uintptr_t)addr + len - a) + hp - 1) & ~(hp - 1);
+    if (mprotect((void *)a, n, PROT_READ | PROT_EXEC) != 0) return errno;
     nx_icache_flush(addr, len);
     return 0;
 }

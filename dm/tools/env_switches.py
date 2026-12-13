@@ -19,7 +19,7 @@ READ = r'(?:getenv\(|environ(?:\.get\(|\[))\s*["\'](' + NAME + r')["\']'   # a l
 
 
 def tracked():
-    out = subprocess.run(['git', 'ls-files', 'dm', 'scripts', 'docs', 'README.md'], cwd=REPO, capture_output=True, text=True, check=True).stdout.split('\n')
+    out = subprocess.run(['git', 'ls-files', 'src', 'dm', 'scripts', 'docs', 'README.md'], cwd=REPO, capture_output=True, text=True, check=True).stdout.split('\n')
     return [p for p in out if p and 'third_party' not in p.split('/')]
 
 

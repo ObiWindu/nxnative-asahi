@@ -27,6 +27,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <string.h>
 
@@ -39,7 +40,8 @@ static uint64_t g_hbuf_bytes, g_hbuf_calls, g_hbuf_big;
 typedef struct {
     uint64_t lo, hi;
     int addressed;   // the game holds a GPU address in this range (nvnBufferInitialize / nvnTextureGetTextureAddress): raw global memory may reach it
-    VkBuffer mbuf;   // raw-global-memory mirror of this pool (nvn_vk.c gmem_map), device-addressed
+    int placed;      // 1: mmem is mapped directly at [lo, hi) via VK_EXT_map_memory_placed (zero-copy)
+    VkBuffer mbuf;   // raw-global-memory / zero-copy buffer of this pool, device-addressed
     VkDeviceMemory mmem;
     void *mmap;
     uint64_t mgpu, msize;
@@ -148,16 +150,8 @@ static prog_t g_bound_prog_copy[6];
 static uint64_t g_vbuf_addr, g_vbuf_size;
 // Recursive: a guest thread registers a texture (g_mu) and looks it up again
 // inside the same call; replay lookups take it too, against that registration.
-static pthread_mutex_t g_mu;
-static pthread_once_t g_mu_once = PTHREAD_ONCE_INIT;
-static void g_mu_init(void) {
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&g_mu, &a);
-    pthread_mutexattr_destroy(&a);
-}
-static void mu_lock(void) { pthread_once(&g_mu_once, g_mu_init); pthread_mutex_lock(&g_mu); }
+static pthread_mutex_t g_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static void mu_lock(void) { pthread_mutex_lock(&g_mu); }
 static void mu_unlock(void) { pthread_mutex_unlock(&g_mu); }
 
 // Registered texture and image ids, looked up on every draw. The guest thread
@@ -437,12 +431,40 @@ static int compute_texture_ranges_changed(void) {
 }
 
 static const compute_write *compute_vertex_source(uint64_t address, uint64_t bytes) {
-    if (!address || !bytes || address < g_compute_write_lo || address >= g_compute_write_hi) return NULL;
-    for (size_t i = 0; i < g_compute_write_count; i++) {
-        const compute_write *w = &g_compute_writes[i];
-        if (address < w->address) continue;
-        uint64_t offset = address - w->address;
-        if (!(offset & 3) && offset < w->size && bytes <= w->size - offset) return w;
+    if (!address || !bytes) return NULL;
+    if (g_compute_write_count && address >= g_compute_write_lo && address < g_compute_write_hi) {
+        for (size_t i = g_compute_write_count; i > 0; i--) {
+            const compute_write *w = &g_compute_writes[i - 1];
+            if (address < w->address) continue;
+            uint64_t offset = address - w->address;
+            if (!(offset & 3) && offset < w->size && bytes <= w->size - offset) return w;
+        }
+    }
+    if (g_submitted_compute_batches) {
+        const compute_write *hit = NULL;
+        sub_batch *hit_batch = NULL;
+        for (sub_batch *b = g_batches_head; b; b = b->next) {
+            if (!b->ncompute || address < b->compute_lo || address >= b->compute_hi) continue;
+            for (size_t i = b->ncompute; i > 0; i--) {
+                const compute_write *w = &b->compute[i - 1];
+                if (address < w->address) continue;
+                uint64_t offset = address - w->address;
+                if (!(offset & 3) && offset < w->size && bytes <= w->size - offset) {
+                    hit = w;
+                    hit_batch = b;
+                    break;
+                }
+            }
+        }
+        if (hit && hit_batch && hit_batch->uploads) {
+            // Keep the earlier batch's upload blocks alive until this later batch retires.
+            upload_block *tail = hit_batch->uploads;
+            while (tail->next) tail = tail->next;
+            tail->next = g_recorded_uploads;
+            g_recorded_uploads = hit_batch->uploads;
+            hit_batch->uploads = NULL;
+        }
+        return hit;
     }
     return NULL;
 }
@@ -490,17 +512,9 @@ static sub_obj *g_sub_objs;           // objects of the batch being recorded
 // submission's command buffer and its deferred objects, so every replay entry
 // point serializes on this lock (the worker holds it for a whole submission).
 // Recursive: a present reads its frame back through mtl_read_texels.
-static pthread_mutex_t g_replay_mu;
-static pthread_once_t g_replay_mu_once = PTHREAD_ONCE_INIT;
-static void replay_mu_init(void) {
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&g_replay_mu, &a);
-    pthread_mutexattr_destroy(&a);
-}
+static pthread_mutex_t g_replay_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static uint64_t g_dbg_img_create, g_dbg_img_free;
-static void replay_lock(void) { pthread_once(&g_replay_mu_once, replay_mu_init); pthread_mutex_lock(&g_replay_mu); }
+static void replay_lock(void) { pthread_mutex_lock(&g_replay_mu); }
 static void replay_unlock(void) { pthread_mutex_unlock(&g_replay_mu); }
 
 static sub_obj *sub_obj_new(int kind) {
@@ -1401,14 +1415,17 @@ static void tex_storage_index(tex_ent *e) {
     if (!g_tex_storage) tex_storage_grow();
     if (g_n_storage_owner > g_tex_storage_n * 2) tex_storage_grow();
     uint32_t h = tex_storage_hash(&e->t) & (uint32_t)(g_tex_storage_n - 1);
+    int e_bw = 0, e_bh = 0;
+    int e_bpb = nvn_fmt_bpb(e->t.d.format, &e_bw, &e_bh);
     for (int i = g_tex_storage[h]; i;) {
         tex_ent *o = tex_at(i - 1);
         int next = o->storage_next;
+        int o_bw = 0, o_bh = 0;
         if (o->live && o->t.pool == e->t.pool && o->t.mem == e->t.mem && o->t.off == e->t.off &&
             o->t.d.target == e->t.d.target && o->t.d.flags == e->t.d.flags &&
             o->t.d.width == e->t.d.width && o->t.d.height == e->t.d.height && o->t.d.depth == e->t.d.depth &&
             o->t.d.levels == e->t.d.levels && o->t.d.stride == e->t.d.stride && o->t.d.samples == e->t.d.samples &&
-            nvn_fmt_bpb(o->t.d.format, NULL, NULL) == nvn_fmt_bpb(e->t.d.format, NULL, NULL) &&
+            nvn_fmt_bpb(o->t.d.format, &o_bw, &o_bh) == e_bpb && o_bw == e_bw && o_bh == e_bh &&
             ((o->t.d.format >= NVN_FORMAT_STENCIL8 && o->t.d.format <= NVN_FORMAT_DEPTH32F_STENCIL8) ==
              (e->t.d.format >= NVN_FORMAT_STENCIL8 && e->t.d.format <= NVN_FORMAT_DEPTH32F_STENCIL8))) {
             e->storage = o;
@@ -1657,27 +1674,209 @@ void mtl_prepare(void) { vk_ready(); }
 
 static uint64_t g_pool_gen;   // bumped whenever the pool list changes (the raw-global-memory table rebuilds then)
 
+// Placed zero-copy guest heap chunks (VK_EXT_map_memory_placed).
+// Backed in <= 256 MiB chunks at svcSetHeapSize time before the guest sees the
+// heap pointer: zero concurrency race, zero init memcpy, and covers every NVN
+// memory pool inside the guest heap (including 4 KiB-aligned ones), eliminating
+// gmem_refresh() stalls and per-draw vertex/index staging.
+extern int dm_game_imports(const char *prefix);
+#pragma weak dm_game_imports
+enum { HEAP_CHUNK_MAX = 256ull << 20, MAX_HEAP_CHUNKS = 32 };
+typedef struct {
+    uint64_t lo, hi, gpu;
+    VkBuffer buf;
+    VkDeviceMemory mem;
+} heap_chunk;
+static heap_chunk g_heap_chunks[MAX_HEAP_CHUNKS];
+static void mirror_retire_locked(VkBuffer buf, VkDeviceMemory mem);
+static int g_heap_nchunks;
+static uint64_t g_heap_placed_base, g_heap_placed_end;
+
+static int heap_covered_locked(uint64_t lo, uint64_t hi) {
+    return g_heap_nchunks > 0 && lo >= g_heap_placed_base && hi <= g_heap_placed_end;
+}
+
+static void heap_chunk_unmap_none(const heap_chunk *c) {
+    VkMemoryUnmapInfoKHR ui = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR,
+        .flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT,
+        .memory = c->mem,
+    };
+    g_vk.unmap_memory2(g_vk.device, &ui);
+    (void)mmap((void *)(uintptr_t)c->lo, (size_t)(c->hi - c->lo),
+               PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
+
+int nvn_guest_heap_resize(void *base, size_t prev_size, size_t new_size) {
+    if (!base) return -1;
+    if (!nx_env_bool("NX_VK_PLACED_HEAP", 1)) return -1;
+    if (dm_game_imports && (dm_game_imports("eglGetDisplay") || dm_game_imports("vkCreateInstance"))) return -1;
+    vk_ready();
+    if (!g_vk_ready || !g_vk.caps.map_memory_placed || !g_vk.caps.map_memory_unmap_reserve ||
+        !g_vk.map_memory2 || !g_vk.unmap_memory2 || !g_vk.caps.buffer_device_address) return -1;
+    VkDeviceSize align = g_vk.caps.min_placed_alignment;
+    uint64_t ubase = (uint64_t)(uintptr_t)base;
+    if (!align || (align & (align - 1)) != 0 || (ubase & (align - 1)) != 0 ||
+        (prev_size & (align - 1)) != 0 || (new_size & (align - 1)) != 0) return -1;
+
+    static PFN_vkGetBufferDeviceAddress pfn_bda;
+    if (!pfn_bda) {
+        pfn_bda = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(g_vk.device, "vkGetBufferDeviceAddress");
+        if (!pfn_bda) pfn_bda = (PFN_vkGetBufferDeviceAddress)vkGetInstanceProcAddr(g_vk.instance, "vkGetBufferDeviceAddress");
+    }
+    if (!pfn_bda) return -1;
+
+    if (new_size > prev_size) {
+        mu_lock();
+        if (prev_size > 0 && (!g_heap_nchunks || g_heap_placed_base != ubase || g_heap_placed_end != ubase + prev_size)) {
+            mu_unlock();
+            return -1;
+        }
+        int start_chunks = g_heap_nchunks;
+        if (prev_size == 0) g_heap_placed_base = ubase;
+        size_t off = prev_size;
+        int ok = 1;
+        while (off < new_size) {
+            if (g_heap_nchunks >= MAX_HEAP_CHUNKS) { ok = 0; break; }
+            uint64_t csz = new_size - off;
+            if (csz > HEAP_CHUNK_MAX) csz = HEAP_CHUNK_MAX;
+            uint64_t clo = ubase + off;
+            VkBufferCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            ci.size = csz;
+            ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VkBuffer buf = VK_NULL_HANDLE;
+            if (vkCreateBuffer(g_vk.device, &ci, NULL, &buf) != VK_SUCCESS) { ok = 0; break; }
+            VkMemoryRequirements mr;
+            vkGetBufferMemoryRequirements(g_vk.device, buf, &mr);
+            if ((mr.size & (align - 1)) != 0) { vkDestroyBuffer(g_vk.device, buf, NULL); ok = 0; break; }
+            // Guest CPU runs its entire heap here, so require HOST_CACHED | HOST_COHERENT.
+            uint32_t mt = 0;
+            if (nx_vk_memory_type(&g_vk, mr.memoryTypeBits,
+                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &mt) != 0 &&
+                nx_vk_memory_type(&g_vk, mr.memoryTypeBits,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &mt) != 0) {
+                vkDestroyBuffer(g_vk.device, buf, NULL); ok = 0; break;
+            }
+            VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,
+                                            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+            VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &af, mr.size, mt};
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            if (vkAllocateMemory(g_vk.device, &mai, NULL, &mem) != VK_SUCCESS ||
+                vkBindBufferMemory(g_vk.device, buf, mem, 0) != VK_SUCCESS) {
+                if (mem) vkFreeMemory(g_vk.device, mem, NULL);
+                vkDestroyBuffer(g_vk.device, buf, NULL);
+                ok = 0; break;
+            }
+            VkMemoryMapPlacedInfoEXT pinfo = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT,
+                .pPlacedAddress = (void *)(uintptr_t)clo,
+            };
+            VkMemoryMapInfoKHR mi = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
+                .pNext = &pinfo,
+                .flags = VK_MEMORY_MAP_PLACED_BIT_EXT,
+                .memory = mem,
+                .offset = 0,
+                .size = csz,
+            };
+            void *mapped = NULL;
+            VkResult mr2 = g_vk.map_memory2(g_vk.device, &mi, &mapped);
+            if (mr2 != VK_SUCCESS || mapped != (void *)(uintptr_t)clo) {
+                if (mr2 == VK_SUCCESS) {
+                    VkMemoryUnmapInfoKHR ui = {VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, NULL, 0, mem};
+                    g_vk.unmap_memory2(g_vk.device, &ui);
+                }
+                vkFreeMemory(g_vk.device, mem, NULL);
+                vkDestroyBuffer(g_vk.device, buf, NULL);
+                ok = 0; break;
+            }
+            VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf};
+            g_heap_chunks[g_heap_nchunks++] = (heap_chunk){clo, clo + csz, pfn_bda(g_vk.device, &ai), buf, mem};
+            off += csz;
+        }
+        if (!ok) {
+            while (g_heap_nchunks > start_chunks) {
+                heap_chunk *c = &g_heap_chunks[--g_heap_nchunks];
+                heap_chunk_unmap_none(c);
+                vkDestroyBuffer(g_vk.device, c->buf, NULL);
+                vkFreeMemory(g_vk.device, c->mem, NULL);
+            }
+            mu_unlock();
+            return -1;
+        }
+        g_heap_placed_end = ubase + new_size;
+        g_pool_gen++;
+        int nchunks = g_heap_nchunks;
+        mu_unlock();
+        LOG("[nvn/vk] placed guest heap: %.2f GiB in %d zero-copy chunk(s) (%p)",
+            (double)new_size / (1024.0 * 1024.0 * 1024.0), nchunks, base);
+        return 0;
+    } else if (new_size < prev_size) {
+        mu_lock();
+        if (!g_heap_nchunks || g_heap_placed_base != ubase) { mu_unlock(); return -1; }
+        uint64_t cut = ubase + new_size;
+        while (g_heap_nchunks > 0 && g_heap_chunks[g_heap_nchunks - 1].hi > cut) {
+            heap_chunk c = g_heap_chunks[--g_heap_nchunks];
+            if (c.lo >= cut) {
+                heap_chunk_unmap_none(&c);
+            } else {
+                size_t keep = (size_t)(cut - c.lo);
+                void *saved = malloc(keep);
+                if (saved) memcpy(saved, (const void *)(uintptr_t)c.lo, keep);
+                heap_chunk_unmap_none(&c);
+                void *restored = mmap((void *)(uintptr_t)c.lo, keep, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                if (saved) {
+                    if (restored == (void *)(uintptr_t)c.lo) memcpy(restored, saved, keep);
+                    free(saved);
+                }
+            }
+            mirror_retire_locked(c.buf, c.mem);
+        }
+        g_heap_placed_end = g_heap_nchunks ? g_heap_chunks[g_heap_nchunks - 1].hi : g_heap_placed_base;
+        g_pool_gen++;
+        mu_unlock();
+        return 0;
+    }
+    return 0;
+}
+
 void mtl_pool_add(const void *mem, uint64_t size) {
     if (!mem || !size) return;
     mu_lock();
     pool_ent e = {(uint64_t)(uintptr_t)mem, (uint64_t)(uintptr_t)mem + size, 0};
     if (g_npools == g_cpools) { g_cpools = g_cpools ? g_cpools * 2 : 16; g_pools = realloc(g_pools, (size_t)g_cpools * sizeof *g_pools); }
     g_pools[g_npools++] = e;
-    g_pool_gen++;
+    if (!heap_covered_locked(e.lo, e.hi)) g_pool_gen++;
     mu_unlock();
 }
 void mtl_pool_addressed(const void *mem, uint64_t size) {
     if (!mem || !size) return;
     mu_lock();
     uint64_t lo = (uint64_t)(uintptr_t)mem, hi = lo + size;
-    for (int i = 0; i < g_npools; i++) if (g_pools[i].lo == lo && g_pools[i].hi == hi) {
-        if (!g_pools[i].addressed) { g_pools[i].addressed = 1; g_pool_gen++; }
-        mu_unlock(); return;
+    // Prefer marking an enclosing parent NVN pool addressed (when within
+    // GMEM_POOL_MAX) instead of registering thousands of tiny 4 KiB-aligned
+    // texture sub-ranges: parent pools are 16 KiB-aligned for placed zero-copy
+    // mapping and keep the gmem table compact.
+    for (int i = 0; i < g_npools; i++) {
+        if (lo >= g_pools[i].lo && hi <= g_pools[i].hi &&
+            (g_pools[i].hi - g_pools[i].lo) <= (512ull * 1024 * 1024)) {
+            if (!g_pools[i].addressed) {
+                g_pools[i].addressed = 1;
+                if (!heap_covered_locked(g_pools[i].lo, g_pools[i].hi)) g_pool_gen++;
+            }
+            mu_unlock(); return;
+        }
     }
     pool_ent e = {lo, hi, 1};
     if (g_npools == g_cpools) { g_cpools = g_cpools ? g_cpools * 2 : 16; g_pools = realloc(g_pools, (size_t)g_cpools * sizeof *g_pools); }
     g_pools[g_npools++] = e;
-    g_pool_gen++;
+    if (!heap_covered_locked(lo, hi)) g_pool_gen++;
     mu_unlock();
 }
 // Mirrors of deleted or resized pools, freed into the current batch by the
@@ -1699,11 +1898,95 @@ static void mirror_retired_drain(void) {
         free(r);
     }
 }
+typedef struct { uint64_t lo, hi; VkBuffer buf; } placed_ent;
+static placed_ent *g_placed_tab;
+static int g_nplaced_tab, g_cplaced_tab;
+static uint64_t g_placed_built_gen = UINT64_MAX;
+static placed_ent g_placed_last;
+
+static int placed_cmp(const void *a, const void *b) {
+    const placed_ent *x = (const placed_ent *)a, *y = (const placed_ent *)b;
+    return x->lo < y->lo ? -1 : x->lo > y->lo ? 1 : 0;
+}
+static void placed_tab_rebuild(void) {
+    mu_lock();
+    int n = g_heap_nchunks;
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].placed && g_pools[i].mbuf) n++;
+    if (n > g_cplaced_tab) {
+        int nc = n ? n * 2 : 64;
+        placed_ent *nt = realloc(g_placed_tab, (size_t)nc * sizeof *nt);
+        if (!nt) { mu_unlock(); return; }
+        g_placed_tab = nt; g_cplaced_tab = nc;
+    }
+    int k = 0;
+    for (int i = 0; i < g_heap_nchunks; i++)
+        g_placed_tab[k++] = (placed_ent){g_heap_chunks[i].lo, g_heap_chunks[i].hi, g_heap_chunks[i].buf};
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].placed && g_pools[i].mbuf) {
+        g_placed_tab[k++] = (placed_ent){g_pools[i].lo, g_pools[i].lo + g_pools[i].msize, g_pools[i].mbuf};
+    }
+    g_nplaced_tab = k;
+    g_placed_built_gen = g_pool_gen;
+    mu_unlock();
+    if (k > 1) qsort(g_placed_tab, (size_t)k, sizeof *g_placed_tab, placed_cmp);
+    g_placed_last = (placed_ent){0};
+}
+static int placed_pool_find(uint64_t addr, uint64_t size, VkBuffer *out_buf, VkDeviceSize *out_off) {
+    if (!addr || !size) return 0;
+    if (g_placed_built_gen != g_pool_gen) placed_tab_rebuild();
+    if (!g_nplaced_tab) return 0;
+    if (g_placed_last.buf && addr >= g_placed_last.lo && addr < g_placed_last.hi &&
+        size <= g_placed_last.hi - addr) {
+        *out_buf = g_placed_last.buf;
+        *out_off = (VkDeviceSize)(addr - g_placed_last.lo);
+        return 1;
+    }
+    int lo = 0, hi = g_nplaced_tab - 1;
+    while (lo <= hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        const placed_ent *e = &g_placed_tab[mid];
+        if (addr < e->lo) hi = mid - 1;
+        else if (addr >= e->hi) lo = mid + 1;
+        else {
+            if (size <= e->hi - addr) {
+                g_placed_last = *e;
+                *out_buf = e->buf;
+                *out_off = (VkDeviceSize)(addr - e->lo);
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void pool_unplace_locked(pool_ent *p) {
+    if (!p->placed || !p->mmem || !p->mmap || !p->msize) return;
+    void *saved = malloc((size_t)p->msize);
+    if (saved) memcpy(saved, p->mmap, (size_t)p->msize);
+    VkMemoryUnmapInfoKHR ui = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR,
+        .flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT,
+        .memory = p->mmem,
+    };
+    g_vk.unmap_memory2(g_vk.device, &ui);
+    void *restored = mmap((void *)(uintptr_t)p->lo, (size_t)p->msize,
+                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (saved) {
+        if (restored == (void *)(uintptr_t)p->lo) memcpy(restored, saved, (size_t)p->msize);
+        free(saved);
+    }
+    p->placed = 0;
+    p->mmap = NULL;
+}
 void mtl_pool_del(const void *mem) {
     mu_lock();
     for (int i = 0; i < g_npools; i++) if (g_pools[i].lo == (uint64_t)(uintptr_t)mem) {
+        int bump = !heap_covered_locked(g_pools[i].lo, g_pools[i].hi);
+        pool_unplace_locked(&g_pools[i]);
         mirror_retire_locked(g_pools[i].mbuf, g_pools[i].mmem);
-        g_pools[i] = g_pools[--g_npools]; g_pool_gen++; break;
+        g_pools[i] = g_pools[--g_npools];
+        if (bump) g_pool_gen++;
+        break;
     }
     mu_unlock();
 }
@@ -1726,37 +2009,51 @@ static uint64_t g_gmem_built_gen = UINT64_MAX, g_gmem_mirror_bytes, g_gmem_refre
 static int g_gmem_table_ready;
 static uint64_t g_gmem_map_binds, g_gmem_log_binds;
 static int g_gmem_copyback_pending;   // a GMEM_LOG bind registered mirror copybacks not yet landed
-
-static int gmem_pool_cmp(const void *a, const void *b) {
-    const pool_ent *x = *(pool_ent *const *)a, *y = *(pool_ent *const *)b;
-    return x->lo < y->lo ? -1 : x->lo > y->lo;
-}
 static uint64_t gmem_mirror_create(pool_ent *p, uint64_t size) {
     // Manual create/allocate (nx_vk_create_buffer cannot): the memory must be
     // allocated with the device-address flag for the buffer's usage to be legal.
     VkBufferCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     ci.size = size;
     ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkMemoryRequirements mr;
     uint32_t mt = 0;
     VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,
                                     VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &af, 0, 0};
-    if (vkCreateBuffer(g_vk.device, &ci, NULL, &p->mbuf) != VK_SUCCESS ||
-        (vkGetBufferMemoryRequirements(g_vk.device, p->mbuf, &mr),
-         nx_vk_memory_type(&g_vk, mr.memoryTypeBits,
-                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) != 0) {
+    if (vkCreateBuffer(g_vk.device, &ci, NULL, &p->mbuf) != VK_SUCCESS) {
         static int said; if (!said++) LOG("[RED] [nvn/vk] raw global memory: mirror buffer creation failed for a %llu-byte pool", (unsigned long long)size);
-        if (p->mbuf) { vkDestroyBuffer(g_vk.device, p->mbuf, NULL); p->mbuf = VK_NULL_HANDLE; }
+        return 0;
+    }
+    vkGetBufferMemoryRequirements(g_vk.device, p->mbuf, &mr);
+    if (nx_vk_memory_type(&g_vk, mr.memoryTypeBits,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &mt) != 0 &&
+        nx_vk_memory_type(&g_vk, mr.memoryTypeBits,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt) != 0) {
+        static int said; if (!said++) LOG("[RED] [nvn/vk] raw global memory: no host-visible memory type for a %llu-byte pool", (unsigned long long)size);
+        vkDestroyBuffer(g_vk.device, p->mbuf, NULL); p->mbuf = VK_NULL_HANDLE;
         return 0;
     }
     mai.allocationSize = mr.size;
     mai.memoryTypeIndex = mt;
     if (vkAllocateMemory(g_vk.device, &mai, NULL, &p->mmem) != VK_SUCCESS ||
-        vkBindBufferMemory(g_vk.device, p->mbuf, p->mmem, 0) != VK_SUCCESS ||
-        vkMapMemory(g_vk.device, p->mmem, 0, size, 0, &p->mmap) != VK_SUCCESS) {
+        vkBindBufferMemory(g_vk.device, p->mbuf, p->mmem, 0) != VK_SUCCESS) {
         static int said; if (!said++) LOG("[RED] [nvn/vk] raw global memory: mirror allocation failed for a %llu-byte pool", (unsigned long long)size);
+        if (p->mmem) { vkFreeMemory(g_vk.device, p->mmem, NULL); p->mmem = VK_NULL_HANDLE; }
+        vkDestroyBuffer(g_vk.device, p->mbuf, NULL); p->mbuf = VK_NULL_HANDLE; p->mmap = NULL;
+        return 0;
+    }
+    // Zero-copy placed mapping via VK_EXT_map_memory_placed when alignment,
+    // non-overlap, and private-RW backing checks all pass; otherwise fall back
+    // to a standard host-visible mirror mapping.
+    p->placed = 0;
+    p->mmap = NULL;
+    VkResult mres = vkMapMemory(g_vk.device, p->mmem, 0, size, 0, &p->mmap);
+    if (mres != VK_SUCCESS) {
+        static int said; if (!said++) LOG("[RED] [nvn/vk] raw global memory: mirror map failed (%d) for a %llu-byte pool", (int)mres, (unsigned long long)size);
+        vkFreeMemory(g_vk.device, p->mmem, NULL); p->mmem = VK_NULL_HANDLE;
         vkDestroyBuffer(g_vk.device, p->mbuf, NULL); p->mbuf = VK_NULL_HANDLE; p->mmap = NULL;
         return 0;
     }
@@ -1769,11 +2066,18 @@ static uint64_t gmem_mirror_create(pool_ent *p, uint64_t size) {
         pfn_bda = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(g_vk.device, "vkGetBufferDeviceAddress");
         if (!pfn_bda) pfn_bda = (PFN_vkGetBufferDeviceAddress)vkGetInstanceProcAddr(g_vk.instance, "vkGetBufferDeviceAddress");
     }
-    if (!pfn_bda) { static int said2; if (!said2++) LOG("[RED] [nvn/vk] raw global memory: vkGetBufferDeviceAddress not found in the device dispatch table"); p->mbuf = VK_NULL_HANDLE; return 0; }
+    if (!pfn_bda) {
+        static int said2; if (!said2++) LOG("[RED] [nvn/vk] raw global memory: vkGetBufferDeviceAddress not found in the device dispatch table");
+        pool_unplace_locked(p);
+        vkDestroyBuffer(g_vk.device, p->mbuf, NULL); p->mbuf = VK_NULL_HANDLE;
+        vkFreeMemory(g_vk.device, p->mmem, NULL); p->mmem = VK_NULL_HANDLE;
+        p->mmap = NULL;
+        return 0;
+    }
     VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, p->mbuf};
     p->mgpu = pfn_bda(g_vk.device, &ai);
     p->msize = size;
-    memcpy(p->mmap, (const void *)(uintptr_t)p->lo, (size_t)size);
+    if (!p->placed) memcpy(p->mmap, (const void *)(uintptr_t)p->lo, (size_t)size);
     return p->mgpu;
 }
 // (Re)build the pool table from the addressed pools, creating mirrors for
@@ -1795,29 +2099,43 @@ static void gmem_map_rebuild(void) {
         }
     }
     if (!g_gmem_table_map) return;
-    pool_ent **list = malloc((g_npools ? g_npools : 1) * sizeof *list);
-    if (!list) return;
-    int n = 0;
-    for (int i = 0; i < g_npools; i++) if (g_pools[i].addressed) list[n++] = &g_pools[i];
-    qsort(list, n, sizeof *list, gmem_pool_cmp);
-    uint8_t *t = g_gmem_table_map;
-    memset(t, 0, (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY);
-    for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) memset(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
-    int m = 1, over = 0; uint64_t end = 0;
-    for (int i = 0; i < n; i++) {
-        pool_ent *p = list[i];
+    typedef struct { uint64_t lo, hi, delta; } gmem_span;
+    int max_spans = g_heap_nchunks + g_npools;
+    gmem_span *spans = malloc((size_t)(max_spans ? max_spans : 1) * sizeof *spans);
+    if (!spans) return;
+    int ns = 0, over = 0;
+    for (int i = 0; i < g_heap_nchunks; i++)
+        spans[ns++] = (gmem_span){g_heap_chunks[i].lo, g_heap_chunks[i].hi, g_heap_chunks[i].gpu - g_heap_chunks[i].lo};
+    for (int i = 0; i < g_npools; i++) {
+        pool_ent *p = &g_pools[i];
+        if (!p->addressed) continue;
         uint64_t size = p->hi - p->lo;
         if (!size) continue;
+        if (heap_covered_locked(p->lo, p->hi)) continue;
         if (!p->mbuf || p->msize != size) {
             if (size > GMEM_POOL_MAX || g_gmem_mirror_bytes + size > GMEM_TOTAL_MAX) { over++; continue; }
-            if (p->mbuf) { g_gmem_mirror_bytes -= p->msize; mirror_retire_locked(p->mbuf, p->mmem); p->mbuf = VK_NULL_HANDLE; p->mmem = VK_NULL_HANDLE; p->mmap = NULL; }
+            if (p->mbuf) { g_gmem_mirror_bytes -= p->msize; pool_unplace_locked(p); mirror_retire_locked(p->mbuf, p->mmem); p->mbuf = VK_NULL_HANDLE; p->mmem = VK_NULL_HANDLE; p->mmap = NULL; }
             if (!gmem_mirror_create(p, size)) { over++; continue; }
             g_gmem_mirror_bytes += size;
         }
-        uint64_t lo = p->lo > end ? p->lo : end, hi = p->hi;
+        spans[ns++] = (gmem_span){p->lo, p->hi, p->mgpu - p->lo};
+    }
+    // Sort spans by lo (insertion sort is fast for small ns, qsort via gmem_span_cmp otherwise).
+    for (int i = 1; i < ns; i++) {
+        gmem_span key = spans[i];
+        int j = i - 1;
+        while (j >= 0 && spans[j].lo > key.lo) { spans[j + 1] = spans[j]; j--; }
+        spans[j + 1] = key;
+    }
+    uint8_t *t = g_gmem_table_map;
+    memset(t, 0, (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY);
+    for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) memset(t + (size_t)k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
+    int m = 1; uint64_t end = 0;
+    for (int i = 0; i < ns; i++) {
+        uint64_t lo = spans[i].lo > end ? spans[i].lo : end, hi = spans[i].hi;
         if (lo >= hi) continue;
         if (m == DMSH_GMEM_MAP_ENTRIES) { over++; continue; }
-        uint64_t e[3] = {lo, hi, p->mgpu - p->lo};
+        uint64_t e[3] = {lo, hi, spans[i].delta};
         memcpy(t + (size_t)m * DMSH_GMEM_MAP_ENTRY, e, sizeof e);
         // Hints for the 2 MiB chunks wholly inside this entry (dmsh_abi.h).
         uint64_t chunk = 1ull << DMSH_GMEM_HINT_SHIFT;
@@ -1828,12 +2146,21 @@ static void gmem_map_rebuild(void) {
         m++;
         end = hi;
     }
-    free(list);
+    free(spans);
     if (over && !g_gmem_over_logged++)
         LOG("[RED] [nvn/vk] raw global memory: %d addressed pools have no mirror (size or total cap, or no table slot); their addresses are not reached", over);
     g_gmem_built_gen = g_pool_gen;
+    g_placed_built_gen = UINT64_MAX;
     g_gmem_nrebuild++;
-    { static int said; if (!said++) LOG("[nvn/vk] raw global memory: pool table of %d ranges, %llu MiB of mirrors", m - 1, (unsigned long long)(g_gmem_mirror_bytes >> 20)); }
+    {
+        static int said;
+        if (!said++) {
+            int nplaced = 0, nmirror = 0;
+            for (int j = 0; j < g_npools; j++) if (g_pools[j].mbuf) { if (g_pools[j].placed) nplaced++; else nmirror++; }
+            LOG("[nvn/vk] raw global memory: pool table of %d ranges (%d placed heap + %d placed pools, %d mirror), %llu MiB mirror",
+                m - 1, g_heap_nchunks, nplaced, nmirror, (unsigned long long)(g_gmem_mirror_bytes >> 20));
+        }
+    }
 }
 typedef struct { void *dst; uint64_t src, size; } refresh_ent;
 static uint64_t g_gmem_copy_bytes;
@@ -1850,16 +2177,23 @@ static int gmem_refresh(void) {
         if (!g_gmem_refresh_skip_logged++) LOG("[nvn/vk] raw global memory: mirror refresh skipped while store copybacks are pending");
         return 0;
     }
+    static refresh_ent *list;
+    static int list_cap;
+    mu_lock();
+    int n = 0;
+    if (g_npools > list_cap) {
+        int nc = g_npools ? g_npools * 2 : 64;
+        refresh_ent *nl = realloc(list, (size_t)nc * sizeof *nl);
+        if (!nl) { mu_unlock(); return 0; }
+        list = nl; list_cap = nc;
+    }
+    for (int i = 0; i < g_npools; i++)
+        if (g_pools[i].mbuf && !g_pools[i].placed) list[n++] = (refresh_ent){g_pools[i].mmap, g_pools[i].lo, g_pools[i].msize};
+    mu_unlock();
+    if (!n) return 1;   // all mirrored pools are zero-copy placed: no GPU stall, no memcpy!
     sub_poll();
     if (g_batches_head && sub_wait_all() != 0) return 0;
-    refresh_ent *list = malloc((g_npools ? g_npools : 1) * sizeof *list);
-    if (!list) return 0;
-    int n = 0;
-    mu_lock();
-    for (int i = 0; i < g_npools; i++) if (g_pools[i].mbuf) list[n++] = (refresh_ent){g_pools[i].mmap, g_pools[i].lo, g_pools[i].msize};
-    mu_unlock();
     for (int i = 0; i < n; i++) { memcpy(list[i].dst, (const void *)(uintptr_t)list[i].src, (size_t)list[i].size); g_gmem_copy_bytes += list[i].size; }
-    free(list);
     return 1;
 }
 static void gmem_copyback_register(int can_flush) {
@@ -1869,7 +2203,7 @@ static void gmem_copyback_register(int can_flush) {
     // landing still copies each pool whole before any later refresh).
     mu_lock();
     int nmir = 0;
-    for (int i = 0; i < g_npools; i++) if (g_pools[i].mbuf) nmir++;
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].mbuf && !g_pools[i].placed) nmir++;
     mu_unlock();
     if (!nmir) return;
     if (g_compute_write_count && g_compute_write_count + (size_t)nmir > sizeof g_compute_writes / sizeof *g_compute_writes) {
@@ -1880,7 +2214,7 @@ static void gmem_copyback_register(int can_flush) {
         }
     }
     mu_lock();
-    for (int i = 0; i < g_npools; i++) if (g_pools[i].mbuf) {
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].mbuf && !g_pools[i].placed) {
         pool_ent *p = &g_pools[i];
         g_compute_writes[g_compute_write_count++] = (compute_write){p->lo, p->msize, p->mbuf, p->mmap};
         if (p->lo < g_compute_write_lo) g_compute_write_lo = p->lo;
@@ -2195,8 +2529,22 @@ void mtl_reg_image(int id, const tex_t *t, const view_t *v) {
 }
 void mtl_reg_samp(int id, const samp_par *p) {
     mu_lock();
+    for (int i = g_nsamp - 1; i >= 0; i--) {
+        if (g_samps[i].id == id) {
+            if (memcmp(&g_samps[i].p, p, sizeof *p) == 0) {
+                mu_unlock();
+                return;
+            }
+            g_samps[i].p = *p;
+            g_samps[i].vk = VK_NULL_HANDLE;
+            g_samps[i].vk_nocmp = VK_NULL_HANDLE;
+            atomic_fetch_add_explicit(&g_samp_gen, 1, memory_order_release);
+            mu_unlock();
+            return;
+        }
+    }
     if (g_nsamp == g_csamp) { g_csamp = g_csamp ? g_csamp * 2 : 64; g_samps = realloc(g_samps, (size_t)g_csamp * sizeof *g_samps); }
-    g_samps[g_nsamp++] = (samp_ent){id, *p, VK_NULL_HANDLE};
+    g_samps[g_nsamp++] = (samp_ent){id, *p, VK_NULL_HANDLE, VK_NULL_HANDLE};
     atomic_fetch_add_explicit(&g_samp_gen, 1, memory_order_release);
     mu_unlock();
 }
@@ -2319,7 +2667,9 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     for (uint32_t z = 0; z < nz; z++) {
         VkImage copy_img = e->img;
         VkImageLayout copy_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        VkImageSubresourceLayers sub = {e->aspect, level, is3d ? 0 : layer0 + z0 + z, 1};
+        VkImageAspectFlags copy_aspect = (e->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+            ? VK_IMAGE_ASPECT_DEPTH_BIT : e->aspect;
+        VkImageSubresourceLayers sub = {copy_aspect, level, is3d ? 0 : layer0 + z0 + z, 1};
         int32_t oz = is3d ? (int32_t)(z0 + z) : 0;
         if (resolve) {
             if (z == 0) {
@@ -2452,7 +2802,12 @@ void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     static int logged;
     if (g_profile && logged < 40) { logged++; LOG("[nvn/vk] sub fill %#llx (%llu bytes) = %#x", (unsigned long long)dst, (unsigned long long)n, value); }
-    sub_flush(); if (dst && n) memset((void *)(uintptr_t)dst, value, n);
+    sub_flush();
+    if (!dst || !n) return;
+    uint8_t *p = (uint8_t *)(uintptr_t)dst;
+    uint64_t words = n / 4;
+    for (uint64_t i = 0; i < words; i++) memcpy(p + i * 4, &value, 4);
+    if (n & 3) memcpy(p + words * 4, &value, (size_t)(n & 3));
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
     if (compute_write_overlaps((uintptr_t)val, sizeof *val)) sub_flush();
@@ -2602,7 +2957,6 @@ void mtl_finish(void) {
 void mtl_drain(void) { mtl_finish(); }
 void mtl_arch_save(int wait_ms, int ending) {
     if (!ending || !g_vk_ready) return;
-    pthread_once(&g_replay_mu_once, replay_mu_init);
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     if (wait_ms < 0) wait_ms = 0;
@@ -2641,11 +2995,13 @@ int nvn_range_gpu_written(uint64_t addr, uint64_t len) {
     if (compute_write_overlaps(addr, len)) return 1;
     int hit = 0;
     mu_lock();
-    for (int i = 0; i < g_nactive_tex && !hit; i++) {
-        tex_ent *e = tex_at(g_active_tex[i]);
-        if ((!e->live && !e->storage_refs) || !e->gpu_dirty || !e->t.mem) continue;
-        uint64_t lo = (uint64_t)(uintptr_t)e->t.mem, hi = lo + e->t.L.size;
-        hit = addr < hi && lo < addr + len;
+    if (tex_address_maybe_used(addr, addr + len)) {
+        for (int i = 0; i < g_nactive_tex && !hit; i++) {
+            tex_ent *e = tex_at(g_active_tex[i]);
+            if ((!e->live && !e->storage_refs) || !e->gpu_dirty || !e->t.mem) continue;
+            uint64_t lo = (uint64_t)(uintptr_t)e->t.mem, hi = lo + e->t.L.size;
+            hit = addr < hi && lo < addr + len;
+        }
     }
     mu_unlock();
     for (int st = 0; st < 6 && !hit; st++)
@@ -3467,11 +3823,17 @@ void mtl_exec(const uint8_t *p) {
         }
         case OP_SET_RT: {
             static uint64_t early_submit_frame = UINT64_MAX;
-            // Start the GPU once a long frame has recorded a complete
-            // prefix. Keep particle producers with their vertex reads.
-            if (g_sub_ops >= 1000 && early_submit_frame != g_present_count &&
-                !g_compute_write_count && !g_submitted_compute_batches) {
+            static int early_submit_count;
+            if (early_submit_frame != g_present_count) {
                 early_submit_frame = g_present_count;
+                early_submit_count = 0;
+            }
+            // Start the GPU once a long frame has recorded a complete prefix
+            // when no compute writes are pending (extra vkQueueSubmit on Honeykrisp
+            // costs ~5 ms of driver overhead).
+            if (g_sub_ops >= 1000 && early_submit_count < 1 &&
+                !g_compute_write_count && !g_submitted_compute_batches) {
+                early_submit_count++;
                 sub_submit();
             }
             p_set_rt rt; memcpy(&rt, a, sizeof rt);
@@ -3563,7 +3925,7 @@ void mtl_exec(const uint8_t *p) {
                 if (h.size - 8 >= 4 + sizeof(blend_st)) {
                     blend_st blend;
                     memcpy(&blend, b->bytes, sizeof blend);
-                    g_st.blend[blend.target] = blend;
+                    if (blend.target >= 0 && blend.target < 8) g_st.blend[blend.target] = blend;
                 }
                 break;
             }
@@ -3701,7 +4063,7 @@ void mtl_exec(const uint8_t *p) {
                     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; vi.image = e->img;
                     vi.viewType = vlayers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
                     vi.format = e->fmt;
-                    vi.subresourceRange = (VkImageSubresourceRange){clear_aspects, mip, 1,
+                    vi.subresourceRange = (VkImageSubresourceRange){e->aspect, mip, 1,
                         vbase, vlayers};
                     VkImageView iv = VK_NULL_HANDLE;
                     if (vkCreateImageView(g_vk.device, &vi, NULL, &iv) != VK_SUCCESS) {

@@ -29,6 +29,9 @@ typedef struct {
     VkBool32 image_2d_view_of_3d;
     VkBool32 buffer_device_address;
     VkBool32 maintenance9;
+    VkBool32 map_memory_placed;
+    VkBool32 map_memory_unmap_reserve;
+    VkDeviceSize min_placed_alignment;
     uint32_t queue_family;
     uint32_t queue_count;
     VkQueueFlags queue_flags;
@@ -95,6 +98,8 @@ typedef struct {
     char expo_dump_path[600];
     int hdr_mode_applied;   // DM_HDR mode (0/1/2) the current swapchain was created for (nx_vk.c HDR state)
     PFN_vkSetHdrMetadataEXT hdr_set_metadata;
+    PFN_vkMapMemory2KHR map_memory2;
+    PFN_vkUnmapMemory2KHR unmap_memory2;
 } NxVk;
 
 typedef struct {

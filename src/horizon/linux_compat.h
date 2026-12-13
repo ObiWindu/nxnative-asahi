@@ -74,7 +74,7 @@ int nx_fd_path(int fd, char *out, size_t n);
 // with *prot as PROT_* bits and *shared set for a shared mapping, or -1.
 int nx_range_prot(uintptr_t addr, int *prot, int *shared);
 
-static inline uint64_t nx_rotl64(uint64_t x, unsigned n) { return (x << n) | (x >> (64 - n)); }
+static inline uint64_t nx_rotl64(uint64_t x, unsigned n) { n &= 63u; return n ? ((x << n) | (x >> (64u - n))) : x; }
 
 // Save transactions: recursive clone (copy-on-write per file where the
 // filesystem supports FICLONE) and the atomic directory swap used by Commit.

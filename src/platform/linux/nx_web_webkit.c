@@ -46,23 +46,27 @@ static void *g_gtk, *g_wk, *g_jsc, *g_gobj, *g_gio, *g_glib;
 static int g_web_tried, g_web_ok;
 static _Atomic int g_web_available;
 
-static int (*p_gtk_init_check)(int *, char ***);
-static GtkWindow *(*p_gtk_window_new)(int);
+static int (*p_gtk_init_check)(void);
+static GtkWindow *(*p_gtk_window_new)(void);
 static void (*p_gtk_window_set_title)(GtkWindow *, const char *);
 static void (*p_gtk_window_set_default_size)(GtkWindow *, int, int);
 static void (*p_gtk_window_set_child)(GtkWindow *, GtkWidget *);
 static void (*p_gtk_widget_show)(GtkWidget *);
 static void (*p_gtk_widget_hide)(GtkWidget *);
 static void (*p_gtk_window_destroy)(GtkWindow *);
+static unsigned long (*p_g_signal_connect_data)(void *, const char *, void *, void *, void *, int);
 static int (*p_g_main_context_iteration)(void *, int);
 static void *(*p_g_memory_input_stream_new_from_bytes)(GBytes *);
 static GBytes *(*p_g_bytes_new)(const void *, size_t);
 static void (*p_g_bytes_unref)(GBytes *);
 static void (*p_g_object_unref)(void *);
+static uint32_t (*p_g_quark_from_static_string)(const char *);
+static void *(*p_g_error_new_literal)(uint32_t, int, const char *);
+static void (*p_g_error_free)(void *);
 
 static WebKitWebView *(*p_webkit_web_view_new)(void);
 static void (*p_webkit_web_view_load_uri)(WebKitWebView *, const char *);
-static void (*p_webkit_web_view_evaluate_javascript)(WebKitWebView *, const char *, int64_t, const char *, GCancellable *, void *, void *);
+static void (*p_webkit_web_view_evaluate_javascript)(WebKitWebView *, const char *, int64_t, const char *, const char *, GCancellable *, void *, void *);
 static int (*p_webkit_web_view_can_go_back)(WebKitWebView *);
 static void (*p_webkit_web_view_go_back)(WebKitWebView *);
 static void (*p_webkit_web_view_stop_loading)(WebKitWebView *);
@@ -74,12 +78,13 @@ static void (*p_webkit_settings_set_enable_developer_extras)(void *, int);
 static void *(*p_webkit_web_view_get_settings)(WebKitWebView *);
 static void (*p_webkit_user_content_manager_add_script)(WebKitUserContentManager *, void *);
 static void *(*p_webkit_user_script_new)(const char *, int, int, const char **, const char **);
+static void (*p_webkit_user_script_unref)(void *);
 static void (*p_webkit_user_content_manager_register_script_message_handler)(WebKitUserContentManager *, const char *, const char *);
 static void *(*p_webkit_web_context_get_default)(void);
 static void (*p_webkit_web_context_register_uri_scheme)(void *, const char *, void *, void *, void *);
 static const char *(*p_webkit_uri_scheme_request_get_path)(WebKitURISchemeRequest *);
 static const char *(*p_webkit_uri_scheme_request_get_uri)(WebKitURISchemeRequest *);
-static void (*p_webkit_uri_scheme_request_finish_error)(WebKitURISchemeRequest *, int, const char *);
+static void (*p_webkit_uri_scheme_request_finish_error)(WebKitURISchemeRequest *, void *);
 static WebKitURISchemeResponse *(*p_webkit_uri_scheme_response_new)(GInputStream *, int64_t);
 static void (*p_webkit_uri_scheme_response_set_content_type)(WebKitURISchemeResponse *, const char *);
 static void (*p_webkit_uri_scheme_response_set_status)(WebKitURISchemeResponse *, uint32_t, const char *);
@@ -125,8 +130,12 @@ static int web_libs_load(void) {
     LOAD(g_gtk, gtk_widget_hide);
     LOAD(g_gtk, gtk_window_destroy);
     LOAD(g_gobj, g_object_unref);
+    LOAD(g_gobj, g_signal_connect_data);
     LOAD(g_glib, g_main_context_iteration);
     LOAD(g_glib, g_free);
+    LOAD(g_glib, g_quark_from_static_string);
+    LOAD(g_glib, g_error_new_literal);
+    LOAD(g_glib, g_error_free);
     LOAD(g_gio, g_memory_input_stream_new_from_bytes);
     LOAD(g_gio, g_bytes_new);
     LOAD(g_gio, g_bytes_unref);
@@ -143,6 +152,7 @@ static int web_libs_load(void) {
     LOAD(g_wk, webkit_settings_set_enable_developer_extras);
     LOAD(g_wk, webkit_user_content_manager_add_script);
     LOAD(g_wk, webkit_user_script_new);
+    *(void **)(&p_webkit_user_script_unref) = dlsym(g_wk, "webkit_user_script_unref");
     LOAD(g_wk, webkit_web_context_get_default);
     LOAD(g_wk, webkit_web_context_register_uri_scheme);
     LOAD(g_wk, webkit_uri_scheme_request_get_path);
@@ -169,8 +179,7 @@ int nx_web_prepare(void) {
     if (g_web_tried) return g_web_ok ? 0 : -1;
     g_web_tried = 1;
     if (web_libs_load() != 0) { NX_LOGW("web applet: WebKitGTK/GTK libraries not loaded"); return -1; }
-    int argc = 0;
-    if (!p_gtk_init_check(&argc, NULL)) { NX_LOGW("web applet: GTK cannot open a display"); return -1; }
+    if (!p_gtk_init_check()) { NX_LOGW("web applet: GTK cannot open a display"); return -1; }
     g_web_ok = 1;
     atomic_store(&g_web_available, 1);
     return 0;
@@ -305,9 +314,11 @@ static void scheme_cb(WebKitURISchemeRequest *req, void *user_data) {
     }
     if (!data) {
         NX_LOGW("[RED] web: the page asked for %s, which its document does not have", uri);
-        if (uri && g_doc_uri[0] && !strcmp(uri, g_doc_uri))
-            p_webkit_uri_scheme_request_finish_error(req, 4 /* G_IO_ERROR_NOT_FOUND */, "document not found");
-        else scheme_finish_empty(req, 404);
+        if (uri && g_doc_uri[0] && !strcmp(uri, g_doc_uri)) {
+            void *err = p_g_error_new_literal(p_g_quark_from_static_string("g-io-error-quark"), 1 /* G_IO_ERROR_NOT_FOUND */, "document not found");
+            p_webkit_uri_scheme_request_finish_error(req, err);
+            p_g_error_free(err);
+        } else scheme_finish_empty(req, 404);
         return;
     }
     GBytes *bytes = p_g_bytes_new(data, len);
@@ -358,8 +369,8 @@ static int json_str_field(const char *js, const char *key, char *out, size_t n) 
                 for (int i = 1; i <= 4; i++) { char c = p[i]; v = v * 16 + (c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c - 'A' + 10); }
                 p += 4;
                 if (v < 0x80) out[k++] = (char)v;
-                else if (v < 0x800) { out[k++] = (char)(0xc0 | (v >> 6)); out[k++] = (char)(0x80 | (v & 0x3f)); }
-                else { out[k++] = (char)(0xe0 | (v >> 12)); out[k++] = (char)(0x80 | ((v >> 6) & 0x3f)); out[k++] = (char)(0x80 | (v & 0x3f)); }
+                else if (v < 0x800) { if (k + 2 >= n) break; out[k++] = (char)(0xc0 | (v >> 6)); out[k++] = (char)(0x80 | (v & 0x3f)); }
+                else { if (k + 3 >= n) break; out[k++] = (char)(0xe0 | (v >> 12)); out[k++] = (char)(0x80 | ((v >> 6) & 0x3f)); out[k++] = (char)(0x80 | (v & 0x3f)); }
             } else out[k++] = *p;
             p++;
         } else out[k++] = *p++;
@@ -422,11 +433,11 @@ void nx_web_deliver(const char *m) {
         else js[n++] = (char)c;
     }
     snprintf(js + n, cap - (size_t)n, "\")");
-    p_webkit_web_view_evaluate_javascript(g_view, js, -1, NULL, NULL, NULL, NULL);
+    p_webkit_web_view_evaluate_javascript(g_view, js, -1, NULL, NULL, NULL, NULL, NULL);
     free(js);
 }
 static void web_eval(const char *js) {
-    if (g_view) p_webkit_web_view_evaluate_javascript(g_view, js, -1, NULL, NULL, NULL, NULL);
+    if (g_view) p_webkit_web_view_evaluate_javascript(g_view, js, -1, NULL, NULL, NULL, NULL, NULL);
 }
 static void web_send_now(const char *m) {
     if (g_loaded) nx_web_deliver(m);
@@ -466,6 +477,14 @@ static void web_close_now(void) {
     if (g_view) { p_webkit_web_view_stop_loading(g_view); g_view = NULL; }
     if (g_win) { p_gtk_window_destroy(g_win); g_win = NULL; }
 }
+static int g_scheme_registered;
+static int on_win_close_request(GtkWindow *win, void *ud) {
+    (void)win; (void)ud;
+    g_view = NULL;
+    g_win = NULL;
+    web_end(1, NULL);
+    return 0;   // allow GTK to destroy the window
+}
 static void web_open_now(web_req *r) {
     web_close_now();
     g_closed = 0;
@@ -479,8 +498,11 @@ static void web_open_now(web_req *r) {
         const char *slash = strchr(r->path, '/');
         if (slash && slash != r->path) snprintf(g_top, sizeof g_top, "%.*s", (int)(slash - r->path), r->path);
     }
-    void *ctx = p_webkit_web_context_get_default();
-    p_webkit_web_context_register_uri_scheme(ctx, "dmweb", (void *)scheme_cb, NULL, NULL);
+    if (!g_scheme_registered) {
+        void *ctx = p_webkit_web_context_get_default();
+        p_webkit_web_context_register_uri_scheme(ctx, "dmweb", (void *)scheme_cb, NULL, NULL);
+        g_scheme_registered = 1;
+    }
     g_view = p_webkit_web_view_new();
     if (!g_view) return;
     void *settings = p_webkit_web_view_get_settings(g_view);
@@ -498,12 +520,15 @@ static void web_open_now(web_req *r) {
         if (script) {
             snprintf(script, slen, "%s%s", cfg, k_web_shim);
             void *user_script = p_webkit_user_script_new(script, 0 /* AT_DOCUMENT_START */, 0 /* INJECT_FRAMES_ALL */, NULL, NULL);
-            if (user_script)
-                p_webkit_user_content_manager_add_script(ucm, user_script);   // the manager takes ownership (6.0)
+            if (user_script) {
+                p_webkit_user_content_manager_add_script(ucm, user_script);
+                if (p_webkit_user_script_unref) p_webkit_user_script_unref(user_script);
+            }
             free(script);
         }
     }
-    g_win = p_gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    g_win = p_gtk_window_new();
+    p_g_signal_connect_data(g_win, "close-request", (void *)on_win_close_request, NULL, NULL, 0);
     p_gtk_window_set_title(g_win, "nxnative — web applet");
     p_gtk_window_set_default_size(g_win, 1280, 720);
     p_gtk_window_set_child(g_win, (GtkWidget *)g_view);
@@ -550,12 +575,14 @@ int front_web_open(const char *dir, const char *path, const char *callback, int 
     return 0;
 }
 void front_web_show(void) {
+    if (!nx_web_available()) return;
     web_req *r = calloc(1, sizeof *r);
     if (!r) return;
     r->op = WEB_OP_SHOW;
     web_enqueue(r);
 }
 void front_web_send(const char *msg, size_t n) {
+    if (!nx_web_available()) return;
     web_req *r = calloc(1, sizeof *r);
     if (!r) return;
     r->op = WEB_OP_SEND;
@@ -566,6 +593,7 @@ void front_web_send(const char *msg, size_t n) {
     web_enqueue(r);
 }
 void front_web_close(void) {
+    if (!nx_web_available()) return;
     web_req *r = calloc(1, sizeof *r);
     if (!r) return;
     r->op = WEB_OP_CLOSE;

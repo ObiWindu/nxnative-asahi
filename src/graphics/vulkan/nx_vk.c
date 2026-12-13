@@ -266,8 +266,25 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     }
     vk->caps.buffer_device_address = want_bda;
     vk->caps.maintenance9 = VK_FALSE;   // queried support is logged below; see the enable site
-    NX_LOGI("buffer device address: %d (extension path: %d), maintenance9: %d",
-            (int)want_bda, (int)bda_ext, (int)want_m9);
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT,
+    };
+    VkPhysicalDeviceMapMemoryPlacedPropertiesEXT placed_prop = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT,
+    };
+    if (has_device_ext(vk->physical, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+        has_device_ext(vk->physical, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 pf2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &placed_feat};
+        vkGetPhysicalDeviceFeatures2(vk->physical, &pf2);
+        VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &placed_prop};
+        vkGetPhysicalDeviceProperties2(vk->physical, &pp2);
+        vk->caps.map_memory_placed = placed_feat.memoryMapPlaced;
+        vk->caps.map_memory_unmap_reserve = placed_feat.memoryUnmapReserve;
+        vk->caps.min_placed_alignment = placed_prop.minPlacedMemoryMapAlignment;
+    }
+    NX_LOGI("buffer device address: %d (extension path: %d), maintenance9: %d, map_memory_placed: %d (unmap_reserve: %d, align: %llu)",
+            (int)want_bda, (int)bda_ext, (int)want_m9, (int)vk->caps.map_memory_placed,
+            (int)vk->caps.map_memory_unmap_reserve, (unsigned long long)vk->caps.min_placed_alignment);
     vkGetPhysicalDeviceMemoryProperties(vk->physical, &vk->caps.memory);
     vk->caps.api_version = vk->caps.props.apiVersion;
     vk->caps.driver_version = vk->caps.props.driverVersion;
@@ -307,7 +324,7 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     vk->present_family = (uint32_t)qf;
 
     uint32_t next_ext = 0;
-    const char *dexts[24];
+    const char *dexts[32];
     static const char *const wanted[] = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
@@ -329,6 +346,8 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
         VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME,
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
         VK_EXT_HDR_METADATA_EXTENSION_NAME,
+        VK_KHR_MAP_MEMORY_2_EXTENSION_NAME,
+        VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME,
     };
     for (size_t i = 0; i < sizeof wanted / sizeof *wanted && next_ext < sizeof dexts / sizeof *dexts - 1; i++) {
         if (i == 0 && !cfg->enable_swapchain && !vk->surface) continue;
@@ -436,6 +455,15 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     // array-compatible images, and this host's whole-image barriers for them
     // do not satisfy its per-level model. Unbound vertex inputs are declared
     // against a zero buffer in the NVN replay instead (nvn_vk_draw.inc).
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed_enable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT,
+        .memoryMapPlaced = vk->caps.map_memory_placed,
+        .memoryUnmapReserve = vk->caps.map_memory_unmap_reserve,
+    };
+    if (vk->caps.map_memory_placed) {
+        placed_enable.pNext = (void *)dci.pNext;
+        dci.pNext = &placed_enable;
+    }
     if (vk->swap_maintenance) {
         maintenance.pNext = (void *)dci.pNext;
         dci.pNext = &maintenance;
@@ -448,6 +476,16 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     }
     vkGetDeviceQueue(vk->device, vk->queue_family, 0, &vk->queue);
     vk->hdr_set_metadata = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(vk->device, "vkSetHdrMetadataEXT");
+    if (vk->caps.map_memory_placed) {
+        vk->map_memory2 = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(vk->device, "vkMapMemory2KHR");
+        if (!vk->map_memory2) vk->map_memory2 = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(vk->device, "vkMapMemory2");
+        vk->unmap_memory2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(vk->device, "vkUnmapMemory2KHR");
+        if (!vk->unmap_memory2) vk->unmap_memory2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(vk->device, "vkUnmapMemory2");
+        if (!vk->map_memory2 || !vk->unmap_memory2) {
+            vk->caps.map_memory_placed = VK_FALSE;
+            vk->caps.map_memory_unmap_reserve = VK_FALSE;
+        }
+    }
 
     VkCommandPoolCreateInfo pci = {0};
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -646,7 +684,11 @@ int nx_vk_create_buffer(NxVk *vk, VkDeviceSize size, VkBufferUsageFlags usage, V
         *mem = VK_NULL_HANDLE; *buf = VK_NULL_HANDLE; return -1;
     }
     if (mapped && (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
-        if (vkMapMemory(vk->device, *mem, 0, VK_WHOLE_SIZE, 0, mapped) != VK_SUCCESS) { *mapped = NULL; return -1; }
+        if (vkMapMemory(vk->device, *mem, 0, VK_WHOLE_SIZE, 0, mapped) != VK_SUCCESS) {
+            vkFreeMemory(vk->device, *mem, NULL); vkDestroyBuffer(vk->device, *buf, NULL);
+            *mem = VK_NULL_HANDLE; *buf = VK_NULL_HANDLE; *mapped = NULL;
+            return -1;
+        }
     }
     return 0;
 }
@@ -730,11 +772,11 @@ VkCommandBuffer nx_vk_oneshot_begin(NxVk *vk) {
 }
 
 int nx_vk_oneshot_end(NxVk *vk, VkCommandBuffer cb) {
-    if (vkEndCommandBuffer(cb) != VK_SUCCESS) return -1;
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) { vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cb); return -1; }
     VkFenceCreateInfo fi = {0};
     fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence = VK_NULL_HANDLE;
-    if (vkCreateFence(vk->device, &fi, NULL, &fence) != VK_SUCCESS) return -1;
+    if (vkCreateFence(vk->device, &fi, NULL, &fence) != VK_SUCCESS) { vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cb); return -1; }
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
@@ -1300,8 +1342,9 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
     if (sh > height - sy) sh = height - sy;
     float scale_x = (float)vk->swap_extent.width / (float)sw, scale_y = (float)vk->swap_extent.height / (float)sh;
     float scale = scale_x < scale_y ? scale_x : scale_y;
-    if (nx_env_bool("NX_VK_STRETCH", 0)) { scale_x = (float)vk->swap_extent.width / sw; scale_y = (float)vk->swap_extent.height / sh; }
-    int32_t dw = (int32_t)(sw * scale + 0.5f), dh = (int32_t)(sh * scale + 0.5f);
+    int stretch = nx_env_bool("NX_VK_STRETCH", 0);
+    int32_t dw = stretch ? (int32_t)vk->swap_extent.width : (int32_t)(sw * scale + 0.5f);
+    int32_t dh = stretch ? (int32_t)vk->swap_extent.height : (int32_t)(sh * scale + 0.5f);
     if (dw > (int32_t)vk->swap_extent.width) dw = (int32_t)vk->swap_extent.width;
     if (dh > (int32_t)vk->swap_extent.height) dh = (int32_t)vk->swap_extent.height;
     int32_t dx = ((int32_t)vk->swap_extent.width - dw) / 2, dy = ((int32_t)vk->swap_extent.height - dh) / 2;
@@ -1415,6 +1458,17 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
     db.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     db.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &db);
+    if (dx > 0 || dy > 0 || dw < (int32_t)vk->swap_extent.width || dh < (int32_t)vk->swap_extent.height) {
+        VkClearColorValue black = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        VkImageSubresourceRange clr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, vk->swap_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &clr);
+        VkImageMemoryBarrier cb2 = db;
+        cb2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        cb2.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        cb2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        cb2.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &cb2);
+    }
     VkImageBlit region = {0};
     region.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.srcOffsets[0] = (VkOffset3D){(int32_t)sx, (int32_t)sy, 0};

@@ -952,15 +952,17 @@ VKAPI_ATTR VkResult VKAPI_CALL h_vkQueuePresentKHR(VkQueue q, const VkPresentInf
 // ---------------------------------------------------------------------------
 // Debug report (the guest may call it without checking)
 // ---------------------------------------------------------------------------
+#define NX_FAKE_DBG_CB_BASE 0xD00DB00000000000ULL
+#define NX_FAKE_DBG_CB_MASK 0xFFFFF00000000000ULL
 VKAPI_ATTR VkResult VKAPI_CALL h_vkCreateDebugReportCallbackEXT(VkInstance instance, const VkDebugReportCallbackCreateInfoEXT *ci, const VkAllocationCallbacks *alloc, VkDebugReportCallbackEXT *out) {
     PFN_vkCreateDebugReportCallbackEXT fn = (PFN_vkCreateDebugReportCallbackEXT)real_instance("vkCreateDebugReportCallbackEXT");
     if (fn) return fn(instance, ci, alloc, out);
     static uint64_t next;
-    *out = (VkDebugReportCallbackEXT)(uintptr_t)(0x1000 + ++next);
+    *out = (VkDebugReportCallbackEXT)(uintptr_t)(NX_FAKE_DBG_CB_BASE | __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED));
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL h_vkDestroyDebugReportCallbackEXT(VkInstance instance, VkDebugReportCallbackEXT cb, const VkAllocationCallbacks *alloc) {
-    if ((uintptr_t)cb >= 0x1000) return;
+    if (((uint64_t)(uintptr_t)cb & NX_FAKE_DBG_CB_MASK) == NX_FAKE_DBG_CB_BASE) return;
     PFN_vkDestroyDebugReportCallbackEXT fn = (PFN_vkDestroyDebugReportCallbackEXT)real_instance("vkDestroyDebugReportCallbackEXT");
     if (fn) fn(instance, cb, alloc);
 }
@@ -1080,5 +1082,18 @@ VKAPI_ATTR VkResult VKAPI_CALL h_vkGetPipelineCacheData(VkDevice d, VkPipelineCa
 }
 VKAPI_ATTR VkResult VKAPI_CALL h_vkMergePipelineCaches(VkDevice d, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src) {
     PFN_vkMergePipelineCaches fn = REAL_D(vkMergePipelineCaches);
-    return fn ? fn(d, dst, n, src) : VK_ERROR_INITIALIZATION_FAILED;
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!n || !src) return VK_SUCCESS;
+    // h_vkCreatePipelineCache returns the shared g_pipeline_cache to all callers;
+    // Vulkan forbids dst appearing in src[], so filter out self-merges.
+    VkPipelineCache filtered[64];
+    VkPipelineCache *arr = n <= 64 ? filtered : malloc(n * sizeof *arr);
+    if (!arr) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (src[i] && src[i] != dst) arr[m++] = src[i];
+    }
+    VkResult r = m ? fn(d, dst, m, arr) : VK_SUCCESS;
+    if (arr != filtered) free(arr);
+    return r;
 }

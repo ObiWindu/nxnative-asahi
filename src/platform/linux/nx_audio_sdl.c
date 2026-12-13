@@ -101,7 +101,7 @@ static void *silent_thread(void *arg) {
         nanosleep(&ts, NULL);
         pthread_mutex_lock(&o->mu);
         o->playing = 0;
-        o->rel[o->nrel++] = b;
+        if (o->nrel < 64) o->rel[o->nrel++] = b;
         o->played += bytes;
         pthread_cond_broadcast(&o->cv);
         pthread_mutex_unlock(&o->mu);

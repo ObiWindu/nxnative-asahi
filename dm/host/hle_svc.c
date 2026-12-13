@@ -1413,8 +1413,14 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
         int rc = 0;
-        if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
-        else if (size < g_heap_cur) (void)guest_release((uintptr_t)g_heap + size, (uintptr_t)g_heap + g_heap_cur, 0);
+        extern int nvn_guest_heap_resize(void *base, size_t prev_size, size_t new_size) __attribute__((weak));
+        int placed_handled = 0;
+        if (!g_gf_n && nvn_guest_heap_resize && size != g_heap_cur)
+            placed_handled = (nvn_guest_heap_resize(g_heap, g_heap_cur, size) == 0);
+        if (!placed_handled) {
+            if (size > g_heap_cur) rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE);
+            else if (size < g_heap_cur) (void)guest_release((uintptr_t)g_heap + size, (uintptr_t)g_heap + g_heap_cur, 0);
+        }
         if (rc) die("SetHeapSize mprotect failed: req=%#zx errno=%d", size, errno);
         // With the guest in files a heap given back kept its old bytes (guest_release): one that grows back over them reads 0 there, as the fresh mapping reads without the files
         if (size > g_heap_cur && g_heap_seen > g_heap_cur && g_gf_n) guest_zero(g_heap + g_heap_cur, (size < g_heap_seen ? size : g_heap_seen) - g_heap_cur);

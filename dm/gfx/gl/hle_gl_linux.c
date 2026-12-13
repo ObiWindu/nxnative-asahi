@@ -22,8 +22,9 @@ typedef unsigned EGLenum;
 enum { EGL_TRUE = 1, EGL_FALSE = 0, EGL_SUCCESS = 0x3000, EGL_DEFAULT_DISPLAY = 0, EGL_NO_DISPLAY = 0, EGL_NO_CONTEXT = 0, EGL_NO_SURFACE = 0 };
 enum { EGL_PLATFORM_WAYLAND_KHR = 0x31D8, EGL_PLATFORM_X11_KHR = 0x31D5 };
 
-static void *g_egl_lib, *g_gl_lib;
+static void *g_egl_lib, *g_gl_lib, *g_wl_egl_lib;
 static pthread_once_t g_gl_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_gl_mu = PTHREAD_MUTEX_INITIALIZER;
 static EGLDisplay (*p_eglGetDisplay)(void *);
 static EGLBoolean (*p_eglInitialize)(EGLDisplay, EGLint *, EGLint *);
 static EGLBoolean (*p_eglTerminate)(EGLDisplay);
@@ -53,8 +54,12 @@ static EGLBoolean (*p_eglReleaseThread)(void);
 static void *(*p_eglGetProcAddress)(const char *);
 static EGLDisplay (*p_eglGetPlatformDisplay)(EGLenum, void *, const EGLint *);
 static EGLSurface (*p_eglCreatePlatformWindowSurface)(EGLDisplay, EGLConfig, void *, const EGLint *);
-static void *(*p_SDL_GetWindowProperties)(void *);
-static void *(*p_SDL_GetPointerProperty)(void *, const char *, void *);
+static uint32_t (*p_SDL_GetWindowProperties)(void *);
+static void *(*p_SDL_GetPointerProperty)(uint32_t, const char *, void *);
+static int64_t (*p_SDL_GetNumberProperty)(uint32_t, const char *, int64_t);
+static void *(*p_wl_egl_window_create)(void *, int, int);
+static void (*p_wl_egl_window_destroy)(void *);
+static void (*p_wl_egl_window_resize)(void *, int, int, int, int);
 
 static void gl_libs_load(void) {
     g_egl_lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -76,7 +81,18 @@ static void gl_libs_load(void) {
     L(g_egl_lib, eglReleaseThread); L(g_egl_lib, eglGetProcAddress);
     *(void **)&p_eglGetPlatformDisplay = dlsym(g_egl_lib, "eglGetPlatformDisplay");
     *(void **)&p_eglCreatePlatformWindowSurface = dlsym(g_egl_lib, "eglCreatePlatformWindowSurface");
-    if (sdl) { L(sdl, SDL_GetWindowProperties); L(sdl, SDL_GetPointerProperty); }
+    if (sdl) {
+        L(sdl, SDL_GetWindowProperties);
+        L(sdl, SDL_GetPointerProperty);
+        L(sdl, SDL_GetNumberProperty);
+    }
+    g_wl_egl_lib = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!g_wl_egl_lib) g_wl_egl_lib = dlopen("libwayland-egl.so", RTLD_NOW | RTLD_LOCAL);
+    if (g_wl_egl_lib) {
+        L(g_wl_egl_lib, wl_egl_window_create);
+        L(g_wl_egl_lib, wl_egl_window_destroy);
+        L(g_wl_egl_lib, wl_egl_window_resize);
+    }
 #undef L
 }
 static int gl_ready(void) {
@@ -87,30 +103,47 @@ static int gl_ready(void) {
 // The host display for the front end's window: the Wayland or X11 EGL platform display of the SDL window
 // when it has one (so window surfaces land on the same connection SDL uses), else the default display.
 static EGLDisplay g_host_display;
-static void *g_native_window;   // wl_surface* or X11 Window for eglCreateWindowSurface
-static EGLDisplay host_display(void) {
+static void *g_native_window;   // wl_egl_window* or (void *)(uintptr_t)X11 Window for eglCreateWindowSurface
+static void *g_wl_egl_window;   // owned wl_egl_window* when on Wayland
+static int g_wl_w, g_wl_h;
+static EGLDisplay host_display_locked(void) {
     if (g_host_display) return g_host_display;
     if (!gl_ready()) return NULL;
-    void *win = nx_window_native_handle(nx_front_window());
+    NxWindow *fw = nx_front_window();
+    void *win = nx_window_native_handle(fw);
     if (win && p_SDL_GetWindowProperties && p_SDL_GetPointerProperty) {
-        void *props = p_SDL_GetWindowProperties(win);
+        uint32_t props = p_SDL_GetWindowProperties(win);
         void *surface = props ? p_SDL_GetPointerProperty(props, "SDL.window.wayland.surface", NULL) : NULL;
         void *wldisplay = props ? p_SDL_GetPointerProperty(props, "SDL.window.wayland.display", NULL) : NULL;
-        if (surface && wldisplay && p_eglGetPlatformDisplay) {
+        if (surface && wldisplay && p_eglGetPlatformDisplay && p_wl_egl_window_create) {
             g_host_display = p_eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wldisplay, NULL);
-            g_native_window = surface;
-            if (g_host_display) return g_host_display;
+            if (g_host_display) {
+                int w = 1280, h = 720;
+                nx_window_size(fw, &w, &h);
+                if (w <= 0) w = 1280;
+                if (h <= 0) h = 720;
+                g_wl_egl_window = p_wl_egl_window_create(surface, w, h);
+                g_wl_w = w; g_wl_h = h;
+                g_native_window = g_wl_egl_window;
+                return g_host_display;
+            }
         }
-        void *xwin = props ? p_SDL_GetPointerProperty(props, "SDL.window.x11.window", NULL) : NULL;
+        int64_t xwin = (props && p_SDL_GetNumberProperty) ? p_SDL_GetNumberProperty(props, "SDL.window.x11.window", 0) : 0;
         void *xdisplay = props ? p_SDL_GetPointerProperty(props, "SDL.window.x11.display", NULL) : NULL;
         if (xwin && xdisplay && p_eglGetPlatformDisplay) {
             g_host_display = p_eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, xdisplay, NULL);
-            g_native_window = xwin;
+            g_native_window = (void *)(uintptr_t)xwin;
             if (g_host_display) return g_host_display;
         }
     }
     g_host_display = p_eglGetDisplay((void *)(uintptr_t)EGL_DEFAULT_DISPLAY);
     return g_host_display;
+}
+static EGLDisplay host_display(void) {
+    pthread_mutex_lock(&g_gl_mu);
+    EGLDisplay d = host_display_locked();
+    pthread_mutex_unlock(&g_gl_mu);
+    return d;
 }
 static EGLDisplay HD(void) { return host_display(); }
 
@@ -118,25 +151,32 @@ static EGLDisplay HD(void) { return host_display(); }
 static struct { uintptr_t guest; EGLSurface surface; } g_surfaces[16];
 static int g_nsurface;
 static EGLSurface window_surface(EGLConfig cfg, void *guest_native, const EGLint *attribs) {
-    for (int i = 0; i < g_nsurface; i++) if (g_surfaces[i].guest == (uintptr_t)guest_native) return g_surfaces[i].surface;
-    void *native = g_native_window;
-    if (!native) {   // window not probed yet (no display made): force the probe
-        host_display();
-        native = g_native_window;
+    pthread_mutex_lock(&g_gl_mu);
+    for (int i = 0; i < g_nsurface; i++) {
+        if (g_surfaces[i].guest == (uintptr_t)guest_native) {
+            EGLSurface s = g_surfaces[i].surface;
+            pthread_mutex_unlock(&g_gl_mu);
+            return s;
+        }
     }
-    EGLSurface s = p_eglCreateWindowSurface(HD(), cfg, native, attribs);
+    EGLDisplay d = host_display_locked();
+    void *native = g_native_window;
+    EGLSurface s = (d && native) ? p_eglCreateWindowSurface(d, cfg, native, attribs) : NULL;
     if (s && g_nsurface < 16) {
         g_surfaces[g_nsurface].guest = (uintptr_t)guest_native;
         g_surfaces[g_nsurface].surface = s;
         g_nsurface++;
     }
+    pthread_mutex_unlock(&g_gl_mu);
     return s;
 }
 static void window_surface_forget(EGLSurface s) {
+    pthread_mutex_lock(&g_gl_mu);
     for (int i = 0; i < g_nsurface; i++) if (g_surfaces[i].surface == s) {
         g_surfaces[i] = g_surfaces[--g_nsurface];
-        return;
+        break;
     }
+    pthread_mutex_unlock(&g_gl_mu);
 }
 
 HLE("eglGetDisplay", void *, h_eglGetDisplay, void *native) {
@@ -146,7 +186,22 @@ HLE("eglGetDisplay", void *, h_eglGetDisplay, void *native) {
     return d;
 }
 HLE("eglInitialize", int, h_eglInitialize, void *d, int *major, int *minor) { (void)d; return gl_ready() ? p_eglInitialize(HD(), major, minor) : EGL_FALSE; }
-HLE("eglTerminate", int, h_eglTerminate, void *d) { (void)d; return gl_ready() ? p_eglTerminate(HD()) : EGL_FALSE; }
+HLE("eglTerminate", int, h_eglTerminate, void *d) {
+    (void)d;
+    if (!gl_ready()) return EGL_FALSE;
+    pthread_mutex_lock(&g_gl_mu);
+    EGLDisplay hd = g_host_display;
+    EGLBoolean ok = hd ? p_eglTerminate(hd) : EGL_TRUE;
+    g_nsurface = 0;
+    g_host_display = NULL;
+    g_native_window = NULL;
+    if (g_wl_egl_window && p_wl_egl_window_destroy) {
+        p_wl_egl_window_destroy(g_wl_egl_window);
+        g_wl_egl_window = NULL;
+    }
+    pthread_mutex_unlock(&g_gl_mu);
+    return ok;
+}
 HLE("eglQueryString", const char *, h_eglQueryString, void *d, int name) { (void)d; return gl_ready() ? p_eglQueryString(HD(), name) : NULL; }
 HLE("eglGetConfigs", int, h_eglGetConfigs, void *d, void *cfg, int n, int *num) { (void)d; return gl_ready() ? p_eglGetConfigs(HD(), cfg, n, num) : EGL_FALSE; }
 HLE("eglChooseConfig", int, h_eglChooseConfig, void *d, const int *attr, void *cfg, int n, int *num) { (void)d; return gl_ready() ? p_eglChooseConfig(HD(), attr, cfg, n, num) : EGL_FALSE; }
@@ -171,7 +226,16 @@ HLE("eglDestroySurface", int, h_eglDestroySurface, void *d, void *surface) {
 }
 HLE("eglSwapBuffers", int, h_eglSwapBuffers, void *d, void *surface) {
     (void)d;
-    if (!gl_ready() || !p_eglSwapBuffers(HD(), surface)) return EGL_FALSE;
+    if (!gl_ready()) return EGL_FALSE;
+    if (g_wl_egl_window && p_wl_egl_window_resize) {
+        int w = 0, h = 0;
+        nx_window_size(nx_front_window(), &w, &h);
+        if (w > 0 && h > 0 && (w != g_wl_w || h != g_wl_h)) {
+            p_wl_egl_window_resize(g_wl_egl_window, w, h, 0, 0);
+            g_wl_w = w; g_wl_h = h;
+        }
+    }
+    if (!p_eglSwapBuffers(HD(), surface)) return EGL_FALSE;
     dm_guest_frame_tick();
     return EGL_TRUE;
 }
@@ -213,13 +277,14 @@ void *gl_fwd_resolve(const char *name) {
     const char *host = gl_host_name(name);
     void *fn = g_gl_lib ? dlsym(g_gl_lib, host) : NULL;
     if (!fn && g_egl_lib) fn = dlsym(g_egl_lib, host);
+    if (!fn && p_eglGetProcAddress) fn = p_eglGetProcAddress(host);
     return fn;
 }
 HLE("eglGetProcAddress", void *, h_eglGetProcAddress, const char *name) {
     if (!name) return NULL;
-    void *fn = gl_fwd_resolve(name);
-    if (!fn && !strncmp(name, "egl", 3)) {
-        // our own EGL forwards are the entry points a guest loader may also ask for by name
+    if (!strncmp(name, "egl", 3)) {
+        // Intercept EGL entry points BEFORE falling through to libEGL so guest loaders
+        // that resolve EGL dynamically still go through our HLE wrappers.
         static const struct { const char *name; void *fn; } egl_fwd[] = {
             { "eglGetDisplay", (void *)h_eglGetDisplay }, { "eglInitialize", (void *)h_eglInitialize },
             { "eglTerminate", (void *)h_eglTerminate }, { "eglQueryString", (void *)h_eglQueryString },
@@ -234,12 +299,14 @@ HLE("eglGetProcAddress", void *, h_eglGetProcAddress, const char *name) {
             { "eglQueryContext", (void *)h_eglQueryContext }, { "eglBindAPI", (void *)h_eglBindAPI },
             { "eglQueryAPI", (void *)h_eglQueryAPI }, { "eglWaitGL", (void *)h_eglWaitGL },
             { "eglWaitNative", (void *)h_eglWaitNative }, { "eglReleaseThread", (void *)h_eglReleaseThread },
+            { "eglGetPlatformDisplay", (void *)h_eglGetPlatformDisplay },
+            { "eglCreatePlatformWindowSurface", (void *)h_eglCreatePlatformWindowSurface },
             { "eglGetProcAddress", (void *)h_eglGetProcAddress },
         };
         for (size_t i = 0; i < sizeof egl_fwd / sizeof egl_fwd[0]; i++)
             if (!strcmp(name, egl_fwd[i].name)) return egl_fwd[i].fn;
     }
-    return fn;
+    return gl_fwd_resolve(name);
 }
 
 // Direct GL imports: register-only thunks to the host entry points (see the file header).

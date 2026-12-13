@@ -55,6 +55,8 @@ void front_run(void (*guest)(void)) {
     pthread_t th;
     if (pthread_create(&th, NULL, guest_thread, (void *)guest) != 0) {
         NX_LOGE("frontend: cannot start the guest thread; running it on the main thread");
+        g_window = NULL;
+        if (!gl_title) nx_vkapi_set_window(NULL);
         nx_window_destroy(g_run_window); g_run_window = NULL;
         guest();
         return;
@@ -113,7 +115,7 @@ int front_ctrl_support(int min, int max) {
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
     if (!g_run_window) return FRONT_USER_CANCEL;   // no window: cancel, never infer a user (front.h)
     int r = nx_window_user_select(g_run_window, users, count, allow_create, allow_skip);
-    return r < 0 ? FRONT_USER_CANCEL : r;
+    return r < FRONT_USER_SKIP ? FRONT_USER_CANCEL : r;
 }
 void front_save_failed(int err) { NX_LOGE("save write failed: errno %d", err); }
 void front_gpu_lost(void) { NX_LOGE("GPU lost; the graphics device stopped responding"); }

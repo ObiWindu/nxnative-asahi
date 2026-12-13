@@ -571,10 +571,25 @@ static int parse_inputs_tsv(const char *dir, char *game_id, size_t game_sz, char
     return inputs[0] != 0;
 }
 
-static int cb_ext_header_matches(const char *line, size_t len, const char *inputs_hex) {
+static int cb_ext_header_matches(const char *line, size_t len, const char *dir, const char *inputs_hex) {
     char chain_tok[64];
     int cl = snprintf(chain_tok, sizeof chain_tok, "# chain b-%s ", DMSH_CHAIN);
-    if (cl <= 0 || len < (size_t)cl || strncmp(line, chain_tok, (size_t)cl) != 0) return 0;
+    int chain_ok = (cl > 0 && len >= (size_t)cl && strncmp(line, chain_tok, (size_t)cl) == 0);
+    // Also accept a cb_extent.tsv whose chain matches the explicitly loaded cache's
+    // own b-<hex> basename (e.g. NX_NVN_SHADER_CACHE=.../b-<hex>.img) when inputs match.
+    if (!chain_ok && dir && *dir && inputs_hex && inputs_hex[0]) {
+        const char *base = strrchr(dir, '/');
+        base = base ? base + 1 : dir;
+        if (strncmp(base, "b-", 2) == 0) {
+            size_t blen = strlen(base);
+            if (blen > 4 && strcmp(base + blen - 4, ".img") == 0) blen -= 4;
+            if (blen > 2 && blen < 48) {
+                cl = snprintf(chain_tok, sizeof chain_tok, "# chain %.*s ", (int)blen, base);
+                chain_ok = (cl > 0 && len >= (size_t)cl && strncmp(line, chain_tok, (size_t)cl) == 0);
+            }
+        }
+    }
+    if (!chain_ok) return 0;
     if (!inputs_hex[0]) return 1;
     char in_tok[96];
     int il = snprintf(in_tok, sizeof in_tok, "inputs %s", inputs_hex);
@@ -638,7 +653,7 @@ static void cb_ext_load(const char *dir) {
     const char *p = (const char *)blob, *end = p + n;
     const char *nl = memchr(p, '\n', n);
     size_t hlen = nl ? (size_t)(nl - p) : n;
-    if (!cb_ext_header_matches(p, hlen, inputs_hex)) {
+    if (!cb_ext_header_matches(p, hlen, dir, inputs_hex)) {
         free(blob);
         return;
     }

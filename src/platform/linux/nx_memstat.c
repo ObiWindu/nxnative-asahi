@@ -44,7 +44,7 @@ static void memstat_write(FILE *f) {
                 while (plen && (path[plen - 1] == '\n' || path[plen - 1] == ' ')) path[--plen] = 0;
                 if (strstr(line, "[stack")) c = MC_STACK;
                 else if (path && exe[0] && !strcmp(path, exe)) c = MC_CODE;
-                else if (path && plen > 3 && !strcmp(path + plen - 3, ".so")) c = MC_CODE;
+                else if (path && ((plen > 3 && !strcmp(path + plen - 3, ".so")) || strstr(path, ".so."))) c = MC_CODE;
                 else if (path) c = MC_FILE;
                 else c = MC_MALLOC;   // [heap] and anonymous mappings (the host heap lives there)
             }
@@ -86,7 +86,7 @@ static int scan_threads(thread_cpu *out, int max) {
         buf[r] = 0;
         // stat: pid (comm) state ppid ... utime stime ...; comm may contain spaces/parens: parse after last ')'
         char *rp = strrchr(buf, ')');
-        if (!rp) continue;
+        if (!rp || !rp[1] || !rp[2]) continue;
         char *p = rp + 2;   // fields from state (field 3) onward
         // tokens: state(3) ppid(4) pgrp(5) session(6) tty_nr(7) tpgid(8) flags(9) minflt(10) cminflt(11)
         // majflt(12) cmajflt(13) utime(14) stime(15)

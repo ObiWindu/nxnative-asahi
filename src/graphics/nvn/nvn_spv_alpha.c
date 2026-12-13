@@ -224,16 +224,15 @@ int nvn_spv_alpha_test(nvn_shader *s) {
             op(&out, SPV_OP_SELECT, a, 5);
             a[0] = uint_t; a[1] = gti; a[2] = gt; a[3] = c1; a[4] = c0;
             op(&out, SPV_OP_SELECT, a, 5);
-            // Bit position: 0 for <, 1 for ==, 2 for >.
-            a[0] = uint_t; a[1] = eq2; a[2] = eqi; a[3] = c1;
+            // Bitmask: bit 0 (1) for <, bit 1 (2) for ==, bit 2 (4) for >; NaN yields 0.
+            a[0] = uint_t; a[1] = eq2; a[2] = eqi; a[3] = c2;
             op(&out, SPV_OP_IMUL, a, 4);
-            a[0] = uint_t; a[1] = gt4; a[2] = gti; a[3] = c2;
+            a[0] = uint_t; a[1] = gt4; a[2] = gti; a[3] = c4;
             op(&out, SPV_OP_IMUL, a, 4);
-            a[0] = uint_t; a[1] = bits; a[2] = eq2; a[3] = gt4;
+            a[0] = uint_t; a[1] = bits; a[2] = lti; a[3] = eq2;
             op(&out, SPV_OP_IADD, a, 4);
-            a[0] = uint_t; a[1] = one; // c1 used below as the value; placeholder-free
-            a[0] = uint_t; a[1] = one; a[2] = c1; a[3] = bits;
-            op(&out, SPV_OP_SHIFT_LEFT, a, 4);
+            a[0] = uint_t; a[1] = one; a[2] = bits; a[3] = gt4;
+            op(&out, SPV_OP_IADD, a, 4);
             a[0] = uint_t; a[1] = andv; a[2] = one; a[3] = spec_mask;
             op(&out, SPV_OP_BITWISE_AND, a, 4);
             a[0] = bool_t; a[1] = pass; a[2] = andv; a[3] = c0;

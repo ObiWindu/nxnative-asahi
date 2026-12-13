@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,11 +33,11 @@ enum { SDL_AUDIO_FORMAT_F32 = 0x8120, SDL_AUDIO_DEVICE_DEFAULT_CAPTURE = -2 };
 
 static pthread_once_t g_sdl_once = PTHREAD_ONCE_INIT;
 static int g_sdl_ready;
-static int (*p_SDL_InitSubSystem)(uint32_t);
+static bool (*p_SDL_InitSubSystem)(uint32_t);
 static SDL_AudioStream *(*p_SDL_OpenAudioDeviceStream)(SDL_AudioDeviceID, const SDL_AudioSpec *, SDL_AudioStreamCallback, void *);
 static int (*p_SDL_GetAudioStreamData)(SDL_AudioStream *, void *, int);
 static unsigned (*p_SDL_GetAudioStreamAvailable)(SDL_AudioStream *);
-static int (*p_SDL_ResumeAudioStreamDevice)(SDL_AudioStream *);
+static bool (*p_SDL_ResumeAudioStreamDevice)(SDL_AudioStream *);
 static SDL_AudioDeviceID (*p_SDL_GetAudioStreamDevice)(SDL_AudioStream *);
 static const char *(*p_SDL_GetAudioDeviceName)(SDL_AudioDeviceID);
 static void (*p_SDL_DestroyAudioStream)(SDL_AudioStream *);
@@ -64,16 +65,16 @@ static void capture_read(void *userdata, SDL_AudioStream *stream, int additional
     (void)userdata;
     (void)additional;
     if (!g_stream || stream != g_stream || total <= 0) return;
-    int frames = total / (int)sizeof(float);
-    if (frames <= 0) return;
-    float *buf = malloc((size_t)total);
-    if (!buf) return;
-    int got = p_SDL_GetAudioStreamData(stream, buf, total);
-    if (got > 0) {
+    float buf[2048];
+    int rem = total;
+    while (rem > 0) {
+        int want = rem < (int)sizeof buf ? rem : (int)sizeof buf;
+        int got = p_SDL_GetAudioStreamData(stream, buf, want);
+        if (got <= 0) break;
         const float *ch[1] = { buf };
         dm_audio_input_process(ch, 1, (uint32_t)(got / (int)sizeof(float)), DM_AUDIO_INPUT_RATE);
+        rem -= got;
     }
-    free(buf);
 }
 
 static int mic_enabled(void) {
@@ -120,7 +121,8 @@ static void ds_mic_enable_for_stream(void) {
         snprintf(path, sizeof path, "%s/uevent", base);
         char uevent[512];
         if (!ds_read_file(path, uevent, sizeof uevent)) continue;
-        for (char *line = strtok(uevent, "\n"); line; line = strtok(NULL, "\n")) {
+        char *saveptr = NULL;
+        for (char *line = strtok_r(uevent, "\n", &saveptr); line; line = strtok_r(NULL, "\n", &saveptr)) {
             if (!strncmp(line, "HID_ID=", 7)) {
                 const char *colon = strrchr(line, ':');
                 // HID_ID=0003:0000054C:00000CE6 (bus:vid:pid, hex)

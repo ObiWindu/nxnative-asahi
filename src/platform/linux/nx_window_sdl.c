@@ -219,6 +219,14 @@ void nx_window_destroy(NxWindow *w) {
         pthread_mutex_destroy(&w->session_mu);
         pthread_cond_destroy(&w->session_cv);
     }
+    for (int i = 0; i < w->npads; i++) {
+        if (w->pads[i]) {
+            if (p_SDL_RumbleGamepad) p_SDL_RumbleGamepad(w->pads[i], 0, 0, 0);
+            p_SDL_CloseGamepad(w->pads[i]);
+            w->pads[i] = NULL;
+        }
+    }
+    w->npads = 0;
     free(w->text_buf);
     if (w->win) p_SDL_DestroyWindow(w->win);
     free(w);
@@ -243,8 +251,7 @@ static uint64_t keyboard_buttons(const uint8_t *k) {
     if (k[81]) b |= DM_BTN_DOWN;              // Down
     if (k[80]) b |= DM_BTN_LEFT;              // Left
     if (k[79]) b |= DM_BTN_RIGHT;             // Right
-    if (k[22]) b |= DM_BTN_LS;                // S
-    if (k[15]) b |= DM_BTN_RS;                // L
+    // Left/Right stick clicks are F/G (mapped in poll_input); S and L are stick directions.
     return b;
 }
 
