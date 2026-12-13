@@ -69,7 +69,7 @@ typedef struct sk_packet { struct sk_packet *next; uint32_t addr; uint16_t port;
 static struct {
     uint64_t count, generation; int used, flags, fdflags;
     uint32_t addr, peer_addr; uint16_t port, peer_port;
-    int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf;
+    int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf, no_offload;
     int64_t recv_timeout, send_timeout; sk_packet *head, *tail; size_t queued; unsigned packets;
 } g_efd[EFD_MAX];
 static uint64_t g_sk_generation;
@@ -206,6 +206,8 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
     } else if (level == 0xffff && size >= sizeof(int)) {
         int v; memcpy(&v, value, sizeof v);
         if (option == 4 || option == 0x200) { g_efd[fd].reuse &= ~option; if (v) g_efd[fd].reuse |= option; }
+        // SO_NO_OFFLOAD / SO_NO_DDP: Horizon's FreeBSD sockets take these so_options bits on any socket (Crysis sets SO_NO_OFFLOAD at start-up and gives up its socket manager when refused)
+        else if (option == 0x4000 || option == 0x8000) { g_efd[fd].no_offload &= ~option; if (v) g_efd[fd].no_offload |= option; }
         else if (option == 0x20) g_efd[fd].broadcast = !!v;
         else if (option == 0x1001 || option == 0x1002) {
             if (v <= 0) r = sk_error(SK_EINVAL);
@@ -226,6 +228,7 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
     else {
         if (option == 0x1008) v = 2; else if (option == 0x1007) v = 0; else if (option == 0x1016) v = 17;
         else if (option == 4 || option == 0x200) v = !!(g_efd[fd].reuse & option);
+        else if (option == 0x4000 || option == 0x8000) v = g_efd[fd].no_offload & option;   // FreeBSD returns the option's bit
         else if (option == 0x20) v = g_efd[fd].broadcast;
         else if (option == 0x1001) v = g_efd[fd].sndbuf; else if (option == 0x1002) v = g_efd[fd].rcvbuf;
         else r = sk_error(42);

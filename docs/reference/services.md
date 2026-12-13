@@ -966,6 +966,12 @@ Most service calls can be found before they crash, before the first boot or the 
 
 ## Accounts, network, shop and parental controls
 
+### SO_NO_OFFLOAD and SO_NO_DDP are accepted
+
+- **Symptom:** a game falls back to a null socket manager and stalls indefinitely on load, its network thread spinning.
+- **Cause:** Horizon's bsd socket layer is FreeBSD's, where `SO_NO_OFFLOAD` (0x4000) and `SO_NO_DDP` (0x8000) are plain so_options bits any socket accepts and reads back as the option's bit. The host refused both with ENOPROTOOPT (42 offline, 92 in network mode), and the game's socket manager init (Crysis 3 Remastered's `CSocketIOManagerSelect::Init`, `main+0x102666c`) gives up when the setsopt fails.
+- **Fix:** both transports accept and store the bits per socket without forwarding them to the host OS (`dm_sk_setopt`/`dm_sk_getopt` in `hle_net.c` offline; `dm_net_sockopt` in `hle_net_backend.c` in network mode, carried onto accepted LAN TCP children). Tests: `t_net`, `t_net_loopback`.
+
 ### Account, friends, play data and Nintendo Account calls
 
 - **Symptom:** a null read at `sdk+0x336ccc` in `pdm::QueryApplicationPlayStatistics` (Pokémon Sword, the second boot); undefined `nn::account::` / `nn::friends::` imports with no hook, found from the import list ([Listing a game's unhooked imports before they are met](#listing-a-games-unhooked-imports-before-they-are-met)) before they were met.
