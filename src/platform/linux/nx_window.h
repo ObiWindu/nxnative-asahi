@@ -4,6 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include <vulkan/vulkan.h>
+#include "front.h"   // front_user (account applet picker)
 
 typedef struct NxWindow NxWindow;
 
@@ -17,6 +18,9 @@ int nx_window_wait(NxWindow *w, int ms);      // block up to ms for an event, th
 // -1 no session possible (busy, bad args).
 int nx_window_text_input(NxWindow *w, const char *title, const char *initial, char *out, int out_cap);
 int nx_window_ctrl_prompt(NxWindow *w, int min_players, int max_players);
+// Account picker (front_user_select): returns a user slot, FRONT_USER_CREATE, FRONT_USER_SKIP or
+// FRONT_USER_CANCEL; -1 when no session was possible (busy, nothing to offer), which the caller maps to cancel.
+int nx_window_user_select(NxWindow *w, const front_user *users, int count, int allow_create, int allow_skip);
 void nx_window_size(NxWindow *w, int *width, int *height);
 void nx_window_resize(NxWindow *w, int width, int height);
 void nx_window_set_title(NxWindow *w, const char *title);

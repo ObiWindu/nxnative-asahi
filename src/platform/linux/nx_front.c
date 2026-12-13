@@ -103,6 +103,11 @@ int front_ctrl_support(int min, int max) {
     NX_LOGI("controller applet: prompt closed (%s)", r > 0 ? "done" : "canceled");
     return r;
 }
+int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
+    if (!g_run_window) return FRONT_USER_CANCEL;   // no window: cancel, never infer a user (front.h)
+    int r = nx_window_user_select(g_run_window, users, count, allow_create, allow_skip);
+    return r < 0 ? FRONT_USER_CANCEL : r;
+}
 void front_save_failed(int err) { NX_LOGE("save write failed: errno %d", err); }
 void front_gpu_lost(void) { NX_LOGE("GPU lost; the graphics device stopped responding"); }
 

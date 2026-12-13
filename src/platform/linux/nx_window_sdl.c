@@ -38,13 +38,13 @@ enum { SDL_EVENT_KEY_DOWN = 0x300, SDL_EVENT_TEXT_INPUT = 0x303 };
 // type@0, timestamp@8, windowID@16, which@20, scancode@24, key@28.
 enum { EV_SCANCODE_OFF = 24, EV_TEXT_OFF = 24 };
 // SDL scancodes (physical keys, stable): Return, Escape, Backspace.
-enum { SC_RETURN = 40, SC_ESCAPE = 41, SC_BACKSPACE = 42 };
+enum { SC_RETURN = 40, SC_ESCAPE = 41, SC_BACKSPACE = 42, SC_LEFT = 80, SC_RIGHT = 79 };
 
 typedef struct {
     void *pfn;
 } NxSdlSym;
 
-enum win_session { WIN_NONE, WIN_TEXT, WIN_CTRL };
+enum win_session { WIN_NONE, WIN_TEXT, WIN_CTRL, WIN_USER };
 
 struct NxWindow {
     void *lib;
@@ -66,9 +66,13 @@ struct NxWindow {
     size_t text_len, text_cap; // text_cap excludes the NUL
     ctrl_prompt ctrl;
     int ev_confirm, ev_cancel; // key edges seen since the last pump step
+    int ev_left, ev_right;     // arrow-key edges for the user picker (event-driven, like Return/Escape above)
     uint64_t last_kb;          // button levels from the last poll_input
     uint64_t last_pad;         // first gamepad's buttons, same poll
     char ctrl_title[192];      // last prompt title set (avoid per-pump churn)
+    const front_user *user_list;   // WIN_USER session state (owned by the waiting guest thread)
+    int user_count, user_index, user_create, user_skip;
+    uint64_t user_prev;
     int session_init;
 };
 
@@ -350,6 +354,8 @@ static void handle_event(NxWindow *w, const unsigned char *ev) {
         memcpy(&scancode, ev + EV_SCANCODE_OFF, sizeof scancode);
         if (scancode == SC_RETURN) w->ev_confirm = 1;
         if (scancode == SC_ESCAPE) w->ev_cancel = 1;
+        if (scancode == SC_LEFT) w->ev_left = 1;
+        if (scancode == SC_RIGHT) w->ev_right = 1;
         if (w->session == WIN_TEXT) {
             if (scancode == SC_RETURN) session_finish(w, 1);
             else if (scancode == SC_ESCAPE) session_finish(w, 0);
@@ -392,10 +398,83 @@ static void step_ctrl(NxWindow *w) {
     }
 }
 
+static void step_user(NxWindow *w);
+static int session_begin(NxWindow *w, enum win_session mode, const char *title);
+static int session_wait(NxWindow *w);
+static void session_end(NxWindow *w);
 static int pump_tail(NxWindow *w) {
     poll_input(w);
     step_ctrl(w);
+    step_user(w);
     return !w->should_close;
+}
+
+// Account picker step (front_user_select): Left/Right cycle the entries (users, then Add user, then
+// Skip), A/Return confirm, B/Escape cancel; the title bar names the current entry, as the ctrl prompt does.
+// Results travel encoded as public+1 so the quit path's session_finish(0) reads back as FRONT_USER_CANCEL.
+static int user_entries(NxWindow *w) { return w->user_count + (w->user_create ? 1 : 0) + (w->user_skip ? 1 : 0); }
+static int user_result(NxWindow *w, int index) {
+    if (index < w->user_count) return w->user_list[index].slot;
+    if (w->user_create && index == w->user_count) return FRONT_USER_CREATE;
+    return FRONT_USER_SKIP;
+}
+static void user_title(NxWindow *w) {
+    char line[192];
+    if (w->user_index < w->user_count)
+        snprintf(line, sizeof line, "Select user: %s (Left/Right, A confirm, B cancel)", w->user_list[w->user_index].nickname);
+    else if (w->user_create && w->user_index == w->user_count)
+        snprintf(line, sizeof line, "Select user: Add user (Left/Right, A confirm, B cancel)");
+    else
+        snprintf(line, sizeof line, "Select user: Skip (Left/Right, A confirm, B cancel)");
+    if (strcmp(line, w->ctrl_title)) {
+        snprintf(w->ctrl_title, sizeof w->ctrl_title, "%s", line);
+        p_SDL_SetWindowTitle(w->win, line);
+    }
+}
+static void step_user(NxWindow *w) {
+    if (w->session != WIN_USER) return;
+    uint64_t any = w->last_kb | w->last_pad;
+    uint64_t edge = any & ~w->user_prev;
+    w->user_prev = any;
+    int total = user_entries(w);
+    if (!total) { session_finish(w, FRONT_USER_CANCEL + 1); return; }
+    if ((edge & DM_BTN_LEFT) || w->ev_left) w->user_index = (w->user_index + total - 1) % total;
+    else if ((edge & DM_BTN_RIGHT) || w->ev_right) w->user_index = (w->user_index + 1) % total;
+    else if ((edge & (DM_BTN_A | DM_BTN_PLUS)) || w->ev_confirm) {
+        session_finish(w, user_result(w, w->user_index) + 1);
+        w->ev_confirm = 0;
+        w->ev_left = w->ev_right = 0;
+        return;
+    } else if ((edge & DM_BTN_B) || w->ev_cancel) {
+        session_finish(w, FRONT_USER_CANCEL + 1);
+        w->ev_cancel = 0;
+        w->ev_left = w->ev_right = 0;
+        return;
+    }
+    w->ev_left = w->ev_right = 0;
+    user_title(w);
+}
+
+int nx_window_user_select(NxWindow *w, const front_user *users, int count, int allow_create, int allow_skip) {
+    if (!w || count < 0 || (count > 0 && !users)) return -1;
+    w->user_list = users;
+    w->user_count = count;
+    w->user_create = !!allow_create;
+    w->user_skip = !!allow_skip;
+    if (!user_entries(w)) return -1;
+    w->user_prev = 0;   // a direction already held at entry steps once, like a fresh press (the first pump edges it)
+    w->user_index = front_user_default_index(users, count, allow_create);
+    if (w->user_index < 0) w->user_index = 0;
+    w->ctrl_title[0] = '\0';
+    if (session_begin(w, WIN_USER, NULL) != 0) return -1;
+    user_title(w);
+    int encoded = session_wait(w);
+    session_end(w);
+    pthread_mutex_lock(&w->session_mu);
+    if (w->session == WIN_USER) w->session = WIN_NONE;
+    pthread_mutex_unlock(&w->session_mu);
+    w->user_list = NULL;
+    return encoded - 1;
 }
 
 int nx_window_poll(NxWindow *w) {
@@ -421,7 +500,7 @@ static int session_begin(NxWindow *w, enum win_session mode, const char *title) 
     w->session = mode;
     w->session_done = 0;
     w->session_result = 0;
-    w->ev_confirm = w->ev_cancel = 0;
+    w->ev_confirm = w->ev_cancel = w->ev_left = w->ev_right = 0;
     pthread_mutex_unlock(&w->session_mu);
     if (title && *title) p_SDL_SetWindowTitle(w->win, title);
     return 0;
