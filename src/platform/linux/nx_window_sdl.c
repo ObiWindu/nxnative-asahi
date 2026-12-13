@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "dm_input.h"   // host input seam (dm/host/dm_input.h)
+#include "hle_haptics.h"   // dm_haptic_state (types only here; the functions are weak below so platform-only tests link)
+// The unit tests link the platform layer without the HID/haptics service; the app has the strong definitions in hle_haptics.c.
+#pragma weak dm_haptics_init
+#pragma weak dm_haptics_route
+#pragma weak dm_haptics_suspend
 #include "ctrl_prompt.h" // the controller applet prompt state machine (dm/host)
 // The unit tests link the platform layer without the HID service; the app has
 // the strong definitions in hle_hid.c.
@@ -27,6 +32,7 @@ typedef uint32_t SDL_JoystickID;
 enum { SDL_INIT_VIDEO = 0x00000020u, SDL_INIT_JOYSTICK = 0x00000200u, SDL_INIT_GAMEPAD = 0x00002000u, SDL_INIT_AUDIO = 0x00000010u };
 enum { SDL_WINDOW_VULKAN = 0x10000000ull, SDL_WINDOW_RESIZABLE = 0x00000020ull };
 enum { SDL_EVENT_QUIT = 0x100, SDL_EVENT_WINDOW_CLOSE_REQUESTED = 0x210 };
+enum { SDL_EVENT_WINDOW_FOCUS_GAINED = 0x20C, SDL_EVENT_WINDOW_FOCUS_LOST = 0x20D };
 enum { SDL_EVENT_KEY_DOWN = 0x300, SDL_EVENT_TEXT_INPUT = 0x303 };
 // SDL_KeyboardEvent fields used here, by byte offset (SDL3 ABI, stable):
 // type@0, timestamp@8, windowID@16, which@20, scancode@24, key@28.
@@ -92,6 +98,7 @@ static void (*p_SDL_CloseGamepad)(SDL_Gamepad *);
 static bool (*p_SDL_GetGamepadButton)(SDL_Gamepad *, int);
 static int16_t (*p_SDL_GetGamepadAxis)(SDL_Gamepad *, int);
 static const char *(*p_SDL_GetGamepadName)(SDL_Gamepad *);
+static bool (*p_SDL_RumbleGamepad)(SDL_Gamepad *, uint16_t, uint16_t, uint32_t);   // optional: absent SDL3 builds without rumble
 
 #define LOAD(n) do { *(void **)(&p_##n) = dlsym(g_sdl, #n); if (!p_##n) { NX_LOGE("SDL3 is missing %s: %s", #n, dlerror()); return -1; } } while (0)
 
@@ -112,11 +119,61 @@ static int sdl_load(void) {
     LOAD(SDL_GetKeyboardState); LOAD(SDL_GetGamepads); LOAD(SDL_free);
     LOAD(SDL_OpenGamepad); LOAD(SDL_CloseGamepad); LOAD(SDL_GetGamepadButton);
     LOAD(SDL_GetGamepadAxis); LOAD(SDL_GetGamepadName);
+    *(void **)(&p_SDL_RumbleGamepad) = dlsym(g_sdl, "SDL_RumbleGamepad");   // soft: rumble is an enhancement, not a requirement
     return 0;
+}
+
+// ---------------------------------------------------------------- game vibration (rumble)
+// hle_haptics.c holds the game's persistent motor state; this front end is its output sink (haptics_apple.m's
+// apply on macOS). The sink runs under the haptics lock and only copies the snapshot; poll_input applies it to
+// the SDL gamepad. DM_RUMBLE=0 disables (default on, as upstream); DM_RUMBLE_GAIN (0..16, default 1) scales
+// amplitudes and DM_RUMBLE_MIN (0..0.9, default 0) silences and stretches the rest, both as in haptics_apple.m.
+static pthread_mutex_t g_haptic_mu = PTHREAD_MUTEX_INITIALIZER;
+static dm_haptic_state g_haptic_state;
+static int g_haptic_have;
+static float g_rumble_gain = 1.0f, g_rumble_min;
+static int g_haptics_inited;
+static void haptics_sink(dm_haptic_state s) {
+    pthread_mutex_lock(&g_haptic_mu);
+    g_haptic_state = s;
+    g_haptic_have = 1;
+    pthread_mutex_unlock(&g_haptic_mu);
+}
+static float rumble_controller_level(float x) {
+    x = x > 0 && x < 1 ? x : (x >= 1 ? 1 : 0);
+    return x <= g_rumble_min ? 0 : (x - g_rumble_min) / (1 - g_rumble_min);
+}
+static void haptics_apply(NxWindow *w) {
+    if (!p_SDL_RumbleGamepad || !w->npads) return;
+    dm_haptic_state s;
+    pthread_mutex_lock(&g_haptic_mu);
+    s = g_haptic_state;
+    int have = g_haptic_have;
+    pthread_mutex_unlock(&g_haptic_mu);
+    if (!have || s.player != 0) return;
+    float lo = rumble_controller_level(s.motor[0].amplitude_low * g_rumble_gain);
+    float hi = rumble_controller_level(s.motor[1].amplitude_high * g_rumble_gain);
+    // The two guest motors are the low/high bands of one SDL rumble pair; re-sent while the poll runs so the
+    // persistent state holds between calls (100 ms covers the 16 ms cadence with slack).
+    static uint32_t last_lo_hi;
+    uint32_t pair = ((uint32_t)(lo * 65535.0f) << 16) | (uint32_t)(hi * 65535.0f);
+    if (pair || pair != last_lo_hi) p_SDL_RumbleGamepad(w->pads[0], (uint16_t)(lo * 65535.0f), (uint16_t)(hi * 65535.0f), 100);
+    last_lo_hi = pair;
+}
+static void haptics_init_once(void) {
+    if (g_haptics_inited) return;
+    g_haptics_inited = 1;
+    const char *e = getenv("DM_RUMBLE_GAIN");
+    if (e) { float v = strtof(e, NULL); if (v == v) g_rumble_gain = v < 0 ? 0 : v > 16 ? 16 : v; }
+    e = getenv("DM_RUMBLE_MIN");
+    if (e) { float v = strtof(e, NULL); if (v == v) g_rumble_min = v < 0 ? 0 : v > 0.9f ? 0.9f : v; }
+    e = getenv("DM_RUMBLE");
+    if (dm_haptics_init) dm_haptics_init(haptics_sink, !e || atoi(e) != 0);
 }
 
 NxWindow *nx_window_create(const char *title, int width, int height, int vulkan, int resizable) {
     if (sdl_load() != 0) return NULL;
+    haptics_init_once();
     if (!g_sdl_refs) {
         if (!p_SDL_Init(SDL_INIT_VIDEO)) {
             NX_LOGE("SDL_Init(VIDEO) failed: %s", p_SDL_GetError());
@@ -205,13 +262,16 @@ static void poll_input(NxWindow *w) {
     int n = 0;
     SDL_JoystickID *ids = p_SDL_GetGamepads(&n);
     if (n == 0 && w->npads) {
+        if (p_SDL_RumbleGamepad) p_SDL_RumbleGamepad(w->pads[0], 0, 0, 0);
         for (int i = 0; i < w->npads; i++) if (w->pads[i]) p_SDL_CloseGamepad(w->pads[i]);
         w->npads = 0;
+        if (dm_haptics_route) dm_haptics_route(0, 0);
     }
     if (n > 0 && w->npads == 0) {
         SDL_Gamepad *g = p_SDL_OpenGamepad(ids[0]);
         if (g) {
             w->pads[w->npads++] = g;
+            if (dm_haptics_route) dm_haptics_route(0, 1);
             NX_LOGI("gamepad connected: %s", p_SDL_GetGamepadName(g));
         }
     }
@@ -238,6 +298,7 @@ static void poll_input(NxWindow *w) {
         if (p_SDL_GetGamepadAxis(g, 4) > 8000) b |= DM_BTN_ZL;
         if (p_SDL_GetGamepadAxis(g, 5) > 8000) b |= DM_BTN_ZR;
         w->last_pad = b;
+        haptics_apply(w);
         if (w->session == WIN_NONE) {
             if (dm_pad_set_player) dm_pad_set_player(0, b, ax, ay, bx, by);
             if (dm_pad_players) dm_pad_players(1);
@@ -281,7 +342,9 @@ static void handle_event(NxWindow *w, const unsigned char *ev) {
         if (w->session != WIN_NONE) session_finish(w, 0); // closed as the player would
         return;
     }
-    if (type == SDL_EVENT_KEY_DOWN) {
+    if (type == SDL_EVENT_WINDOW_FOCUS_LOST || type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+        if (dm_haptics_suspend) dm_haptics_suspend(DM_HAPTICS_INTERRUPTED, type == SDL_EVENT_WINDOW_FOCUS_LOST);
+    } else if (type == SDL_EVENT_KEY_DOWN) {
         int32_t scancode;
         memcpy(&scancode, ev + EV_SCANCODE_OFF, sizeof scancode);
         if (scancode == SC_RETURN) w->ev_confirm = 1;
