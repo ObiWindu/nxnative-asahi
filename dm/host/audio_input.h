@@ -1,7 +1,12 @@
 #ifndef DM_AUDIO_INPUT_H
 #define DM_AUDIO_INPUT_H
 
+#if __has_include(<TargetConditionals.h>)
 #include <TargetConditionals.h>
+#endif
+#ifndef TARGET_OS_OSX
+#define TARGET_OS_OSX 0
+#endif
 #include <stdint.h>
 
 typedef struct dm_audio_input_stream dm_audio_input_stream;
@@ -12,7 +17,8 @@ enum { DM_AUDIO_INPUT_CLOSED = 0, DM_AUDIO_INPUT_STOPPED = 1, DM_AUDIO_INPUT_STA
 #define DM_AUDIO_INPUT_DEVICE "AudioVirtualInput"
 
 // Platform hooks. The iOS host intentionally keeps the existing no-input behavior.
-#if TARGET_OS_OSX
+// DM_AUDIO_INPUT_SDL (Asahi Linux, src/platform/linux/nx_audio_in_sdl.c) uses the same declarations.
+#if TARGET_OS_OSX || defined(DM_AUDIO_INPUT_SDL)
 void dm_audio_input_platform_listen(void);     // Starts observing host input device changes without prompting or opening capture.
 int dm_audio_input_platform_device_available(void); // Checks hardware and granted permission without prompting.
 int dm_audio_input_platform_prepare(void);     // Prepares capture only when launcher permission is granted; never prompts.

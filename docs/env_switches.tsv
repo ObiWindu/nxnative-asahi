@@ -88,7 +88,7 @@ DM_LOADHASH	diagnostic	`=1` logs an address-independent SHA-256 per module after
 DM_LONGFRAME	diagnostic	`0` turns off the long-frame log (on by default), a line for a frame over 20 ms or with GPU time over 16.7 ms that is clearly above recent frames
 DM_MEM_CAP_GB	switch	`=<GB>`: the memory watchdog exits when resident memory exceeds that many GB (default 24 on the Mac, none on iOS; `0` turns it off)
 DM_METAL_HUD	player	`1` shows Apple's Metal performance HUD over the game (frame rate, frame and GPU time, memory)
-DM_MIC	player	`1` lets a game use the Mac's microphone through SDK polling input streams or legacy AudioIn, after macOS grants access. Off by default. A packed Mac app asks before launching the host, including with the settings window hidden
+DM_MIC	player	`1` lets a game use the host microphone through SDK polling input streams or legacy AudioIn (macOS: after the system grants access and the packed app asks before launching; Asahi Linux: the default SDL3/PipeWire capture device, no prompt). Off by default
 DM_MIC_DEVICE	player	Core Audio input device UID for Mac microphone capture. Unset or `default` follows the system default. If the selected device is absent, capture uses the system default until it returns
 DM_MIC_GAIN	player	Gain on the Mac microphone before the soft limiter, from 1 to 8 (default 1)
 DM_MOTION	switch	`0` ignores live motion: every six-axis sensor lies flat as before (a shake still plays), and neither controllers' motion sensors nor the phone's device motion are switched on (`hle_hid.c`, `motion_apple.h`, `DmGamepad.m`); the NSP script's `--no-motion` (`MOTION = False`) builds it in

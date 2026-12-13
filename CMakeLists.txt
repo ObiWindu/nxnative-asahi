@@ -72,8 +72,10 @@ add_library(nxnative_platform STATIC
   src/platform/linux/nx_platform.c
   src/platform/linux/nx_compat.c
   src/platform/linux/nx_audio_sdl.c
+  src/platform/linux/nx_audio_in_sdl.c
   src/platform/linux/nx_window_sdl.c
 )
+target_compile_definitions(nxnative_platform PRIVATE DM_AUDIO_INPUT_SDL=1)
 target_include_directories(nxnative_platform PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux

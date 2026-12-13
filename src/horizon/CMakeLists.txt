@@ -95,6 +95,7 @@ target_include_directories(nxnative_core PUBLIC
 target_compile_definitions(nxnative_core PUBLIC NX_LINUX=1)
 target_compile_options(nxnative_core PRIVATE $<$<COMPILE_LANGUAGE:C>:-include${CMAKE_CURRENT_SOURCE_DIR}/linux_compat.h>)
 target_link_libraries(nxnative_core PUBLIC nxnative_platform nxnative_memory nxnative_vkapi nxnative_vk Threads::Threads m ${CMAKE_DL_LIBS})
+target_compile_definitions(nxnative_core PRIVATE DM_AUDIO_INPUT_SDL=1)   # audio_input.c's platform hooks live in nx_audio_in_sdl.c (nxnative_platform)
 find_package(OpenSSL REQUIRED)
 target_link_libraries(nxnative_core PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 find_package(Fontconfig QUIET)
