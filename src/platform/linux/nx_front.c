@@ -2,6 +2,8 @@
 // A session without a window runs the guest on the calling thread.
 #include "hle.h"
 #include "front.h"
+#include "dm_lan_peers.h"   // dm_lan_hooks (Linux LAN discovery, lan_discovery_linux.c)
+#include "net_socket.h"     // dm_net_set_lan_hooks
 #include "platform/linux/nx_platform.h"
 #include "platform/linux/nx_window.h"
 #include "graphics/vkapi/vk_api.h"
@@ -27,6 +29,7 @@ static void *guest_thread(void *arg) {
 }
 
 void front_run(void (*guest)(void)) {
+    dm_net_set_lan_hooks(dm_lan_hooks());   // DM_NETWORK=lan discovery (no-op unless DM_NETWORK=lan)
     { const char *base = getenv("DM_ROOT"); const char *title = getenv("DM_TITLE_ID");
       if (!title) title = getenv("DM_GAME");
       dm_session_events_init(base && *base ? base : ".", title, 1);

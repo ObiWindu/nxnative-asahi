@@ -12,7 +12,9 @@
 //
 // Peers are IPv4 addresses in network byte order, never this device's own addresses, loopback, multicast,
 // broadcast, cellular or a VPN. Two sources are merged, duplicates dropped, at most DM_LAN_PEER_CAP (16):
-//   HTTP discovery on Wi-Fi (lan_discovery.m). Every game process with LAN on serves GET DM_LAN_HTTP_PATH, which
+//   HTTP discovery on Wi-Fi (lan_discovery.m; lan_discovery_linux.c on Asahi Linux: the same wire protocol and
+//   admission rules over Avahi, loaded at runtime, with interfaces from getifaddrs and Wi-Fi told from wired by
+//   sysfs; a machine with no Wi-Fi uses its wired interface, and dm_lan_request_access is a no-op there). Every game process with LAN on serves GET DM_LAN_HTTP_PATH, which
 //   answers this protocol's capabilities as JSON, and advertises it as DM_LAN_SERVICE (_http._tcp, local.) with TXT
 //   nxproto, nxver, nxid (a random 16-hex-digit ID for the process), nxtitle (the title ID the host was built for,
 //   DM_GAME_ID, which the app's DMTitleID repeats; so a bare dmhost on the Mac has it too), nxlcid (the

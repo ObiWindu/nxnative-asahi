@@ -43,6 +43,7 @@ add_library(nxnative_core STATIC
   ${HOST_DIR}/hle_ssl_linux.c
   ${HOST_DIR}/session_events.c
   ${HOST_DIR}/hle_net_backend.c
+  ${HOST_DIR}/lan_discovery_linux.c
   ${HOST_DIR}/hle_net_resolve.c
   ${HOST_DIR}/hle_album.c
   ${HOST_DIR}/hle_bt_sv.c
