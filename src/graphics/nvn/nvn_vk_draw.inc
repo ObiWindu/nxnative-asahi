@@ -3182,9 +3182,25 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
     VkCommandBuffer cb = rp_cb();
     if (!cb) return;
 
-    // Every attachment the pass reads or writes is in GENERAL.
-    for (int i = 0; i < ncolor; i++) if (color[i] != VK_FORMAT_UNDEFINED && ce[i]->layout != VK_IMAGE_LAYOUT_GENERAL) {
+    // Every attachment the pass reads or writes is in GENERAL. If an image was
+    // recycled from img_pool and has not been cleared or uploaded yet, zero it
+    // once so LOAD_OP_LOAD matches fresh zero-initialized Vulkan memory.
+    for (int i = 0; i < ncolor; i++) if (color[i] != VK_FORMAT_UNDEFINED && (ce[i]->layout != VK_IMAGE_LAYOUT_GENERAL || ce[i]->recycled_dirty)) {
         nvkd_rp_close();
+        if (ce[i]->recycled_dirty) {
+            VkImageSubresourceRange sr = tex_subresources(ce[i]);
+            VkImageMemoryBarrier b0 = {0};
+            b0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b0.oldLayout = ce[i]->layout; b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b0.image = ce[i]->img; b0.subresourceRange = sr;
+            b0.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; b0.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ce[i], &b0);
+            VkClearColorValue zero = {{0.0f, 0.0f, 0.0f, 0.0f}};
+            vkCmdClearColorImage(cb, ce[i]->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sr);
+            ce[i]->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            ce[i]->recycled_dirty = 0;
+        }
         VkImageMemoryBarrier b = {0};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.oldLayout = ce[i]->layout; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -3194,8 +3210,22 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
         tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, ce[i], &b);
         ce[i]->layout = VK_IMAGE_LAYOUT_GENERAL;
     }
-    if (de && de->layout != VK_IMAGE_LAYOUT_GENERAL) {
+    if (de && (de->layout != VK_IMAGE_LAYOUT_GENERAL || de->recycled_dirty)) {
         nvkd_rp_close();
+        if (de->recycled_dirty) {
+            VkImageSubresourceRange sr = tex_subresources(de);
+            VkImageMemoryBarrier b0 = {0};
+            b0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b0.oldLayout = de->layout; b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b0.image = de->img; b0.subresourceRange = sr;
+            b0.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; b0.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, de, &b0);
+            VkClearDepthStencilValue zero = {0.0f, 0};
+            vkCmdClearDepthStencilImage(cb, de->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sr);
+            de->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            de->recycled_dirty = 0;
+        }
         VkImageMemoryBarrier b = {0};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.oldLayout = de->layout; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;

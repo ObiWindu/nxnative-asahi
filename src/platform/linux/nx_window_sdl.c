@@ -54,6 +54,7 @@ struct NxWindow {
     char backend[32];
     char title[128];
     SDL_Gamepad *pads[8];
+    SDL_JoystickID pad_ids[8];
     int npads;
     // Modal prompt session (text input or controller applet), fed by the
     // pump thread and waited on by the guest thread.
@@ -103,6 +104,7 @@ static bool (*p_SDL_GetGamepadButton)(SDL_Gamepad *, int);
 static int16_t (*p_SDL_GetGamepadAxis)(SDL_Gamepad *, int);
 static const char *(*p_SDL_GetGamepadName)(SDL_Gamepad *);
 static bool (*p_SDL_RumbleGamepad)(SDL_Gamepad *, uint16_t, uint16_t, uint32_t);   // optional: absent SDL3 builds without rumble
+static bool (*p_SDL_SetHint)(const char *, const char *);                          // optional
 
 #define LOAD(n) do { *(void **)(&p_##n) = dlsym(g_sdl, #n); if (!p_##n) { NX_LOGE("SDL3 is missing %s: %s", #n, dlerror()); return -1; } } while (0)
 
@@ -124,6 +126,7 @@ static int sdl_load(void) {
     LOAD(SDL_OpenGamepad); LOAD(SDL_CloseGamepad); LOAD(SDL_GetGamepadButton);
     LOAD(SDL_GetGamepadAxis); LOAD(SDL_GetGamepadName);
     *(void **)(&p_SDL_RumbleGamepad) = dlsym(g_sdl, "SDL_RumbleGamepad");   // soft: rumble is an enhancement, not a requirement
+    *(void **)(&p_SDL_SetHint) = dlsym(g_sdl, "SDL_SetHint");
     return 0;
 }
 
@@ -183,6 +186,8 @@ NxWindow *nx_window_create(const char *title, int width, int height, int vulkan,
             NX_LOGE("SDL_Init(VIDEO) failed: %s", p_SDL_GetError());
             return NULL;
         }
+        if (p_SDL_SetHint && !getenv("SDL_JOYSTICK_HIDAPI_SWITCH2"))
+            p_SDL_SetHint("SDL_JOYSTICK_HIDAPI_SWITCH2", "1");
         if (!p_SDL_InitSubSystem(SDL_INIT_GAMEPAD))
             NX_LOGW("SDL gamepad subsystem unavailable: %s", p_SDL_GetError());
         g_sdl_refs = 1;
@@ -273,48 +278,77 @@ static void poll_input(NxWindow *w) {
 
     int n = 0;
     SDL_JoystickID *ids = p_SDL_GetGamepads(&n);
-    if (n == 0 && w->npads) {
-        if (p_SDL_RumbleGamepad) p_SDL_RumbleGamepad(w->pads[0], 0, 0, 0);
-        for (int i = 0; i < w->npads; i++) if (w->pads[i]) p_SDL_CloseGamepad(w->pads[i]);
-        w->npads = 0;
-        if (dm_haptics_route) dm_haptics_route(0, 0);
+    // Reconcile connected gamepads against open slots so hotplugging, unplugging,
+    // and multi-controller setups (including Switch 2 Pro) always stay in sync.
+    for (int i = 0; i < w->npads; ) {
+        int still_here = 0;
+        for (int j = 0; j < n; j++) if (ids && ids[j] == w->pad_ids[i]) { still_here = 1; break; }
+        if (!still_here) {
+            if (p_SDL_RumbleGamepad && w->pads[i]) p_SDL_RumbleGamepad(w->pads[i], 0, 0, 0);
+            if (w->pads[i]) p_SDL_CloseGamepad(w->pads[i]);
+            if (i == 0 && dm_haptics_route) dm_haptics_route(0, 0);
+            for (int k = i + 1; k < w->npads; k++) { w->pads[k - 1] = w->pads[k]; w->pad_ids[k - 1] = w->pad_ids[k]; }
+            w->npads--;
+            w->pads[w->npads] = NULL;
+            w->pad_ids[w->npads] = 0;
+            continue;
+        }
+        i++;
     }
-    if (n > 0 && w->npads == 0) {
-        SDL_Gamepad *g = p_SDL_OpenGamepad(ids[0]);
+    for (int j = 0; j < n && w->npads < 8; j++) {
+        if (!ids) break;
+        int already = 0;
+        for (int i = 0; i < w->npads; i++) if (w->pad_ids[i] == ids[j]) { already = 1; break; }
+        if (already) continue;
+        SDL_Gamepad *g = p_SDL_OpenGamepad(ids[j]);
         if (g) {
-            w->pads[w->npads++] = g;
-            if (dm_haptics_route) dm_haptics_route(0, 1);
-            NX_LOGI("gamepad connected: %s", p_SDL_GetGamepadName(g));
+            int slot = w->npads++;
+            w->pads[slot] = g;
+            w->pad_ids[slot] = ids[j];
+            if (slot == 0 && dm_haptics_route) dm_haptics_route(0, 1);
+            NX_LOGI("gamepad connected (slot %d): %s", slot, p_SDL_GetGamepadName(g));
         }
     }
     if (ids) p_SDL_free(ids);
     if (w->npads > 0) {
-        SDL_Gamepad *g = w->pads[0];
-        uint64_t b = 0;
-        if (p_SDL_GetGamepadButton(g, 0)) b |= DM_BTN_B;
-        if (p_SDL_GetGamepadButton(g, 1)) b |= DM_BTN_A;
-        if (p_SDL_GetGamepadButton(g, 2)) b |= DM_BTN_Y;
-        if (p_SDL_GetGamepadButton(g, 3)) b |= DM_BTN_X;
-        if (p_SDL_GetGamepadButton(g, 4)) b |= DM_BTN_MINUS;
-        if (p_SDL_GetGamepadButton(g, 6)) b |= DM_BTN_PLUS;
-        if (p_SDL_GetGamepadButton(g, 7)) b |= DM_BTN_LS;
-        if (p_SDL_GetGamepadButton(g, 8)) b |= DM_BTN_RS;
-        if (p_SDL_GetGamepadButton(g, 9)) b |= DM_BTN_L;
-        if (p_SDL_GetGamepadButton(g, 10)) b |= DM_BTN_R;
-        if (p_SDL_GetGamepadButton(g, 11)) b |= DM_BTN_UP;
-        if (p_SDL_GetGamepadButton(g, 12)) b |= DM_BTN_DOWN;
-        if (p_SDL_GetGamepadButton(g, 13)) b |= DM_BTN_LEFT;
-        if (p_SDL_GetGamepadButton(g, 14)) b |= DM_BTN_RIGHT;
-        int ax = p_SDL_GetGamepadAxis(g, 0), ay = -p_SDL_GetGamepadAxis(g, 1);
-        int bx = p_SDL_GetGamepadAxis(g, 2), by = -p_SDL_GetGamepadAxis(g, 3);
-        if (p_SDL_GetGamepadAxis(g, 4) > 8000) b |= DM_BTN_ZL;
-        if (p_SDL_GetGamepadAxis(g, 5) > 8000) b |= DM_BTN_ZR;
-        w->last_pad = b;
-        haptics_apply(w);
-        if (w->session == WIN_NONE) {
-            if (dm_pad_set_player) dm_pad_set_player(0, b, ax, ay, bx, by);
-            if (dm_pad_players) dm_pad_players(1);
+        uint32_t mask = 0;
+        for (int p = 0; p < w->npads; p++) {
+            SDL_Gamepad *g = w->pads[p];
+            if (!g) continue;
+            uint64_t b = 0;
+            if (p_SDL_GetGamepadButton(g, 0)) b |= DM_BTN_B;
+            if (p_SDL_GetGamepadButton(g, 1)) b |= DM_BTN_A;
+            if (p_SDL_GetGamepadButton(g, 2)) b |= DM_BTN_Y;
+            if (p_SDL_GetGamepadButton(g, 3)) b |= DM_BTN_X;
+            if (p_SDL_GetGamepadButton(g, 4)) b |= DM_BTN_MINUS;
+            if (p_SDL_GetGamepadButton(g, 6)) b |= DM_BTN_PLUS;
+            if (p_SDL_GetGamepadButton(g, 7)) b |= DM_BTN_LS;
+            if (p_SDL_GetGamepadButton(g, 8)) b |= DM_BTN_RS;
+            if (p_SDL_GetGamepadButton(g, 9)) b |= DM_BTN_L;
+            if (p_SDL_GetGamepadButton(g, 10)) b |= DM_BTN_R;
+            if (p_SDL_GetGamepadButton(g, 11)) b |= DM_BTN_UP;
+            if (p_SDL_GetGamepadButton(g, 12)) b |= DM_BTN_DOWN;
+            if (p_SDL_GetGamepadButton(g, 13)) b |= DM_BTN_LEFT;
+            if (p_SDL_GetGamepadButton(g, 14)) b |= DM_BTN_RIGHT;
+            // Negate in int32_t and clamp to [-DM_STICK_MAX, DM_STICK_MAX]:
+            // negating Sint16 -32768 produces +32768, which wraps to -32768
+            // when packed into int16_t in hle_hid.c (full up -> full down).
+            int32_t ax = (int32_t)p_SDL_GetGamepadAxis(g, 0);
+            int32_t ay = -(int32_t)p_SDL_GetGamepadAxis(g, 1);
+            int32_t bx = (int32_t)p_SDL_GetGamepadAxis(g, 2);
+            int32_t by = -(int32_t)p_SDL_GetGamepadAxis(g, 3);
+            if (ax > DM_STICK_MAX) ax = DM_STICK_MAX; else if (ax < -DM_STICK_MAX) ax = -DM_STICK_MAX;
+            if (ay > DM_STICK_MAX) ay = DM_STICK_MAX; else if (ay < -DM_STICK_MAX) ay = -DM_STICK_MAX;
+            if (bx > DM_STICK_MAX) bx = DM_STICK_MAX; else if (bx < -DM_STICK_MAX) bx = -DM_STICK_MAX;
+            if (by > DM_STICK_MAX) by = DM_STICK_MAX; else if (by < -DM_STICK_MAX) by = -DM_STICK_MAX;
+            if (p_SDL_GetGamepadAxis(g, 4) > 8000) b |= DM_BTN_ZL;
+            if (p_SDL_GetGamepadAxis(g, 5) > 8000) b |= DM_BTN_ZR;
+            if (p == 0) w->last_pad = b;
+            mask |= 1u << p;
+            if (w->session == WIN_NONE && dm_pad_set_player) dm_pad_set_player(p, b, ax, ay, bx, by);
         }
+        haptics_apply(w);
+        if (w->session == WIN_NONE && dm_pad_players) dm_pad_players(mask);
     } else if (dm_pad_players && w->session == WIN_NONE) {
         dm_pad_players(0);
     }

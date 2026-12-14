@@ -33,22 +33,60 @@ typedef int boolean_t;
 static inline mach_port_t mach_task_self(void) { return (mach_port_t)getpid(); }
 static inline mach_port_t mach_thread_self(void) { return 0; }
 
+// Weak hooks for safely reading/writing VM_PFNMAP regions (e.g. Vulkan
+// VK_EXT_map_memory_placed guest heap) where Linux process_vm_readv/writev
+// returns EFAULT because get_user_pages rejects PFNMAP pages.
+extern int nvn_placed_heap_contains(uintptr_t addr, size_t n) __attribute__((weak));
+extern int nx_range_prot(uintptr_t addr, int *prot, int *shared) __attribute__((weak));
+
+static inline int nx_vm_range_accessible(uintptr_t addr, size_t n, int need_prot) {
+    if (!n || addr < 0x1000u || addr + n < addr) return 0;
+    if (nvn_placed_heap_contains && nvn_placed_heap_contains(addr, n)) return 1;
+    if (!nx_range_prot) return 0;
+    uintptr_t page = addr & ~(uintptr_t)0xfffu;
+    uintptr_t end = addr + n;
+    while (page < end) {
+        int prot = 0, shared = 0;
+        if (nx_range_prot(page, &prot, &shared) != 0 || (prot & need_prot) != need_prot)
+            return 0;
+        uintptr_t next = page + 0x1000u;
+        if (next <= page) break;
+        page = next;
+    }
+    return 1;
+}
+
 static inline kern_return_t vm_read_overwrite(mach_port_t task, vm_address_t addr, vm_size_t n, vm_address_t out, vm_size_t *got) {
     (void)task;
+    if (!n) { if (got) *got = 0; return KERN_SUCCESS; }
     struct iovec local = {(void *)out, n};
     struct iovec remote = {(void *)addr, n};
     ssize_t r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-    if (r < 0) { if (got) *got = 0; return KERN_INVALID_ARGUMENT; }
-    if (got) *got = (vm_size_t)r;
-    return r == (ssize_t)n ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+    if (r == (ssize_t)n) {
+        if (got) *got = (vm_size_t)r;
+        return KERN_SUCCESS;
+    }
+    if (r < 0 && errno == EFAULT && nx_vm_range_accessible((uintptr_t)addr, (size_t)n, 1 /* PROT_READ */)) {
+        memcpy((void *)out, (const void *)addr, (size_t)n);
+        if (got) *got = n;
+        return KERN_SUCCESS;
+    }
+    if (got) *got = r > 0 ? (vm_size_t)r : 0;
+    return KERN_INVALID_ARGUMENT;
 }
 
 static inline kern_return_t vm_write(mach_port_t task, vm_address_t addr, vm_address_t data, vm_size_t n) {
     (void)task;
+    if (!n) return KERN_SUCCESS;
     struct iovec local = {(void *)data, n};
     struct iovec remote = {(void *)addr, n};
     ssize_t r = process_vm_writev(getpid(), &local, 1, &remote, 1, 0);
-    return r == (ssize_t)n ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+    if (r == (ssize_t)n) return KERN_SUCCESS;
+    if (r < 0 && errno == EFAULT && nx_vm_range_accessible((uintptr_t)addr, (size_t)n, 2 /* PROT_WRITE */)) {
+        memcpy((void *)addr, (const void *)data, (size_t)n);
+        return KERN_SUCCESS;
+    }
+    return KERN_INVALID_ARGUMENT;
 }
 
 // Thread introspection surface. Linux has no task/thread port API; these

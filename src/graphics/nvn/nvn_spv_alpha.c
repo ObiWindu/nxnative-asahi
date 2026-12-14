@@ -21,7 +21,8 @@ enum {
     SPV_OP_CONSTANT = 43, SPV_OP_SPEC_CONSTANT = 50, SPV_OP_FUNCTION = 54,
     SPV_OP_FUNCTION_END = 56, SPV_OP_VARIABLE = 59, SPV_OP_LOAD = 61,
     SPV_OP_ACCESS_CHAIN = 65, SPV_OP_DECORATE = 71,
-    SPV_OP_SELECT = 169, SPV_OP_INOT_EQUAL = 171, SPV_OP_FORD_EQUAL = 180,
+    SPV_OP_LOGICAL_OR = 166, SPV_OP_SELECT = 169, SPV_OP_IEQUAL = 170,
+    SPV_OP_INOT_EQUAL = 171, SPV_OP_FORD_EQUAL = 180,
     SPV_OP_FORD_LESS = 184, SPV_OP_FORD_GREATER = 186,
     SPV_OP_IADD = 128, SPV_OP_IMUL = 132,
     SPV_OP_SHIFT_LEFT = 196, SPV_OP_BITWISE_AND = 199,
@@ -163,12 +164,13 @@ int nvn_spv_alpha_test(nvn_shader *s) {
     if (!bool_t) bool_t = next++;
     uint32_t c0 = find_const(w, n, uint_t, 0), c1 = find_const(w, n, uint_t, 1),
              c2 = find_const(w, n, uint_t, 2), c4 = find_const(w, n, uint_t, 4),
-             c3 = find_const(w, n, uint_t, 3);
+             c3 = find_const(w, n, uint_t, 3), c7 = find_const(w, n, uint_t, 7);
     if (!c0) c0 = next++;
     if (!c1) c1 = next++;
     if (!c2) c2 = next++;
     if (!c3) c3 = next++;
     if (!c4) c4 = next++;
+    if (!c7) c7 = next++;
     // SpecIds: two unused values, distinct from each other and from every
     // SpecId the translator already declared.
     uint32_t spec_ref = next++, spec_mask = next++, spec_ref_id = 1000, spec_mask_id = 1001;
@@ -197,6 +199,7 @@ int nvn_spv_alpha_test(nvn_shader *s) {
             if (!find_const(w, n, uint_t, 2)) { a[0] = uint_t; a[1] = c2; a[2] = 2; op(&out, SPV_OP_CONSTANT, a, 3); }
             if (!find_const(w, n, uint_t, 3)) { a[0] = uint_t; a[1] = c3; a[2] = 3; op(&out, SPV_OP_CONSTANT, a, 3); }
             if (!find_const(w, n, uint_t, 4)) { a[0] = uint_t; a[1] = c4; a[2] = 4; op(&out, SPV_OP_CONSTANT, a, 3); }
+            if (!find_const(w, n, uint_t, 7)) { a[0] = uint_t; a[1] = c7; a[2] = 7; op(&out, SPV_OP_CONSTANT, a, 3); }
             a[0] = flt; a[1] = spec_ref; a[2] = 0; op(&out, SPV_OP_SPEC_CONSTANT, a, 3);
             a[0] = uint_t; a[1] = spec_mask; a[2] = 7; op(&out, SPV_OP_SPEC_CONSTANT, a, 3);
         }
@@ -205,7 +208,8 @@ int nvn_spv_alpha_test(nvn_shader *s) {
         if (o == SPV_OP_RETURN && in_entry) {
             uint32_t pa = next++, alpha = next++, lt = next++, eq = next++, gt = next++;
             uint32_t lti = next++, eqi = next++, gti = next++, eq2 = next++, gt4 = next++;
-            uint32_t bits = next++, one = next++, andv = next++, pass = next++;
+            uint32_t bits = next++, one = next++, andv = next++, pass_cmp = next++;
+            uint32_t is_always = next++, pass = next++;
             uint32_t kill = next++, merge = next++;
             uint32_t a[6];
             a[0] = ptr_float; a[1] = pa; a[2] = var; a[3] = c3;
@@ -235,8 +239,14 @@ int nvn_spv_alpha_test(nvn_shader *s) {
             op(&out, SPV_OP_IADD, a, 4);
             a[0] = uint_t; a[1] = andv; a[2] = one; a[3] = spec_mask;
             op(&out, SPV_OP_BITWISE_AND, a, 4);
-            a[0] = bool_t; a[1] = pass; a[2] = andv; a[3] = c0;
+            a[0] = bool_t; a[1] = pass_cmp; a[2] = andv; a[3] = c0;
             op(&out, SPV_OP_INOT_EQUAL, a, 4);
+            // ALWAYS (mask == 7) must pass even when alpha is NaN/uninitialized,
+            // and lets the driver constant-fold away OpKill when alpha test is off.
+            a[0] = bool_t; a[1] = is_always; a[2] = spec_mask; a[3] = c7;
+            op(&out, SPV_OP_IEQUAL, a, 4);
+            a[0] = bool_t; a[1] = pass; a[2] = pass_cmp; a[3] = is_always;
+            op(&out, SPV_OP_LOGICAL_OR, a, 4);
             a[0] = merge; a[1] = 0;
             op(&out, SPV_OP_SELECTION_MERGE, a, 2);
             a[0] = pass; a[1] = merge; a[2] = kill;

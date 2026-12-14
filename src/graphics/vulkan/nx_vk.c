@@ -1032,9 +1032,23 @@ static int swap_create(NxVk *vk, int prefer_unorm) {
     VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
     if (pms) {
         vkGetPhysicalDeviceSurfacePresentModesKHR(vk->physical, vk->surface, &npm, pms);
-        int has_fifo = 0;
-        for (uint32_t i = 0; i < npm; i++) if (pms[i] == VK_PRESENT_MODE_FIFO_KHR) has_fifo = 1;
-        if (!has_fifo && npm) mode = pms[0];
+        int has_fifo = 0, has_mailbox = 0, has_immediate = 0, has_relaxed = 0;
+        for (uint32_t i = 0; i < npm; i++) {
+            if (pms[i] == VK_PRESENT_MODE_FIFO_KHR) has_fifo = 1;
+            else if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) has_mailbox = 1;
+            else if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_immediate = 1;
+            else if (pms[i] == VK_PRESENT_MODE_FIFO_RELAXED_KHR) has_relaxed = 1;
+        }
+        // Prefer MAILBOX (tear-free triple buffering without VSync acquire stalls
+        // that fight hle_nvn.c's frame-step pacing); allow NX_VK_PRESENT_MODE override.
+        const char *pm = nx_env("NX_VK_PRESENT_MODE");
+        if (pm && !strcmp(pm, "fifo") && has_fifo) mode = VK_PRESENT_MODE_FIFO_KHR;
+        else if (pm && !strcmp(pm, "immediate") && has_immediate) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (pm && !strcmp(pm, "relaxed") && has_relaxed) mode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+        else if (has_mailbox) mode = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if (has_relaxed) mode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+        else if (has_fifo) mode = VK_PRESENT_MODE_FIFO_KHR;
+        else if (npm) mode = pms[0];
         free(pms);
     }
     VkExtent2D extent = caps.currentExtent;
@@ -1135,7 +1149,8 @@ static void expo_teardown(NxVk *vk) {
     vk->expo_pool = VK_NULL_HANDLE;
     vk->expo_set_layout = VK_NULL_HANDLE;
     vk->expo_sampler = VK_NULL_HANDLE;
-    vk->expo_sets[0] = vk->expo_sets[1] = VK_NULL_HANDLE;
+    for (size_t i = 0; i < sizeof vk->expo_sets / sizeof *vk->expo_sets; i++)
+        vk->expo_sets[i] = VK_NULL_HANDLE;
     vk->expo_swapchain = VK_NULL_HANDLE;
     vk->expo_format = VK_FORMAT_UNDEFINED;
 }
@@ -1239,10 +1254,10 @@ static int expo_setup(NxVk *vk) {
             gpi.renderPass = vk->expo_rp;
             gpi.subpass = 0;
             ok = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpi, NULL, &vk->expo_pipe) == VK_SUCCESS;
-            VkDescriptorPoolSize psz = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+            VkDescriptorPoolSize psz = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
             VkDescriptorPoolCreateInfo pool = {0};
             pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            pool.maxSets = 2;
+            pool.maxSets = 4;
             pool.poolSizeCount = 1; pool.pPoolSizes = &psz;
             ok = ok && vkCreateDescriptorPool(dev, &pool, NULL, &vk->expo_pool) == VK_SUCCESS;
             if (ok) {
@@ -1250,8 +1265,8 @@ static int expo_setup(NxVk *vk) {
                 ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
                 ai.descriptorPool = vk->expo_pool;
                 ai.descriptorSetCount = 1; ai.pSetLayouts = &setl;
-                ok = vkAllocateDescriptorSets(dev, &ai, &vk->expo_sets[0]) == VK_SUCCESS &&
-                     vkAllocateDescriptorSets(dev, &ai, &vk->expo_sets[1]) == VK_SUCCESS;
+                for (size_t si = 0; si < sizeof vk->expo_sets / sizeof *vk->expo_sets && ok; si++)
+                    ok = vkAllocateDescriptorSets(dev, &ai, &vk->expo_sets[si]) == VK_SUCCESS;
             }
         }
     }

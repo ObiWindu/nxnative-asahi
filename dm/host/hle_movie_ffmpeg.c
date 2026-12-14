@@ -227,9 +227,10 @@ static int to_nv12(const AVFrame *f, uint8_t *dst, int w, int h) {
     (void)sw2; (void)sh2;
     for (int y = 0; y < h; y += 2) {
         uint8_t *orow = uv + (size_t)(y / 2) * w;
+        if (y >= sh) { memset(orow, 128, (size_t)w); continue; }
         for (int x = 0; x < w; x += 2) {
-            int cy = y / sy, cx = x / sx;
-            const uint8_t *u = px(up, us, x, y, sx, sy), *v = vp ? px(vp, vs, x, y, sx, sy) : u; (void)cx; (void)cy;
+            if (x >= sw) { orow[x] = 128; orow[x + 1] = 128; continue; }
+            const uint8_t *u = px(up, us, x, y, sx, sy), *v = vp ? px(vp, vs, x, y, sx, sy) : u;
             orow[x] = *u; orow[x + 1] = *v;
         }
     }

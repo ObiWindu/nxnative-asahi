@@ -75,7 +75,7 @@ typedef struct {
     VkBool32 swap_present_pending[8];
     uint32_t swap_present_cursor;
     VkBool32 swap_maintenance;
-    NxVkPresentSlot present_slots[2];
+    NxVkPresentSlot present_slots[4];
     uint64_t present_ticket;
     int swap_dirty;
     VkImageUsageFlags swap_usage;
@@ -86,7 +86,7 @@ typedef struct {
     VkRenderPass expo_rp;
     VkDescriptorPool expo_pool;
     VkDescriptorSetLayout expo_set_layout;
-    VkDescriptorSet expo_sets[2];
+    VkDescriptorSet expo_sets[4];
     VkSampler expo_sampler;
     VkFramebuffer expo_fbs[8];
     VkImageView expo_swap_views[8];

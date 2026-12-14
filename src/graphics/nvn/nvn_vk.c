@@ -72,6 +72,7 @@ typedef struct tex_ent {
     int can_sample;                   // the format supports sampled reads
     int can_storage;                  // this image was created for storage access
     int block_attachment;             // an uncompressed attachment view may write the blocks
+    int recycled_dirty;               // recycled from img_pool; zero-clear before uninitialized attachment load
     int has_ikey;
     VkImageType ikey_type;
     uint32_t ikey_w, ikey_h, ikey_d;
@@ -1677,11 +1678,13 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
         }
     }
     img_pool_key ikey = {image_type, e->fmt, extent.width, extent.height, extent.depth, levels, layers, samples, image_flags, usage};
-    if (!img_pool_take(&ikey, &e->img, &e->mem)) {
+    int recycled = img_pool_take(&ikey, &e->img, &e->mem);
+    if (!recycled) {
         if (nx_vk_create_image(&g_vk, image_type, e->fmt, extent, levels, layers, samples, VK_IMAGE_TILING_OPTIMAL, image_flags,
                                usage, VK_IMAGE_LAYOUT_UNDEFINED, &e->img, &e->mem) != 0) return NULL;
         g_dbg_img_create++;
     }
+    e->recycled_dirty = recycled;
     e->has_ikey = 1;
     e->ikey_type = image_type;
     e->ikey_w = extent.width; e->ikey_h = extent.height; e->ikey_d = extent.depth;
@@ -1801,10 +1804,19 @@ typedef struct {
 static heap_chunk g_heap_chunks[MAX_HEAP_CHUNKS];
 static void mirror_retire_locked(VkBuffer buf, VkDeviceMemory mem);
 static int g_heap_nchunks;
-static uint64_t g_heap_placed_base, g_heap_placed_end;
+static _Atomic uint64_t g_heap_placed_base, g_heap_placed_end;
+
+int nvn_placed_heap_contains(uintptr_t addr, size_t n) {
+    if (!n) return 0;
+    uint64_t lo = atomic_load_explicit(&g_heap_placed_base, memory_order_acquire);
+    uint64_t hi = atomic_load_explicit(&g_heap_placed_end, memory_order_acquire);
+    return lo && hi > lo && (uint64_t)addr >= lo && (uint64_t)addr <= hi && (uint64_t)n <= hi - (uint64_t)addr;
+}
 
 static int heap_covered_locked(uint64_t lo, uint64_t hi) {
-    return g_heap_nchunks > 0 && lo >= g_heap_placed_base && hi <= g_heap_placed_end;
+    uint64_t base = atomic_load_explicit(&g_heap_placed_base, memory_order_relaxed);
+    uint64_t end = atomic_load_explicit(&g_heap_placed_end, memory_order_relaxed);
+    return g_heap_nchunks > 0 && lo >= base && hi <= end;
 }
 
 static void heap_chunk_unmap_none(const heap_chunk *c) {
@@ -1839,12 +1851,14 @@ int nvn_guest_heap_resize(void *base, size_t prev_size, size_t new_size) {
 
     if (new_size > prev_size) {
         mu_lock();
-        if (prev_size > 0 && (!g_heap_nchunks || g_heap_placed_base != ubase || g_heap_placed_end != ubase + prev_size)) {
+        uint64_t cur_base = atomic_load_explicit(&g_heap_placed_base, memory_order_relaxed);
+        uint64_t cur_end = atomic_load_explicit(&g_heap_placed_end, memory_order_relaxed);
+        if (prev_size > 0 && (!g_heap_nchunks || cur_base != ubase || cur_end != ubase + prev_size)) {
             mu_unlock();
             return -1;
         }
         int start_chunks = g_heap_nchunks;
-        if (prev_size == 0) g_heap_placed_base = ubase;
+        if (prev_size == 0) atomic_store_explicit(&g_heap_placed_base, ubase, memory_order_relaxed);
         size_t off = prev_size;
         int ok = 1;
         while (off < new_size) {
@@ -1920,7 +1934,7 @@ int nvn_guest_heap_resize(void *base, size_t prev_size, size_t new_size) {
             mu_unlock();
             return -1;
         }
-        g_heap_placed_end = ubase + new_size;
+        atomic_store_explicit(&g_heap_placed_end, ubase + new_size, memory_order_release);
         g_pool_gen++;
         int nchunks = g_heap_nchunks;
         mu_unlock();
@@ -1929,8 +1943,9 @@ int nvn_guest_heap_resize(void *base, size_t prev_size, size_t new_size) {
         return 0;
     } else if (new_size < prev_size) {
         mu_lock();
-        if (!g_heap_nchunks || g_heap_placed_base != ubase) { mu_unlock(); return -1; }
+        if (!g_heap_nchunks || atomic_load_explicit(&g_heap_placed_base, memory_order_relaxed) != ubase) { mu_unlock(); return -1; }
         uint64_t cut = ubase + new_size;
+        atomic_store_explicit(&g_heap_placed_end, cut, memory_order_release);
         while (g_heap_nchunks > 0 && g_heap_chunks[g_heap_nchunks - 1].hi > cut) {
             heap_chunk c = g_heap_chunks[--g_heap_nchunks];
             if (c.lo >= cut) {
@@ -1949,7 +1964,8 @@ int nvn_guest_heap_resize(void *base, size_t prev_size, size_t new_size) {
             }
             mirror_retire_locked(c.buf, c.mem);
         }
-        g_heap_placed_end = g_heap_nchunks ? g_heap_chunks[g_heap_nchunks - 1].hi : g_heap_placed_base;
+        uint64_t new_end = g_heap_nchunks ? g_heap_chunks[g_heap_nchunks - 1].hi : atomic_load_explicit(&g_heap_placed_base, memory_order_relaxed);
+        atomic_store_explicit(&g_heap_placed_end, new_end, memory_order_release);
         g_pool_gen++;
         mu_unlock();
         return 0;
@@ -3238,6 +3254,7 @@ static int upload_guest_texture_impl(const tex_t *t, tex_ent *e) {
         nx_vk_destroy_buffer(&g_vk, buf, mem);
     }
     e->layout = VK_IMAGE_LAYOUT_GENERAL;
+    e->recycled_dirty = 0;
     e->up_valid = 1; e->up_flush = up_flush; e->up_flush_epoch = up_epoch; e->up_size = (size_t)t->L.size;
     return 0;
 }
