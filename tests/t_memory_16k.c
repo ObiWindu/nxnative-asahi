@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -44,6 +46,9 @@ static int child_write_faults(void *addr, int expect_fault) {
     pid_t p = fork();
     if (p < 0) { perror("fork"); return -1; }
     if (!p) {
+        struct rlimit zero = {0, 0};
+        setrlimit(RLIMIT_CORE, &zero);
+        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
         *(volatile uint8_t *)addr = 0x5a;
         _exit(expect_fault ? 1 : 0);   // expected a fault; reaching here means it did not
     }

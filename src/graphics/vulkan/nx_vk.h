@@ -126,6 +126,10 @@ int nx_vk_memory_type(const NxVk *vk, uint32_t type_bits, VkMemoryPropertyFlags 
 int nx_vk_create_buffer(NxVk *vk, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want,
                         VkBuffer *buf, VkDeviceMemory *mem, void **mapped);
 void nx_vk_destroy_buffer(NxVk *vk, VkBuffer buf, VkDeviceMemory mem);
+int nx_vk_format_list_compatible(VkFormat img_fmt, VkFormat view_fmt);
+int nx_vk_create_image_ex(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D extent, uint32_t mips, uint32_t layers,
+                          uint32_t samples, VkImageTiling tiling, VkImageCreateFlags flags, VkImageUsageFlags usage, VkImageLayout initial,
+                          int allow_format_list, int *used_format_list, VkImage *img, VkDeviceMemory *mem);
 int nx_vk_create_image(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D extent, uint32_t mips, uint32_t layers,
                        uint32_t samples, VkImageTiling tiling, VkImageCreateFlags flags, VkImageUsageFlags usage, VkImageLayout initial,
                        VkImage *img, VkDeviceMemory *mem);

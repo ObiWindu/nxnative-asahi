@@ -520,6 +520,9 @@ typedef struct {
     graphics_pipeline_variant variants[GRAPHICS_PIPELINE_VARIANTS];
     VkPipeline cpipe; uint64_t cpipe_key;
     int has_alpha, alpha_ref_id, alpha_mask_id;
+    uint32_t draw_total_desc, draw_write_cap;
+    uint32_t vloc_mask;
+    int has_push;
 } prog_vk;
 static prog_vk *g_pvks;
 static size_t g_npvk, g_cpvk;
@@ -865,8 +868,18 @@ static prog_vk *pvk_get_stages(const prog_t *const stg[6], unsigned mask) {
     VkPipelineLayoutCreateInfo pl = {0};
     pl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pl.setLayoutCount = 1; pl.pSetLayouts = &pv->setl;
-    if (pv->sh[0].push_size || pv->sh[1].push_size || pv->sh[2].push_size || pv->sh[3].push_size || pv->sh[4].push_size || pv->sh[5].push_size) { pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pcr; }
+    if (pv->sh[0].push_size || pv->sh[1].push_size || pv->sh[2].push_size || pv->sh[3].push_size || pv->sh[4].push_size || pv->sh[5].push_size) { pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pcr; pv->has_push = 1; }
     if (vkCreatePipelineLayout(g_vk.device, &pl, NULL, &pv->pl) != VK_SUCCESS) { pv->state = -1; return NULL; }
+    for (int st = 0; st < 5; st++) if (pv->have[st])
+        for (int i = 0; i < pv->sh[st].ndesc; i++) {
+            pv->draw_total_desc += pv->sh[st].desc[i].count ? pv->sh[st].desc[i].count : 1;
+            pv->draw_write_cap++;
+        }
+    if (pv->have[0])
+        for (int i = 0; i < pv->sh[0].nvin; i++) {
+            int loc = pv->sh[0].vin[i].location;
+            if (loc >= 0 && loc < 32) pv->vloc_mask |= 1u << loc;
+        }
     pv->state = 1;
     static int logged;
     if (g_debug || logged++ < 8) {
@@ -1449,7 +1462,10 @@ static VkSampler sampler_get_impl(int sid, uint64_t *generation, int nocmp) {
         ci.maxAnisotropy = p.aniso > 1.0f ? p.aniso : 1.0f;
         ci.compareEnable = !nocmp && p.cmp_mode != NVN_COMPARE_MODE_NONE;
         ci.compareOp = vkcmp(p.cmp_func);
-        ci.minLod = p.lod_min; ci.maxLod = p.lod_max;
+        // NVN_MIN_FILTER_NEAREST / LINEAR disable mipmapping (always sample mip 0).
+        int no_mip = (p.minf == NVN_MIN_FILTER_NEAREST || p.minf == NVN_MIN_FILTER_LINEAR);
+        ci.minLod = no_mip ? 0.0f : p.lod_min;
+        ci.maxLod = no_mip ? 0.25f : p.lod_max;
         // Vulkan provides three fixed float border colors. Pick the closest
         // one when the guest requests a color outside that set.
         static const float colors[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
@@ -1638,7 +1654,14 @@ static VkComponentSwizzle nvn_swz_vk(uint8_t s) {
 // attachment for each of a frame's ~500 draws: on a tile-based Apple GPU that
 // was the frame's whole GPU cost. The pass closes when the attachments or the
 // command buffer change, before any copy/clear/dispatch, and at submission.
-static struct { int on; VkCommandBuffer cb; VkRenderPass rp; VkFramebuffer fb; uint32_t w, h, nv; VkImageView views[9]; } g_rp;
+static struct { int on; VkCommandBuffer cb; VkRenderPass rp; VkFramebuffer fb; uint32_t w, h, nv; VkImageView views[9]; tex_ent *lin_rt[8]; uint32_t nlin_rt; int lin_has_rect; uint32_t lin_x0, lin_y0, lin_x1, lin_y1; } g_rp;
+static int linear_tex_cpu_visible(const tex_ent *e) {
+    return e && e->img && e->t.mem &&
+           (e->t.d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) &&
+           e->t.d.target == NVN_TEXTURE_TARGET_2D && e->samples == 1 &&
+           (!e->t.pool || !(e->t.pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS));
+}
+static void linear_tex_readback_record(VkCommandBuffer cb, tex_ent *e, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h);
 
 enum { FB_CACHE_N = 256 };
 typedef struct {
@@ -1747,19 +1770,34 @@ typedef struct { tex_ent *texture; int writable; } nvn_image_use;
 static void desc_cache_reset(void) { g_cur_desc_pv = NULL; g_cur_desc_nw = 0; }
 void nvkd_rp_close(void) {
     if (!g_rp.on) return;
-    sample_end_pass(g_rp.cb, g_active_sample_query);
+    VkCommandBuffer cb = g_rp.cb;
+    tex_ent *lin_rts[8];
+    uint32_t nlin = g_rp.nlin_rt;
+    int lin_has_rect = g_rp.lin_has_rect;
+    uint32_t lx0 = g_rp.lin_x0, ly0 = g_rp.lin_y0, lx1 = g_rp.lin_x1, ly1 = g_rp.lin_y1;
+    if (nlin) memcpy(lin_rts, g_rp.lin_rt, nlin * sizeof lin_rts[0]);
+    sample_end_pass(cb, g_active_sample_query);
     g_active_sample_query = VK_NULL_HANDLE;
-    vkCmdEndRenderPass(g_rp.cb);
+    vkCmdEndRenderPass(cb);
     memset(&g_rp, 0, sizeof g_rp);
     g_cur_pipe = VK_NULL_HANDLE; g_cur_vp_valid = g_cur_sc_valid = g_cur_stencil_valid = 0;
     g_cur_st_masks_valid = g_cur_blend_const_valid = g_cur_dbias_valid = g_cur_line_width_valid = 0;
     memset(g_cur_vbuf_valid, 0, sizeof g_cur_vbuf_valid); g_cur_ibuf_valid = 0; g_cur_dummy_stream = -1;
     desc_cache_reset();
+    for (uint32_t i = 0; i < nlin; i++) {
+        if (lin_has_rect) {
+            if (lx1 > lx0 && ly1 > ly0)
+                linear_tex_readback_record(cb, lin_rts[i], lx0, ly0, lx1 - lx0, ly1 - ly0);
+        } else {
+            linear_tex_readback_record(cb, lin_rts[i], 0, 0, 0, 0);
+        }
+    }
 }
 
 // A finalized texture's cached views are unreachable (serials are never
 // reused); drop them so no view outlives its image. Called under the replay lock.
 void nvn_views_drop_serial(uint64_t serial) {
+    g_rt_cache_valid = 0;
     for (int i = 0; i < TV_MEMO_N; i++)
         if (g_tv_memo[i].serial == serial) memset(&g_tv_memo[i], 0, sizeof g_tv_memo[i]);
     int removed = 0;
@@ -1773,6 +1811,93 @@ void nvn_views_drop_serial(uint64_t serial) {
 
 static uint64_t g_sampled_view_generation;
 
+static void tex_drop_format_list(tex_ent *e) {
+    if (!e || !e->has_fmt_list || !e->img) return;
+    VkExtent3D extent = {
+        e->t.d.width ? e->t.d.width : 1,
+        e->t.d.height ? e->t.d.height : 1,
+        (e->t.d.target == NVN_TEXTURE_TARGET_3D && e->t.d.depth) ? e->t.d.depth : 1,
+    };
+    VkImageType itype = e->has_ikey ? e->ikey_type : (e->t.d.target == NVN_TEXTURE_TARGET_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D);
+    VkImageCreateFlags iflags = e->has_ikey ? e->ikey_flags : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    VkImageUsageFlags iusage = e->has_ikey ? e->ikey_usage : (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    VkImage new_img = VK_NULL_HANDLE;
+    VkDeviceMemory new_mem = VK_NULL_HANDLE;
+    if (nx_vk_create_image_ex(&g_vk, itype, e->fmt, extent, e->levels, e->layers, e->samples,
+                              VK_IMAGE_TILING_OPTIMAL, iflags, iusage, VK_IMAGE_LAYOUT_UNDEFINED,
+                              0, NULL, &new_img, &new_mem) != 0)
+        return;
+    VkImageViewCreateInfo vi = {0};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = new_img; vi.viewType = e->view_type; vi.format = e->fmt;
+    vi.subresourceRange = tex_subresources(e);
+    VkImageView new_view = VK_NULL_HANDLE;
+    if (vkCreateImageView(g_vk.device, &vi, NULL, &new_view) != VK_SUCCESS) {
+        nx_vk_destroy_image(&g_vk, new_img, new_mem);
+        return;
+    }
+    VkImageLayout new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (e->gpu_dirty || e->up_valid) {
+        nvkd_rp_close();
+        VkCommandBuffer cb = rp_cb();
+        if (cb) {
+            VkImageSubresourceRange sr = tex_subresources(e);
+            VkImageMemoryBarrier b[2] = {
+                { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                  .oldLayout = e->layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                  .image = e->img, .subresourceRange = sr },
+                { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                  .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                  .image = new_img, .subresourceRange = sr },
+            };
+            tex_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, e, &b[0]);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b[1]);
+            VkExtent3D me = extent;
+            for (uint32_t mip = 0; mip < e->levels; mip++) {
+                VkImageCopy copy = {.extent = me};
+                for (VkImageAspectFlags aspects = e->aspect; aspects; aspects &= aspects - 1) {
+                    VkImageAspectFlags aspect = aspects & (0u - aspects);
+                    copy.srcSubresource = copy.dstSubresource = (VkImageSubresourceLayers){aspect, mip, 0, e->layers};
+                    vkCmdCopyImage(cb, e->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                }
+                if (me.width > 1) me.width /= 2;
+                if (me.height > 1) me.height /= 2;
+                if (me.depth > 1) me.depth /= 2;
+            }
+            VkImageMemoryBarrier b2 = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                .image = new_img, .subresourceRange = sr,
+            };
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b2);
+            new_layout = VK_IMAGE_LAYOUT_GENERAL;
+            rp_done(cb);
+        }
+    }
+    nvn_views_drop_serial(e->serial);
+    if (e->fb) { sub_free_fb(e->fb); e->fb = VK_NULL_HANDLE; }
+    if (e->view) sub_free_iv(e->view);
+    if (e->has_ikey) {
+        img_pool_key ikey = {e->ikey_type, e->fmt, e->ikey_w, e->ikey_h, e->ikey_d, e->levels, e->layers, e->samples, e->ikey_flags, e->ikey_usage, e->has_fmt_list};
+        sub_free_image_keyed(e->img, e->mem, 1, &ikey);
+    } else {
+        sub_free_image(e->img, e->mem);
+    }
+    e->img = new_img; e->mem = new_mem; e->view = new_view;
+    e->layout = new_layout;
+    e->has_fmt_list = 0;
+    e->recycled_dirty = 0;
+    e->plain_view_state = 0;
+    g_sampled_view_generation++;
+    g_dbg_img_create++;
+}
+
 static VkImageView cached_view(tex_ent *e, const view_t *v, VkFormat *fmt_out, int sampled,
                                VkImageViewType requested) {
     uint64_t _tv = prof_start();
@@ -1783,9 +1908,10 @@ static VkImageView cached_view(tex_ent *e, const view_t *v, VkFormat *fmt_out, i
     int plain = !v || (!v->set_format && !v->set_levels && !v->set_layers);
     int fmt = v && v->set_format ? v->format : 0, base = v && v->set_levels ? v->base_level : 0;
     // An attachment selects one mip; the view level count applies to sampling.
-    int levels = sampled ? (v && v->set_levels ? v->nlevels : e->levels) : 1;
+    // In NVN, nlevels == 0 / nlayers == 0 mean "all remaining levels/layers".
+    int levels = sampled ? ((v && v->set_levels && v->nlevels) ? v->nlevels : ((int)e->levels > base ? (int)e->levels - base : 1)) : 1;
     int minl = v && v->set_layers ? v->min_layer : 0;
-    int nlayers = v && v->set_layers ? v->nlayers : ((sampled || !v) ? e->layers : 1);
+    int nlayers = (v && v->set_layers && v->nlayers) ? v->nlayers : ((sampled || !v) ? ((int)e->layers > minl ? (int)e->layers - minl : 1) : 1);
     VkImageViewType type = plain || sampled ? e->view_type : VK_IMAGE_VIEW_TYPE_2D;
     // A one-layer array can feed a shader's non-array image. The view still
     // needs to match the declared SPIR-V type even though the storage aliases.
@@ -1796,6 +1922,8 @@ static VkImageView cached_view(tex_ent *e, const view_t *v, VkFormat *fmt_out, i
     }
     VkFormat vf = fmt ? vkfmt(fmt) : e->fmt;
     if (vf == VK_FORMAT_UNDEFINED) vf = e->fmt;
+    if (e->has_fmt_list && !nx_vk_format_list_compatible(e->fmt, vf))
+        tex_drop_format_list(e);
     if (fmt_out) *fmt_out = vf;
     // A format with no alpha channel (an RGBX texture, read through the RGBA
     // format of the same size) reads alpha as 1. An explicit swizzle wins.
@@ -1901,14 +2029,14 @@ static int feedback_view_overlaps(const tex_ent *e, const view_t *attachment,
                                   const view_t *sampled, VkImageViewType type) {
     uint32_t mip = attachment && attachment->set_levels ? attachment->base_level : 0;
     uint32_t base = sampled && sampled->set_levels ? sampled->base_level : 0;
-    uint32_t levels = sampled && sampled->set_levels ? sampled->nlevels : e->levels;
+    uint32_t levels = (sampled && sampled->set_levels && sampled->nlevels) ? sampled->nlevels : (e->levels > base ? e->levels - base : 1);
     if (mip < base || mip - base >= levels) return 0;
     if (e->view_type == VK_IMAGE_VIEW_TYPE_3D) return 1;
 
     uint32_t layer = attachment && attachment->set_layers ? attachment->min_layer : 0;
-    uint32_t layers = attachment && attachment->set_layers ? attachment->nlayers : e->layers;
+    uint32_t layers = (attachment && attachment->set_layers && attachment->nlayers) ? attachment->nlayers : (e->layers > layer ? e->layers - layer : 1);
     uint32_t first = sampled && sampled->set_layers ? sampled->min_layer : 0;
-    uint32_t count = sampled && sampled->set_layers ? sampled->nlayers : e->layers;
+    uint32_t count = (sampled && sampled->set_layers && sampled->nlayers) ? sampled->nlayers : (e->layers > first ? e->layers - first : 1);
     if (type == VK_IMAGE_VIEW_TYPE_2D) count = 1;
     return layer < first + count && first < layer + layers;
 }
@@ -2410,13 +2538,15 @@ static tex_ent *texid_image(int id, VkImageViewType type, VkImageView *view, con
             if (!fe->live || fe->serial != fc->serial) goto fast_miss;
             int plain = !fc->has_view && (type == fe->view_type || type == VK_IMAGE_VIEW_TYPE_MAX_ENUM) &&
                         fe->plain_view_state == 1;
-            int cached = fc->has_view && fc->view && fc->img == fe->img && fc->vtype == type &&
+            int cached = fc->view && fc->img == fe->img && fc->vtype == (int)type &&
                          fc->view_generation == g_sampled_view_generation;
             // Freshness: the global flush epoch moves on any flush anywhere, so
             // fall back to this texture's own flush stamp (as tex_stale does)
-            // before taking the slow path.
+            // before taking the slow path. Only virtual-pool textures depend on
+            // nvn_sparse_gen().
+            int is_virtual = fe->t.pool && (fe->t.pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL);
             int fresh = fe->gpu_dirty;
-            if (!fresh && fe->up_valid && !nvn_sparse_gen()) {
+            if (!fresh && fe->up_valid && (!is_virtual || !nvn_sparse_gen())) {
                 if (fe->up_flush_epoch == nvn_flush_epoch()) fresh = 1;
                 else if (fe->t.mem && fe->up_size == fe->t.L.size &&
                          nvn_flush_stamp(fe->t.mem, fe->t.L.size) == fe->up_flush) fresh = 1;
@@ -2850,6 +2980,13 @@ typedef struct {
 static ubo_cache_ent g_ubo_cache[UBO_CACHE_N];
 static idx_cache_ent g_idx_cache[IDX_CACHE_N];
 static vtx_cache_ent g_vtx_cache[VTX_CACHE_BUCKETS][2];
+typedef struct {
+    int valid;
+    uint64_t gen;
+    VkBuffer buf;
+    VkDeviceSize offset;
+} drv_cache_ent;
+static drv_cache_ent g_drv_cache[3][6];
 static uint64_t g_ubo_used[UBO_CACHE_N / 64];
 static uint64_t g_idx_used[IDX_CACHE_N / 64];
 static uint64_t g_vtx_used[(VTX_CACHE_BUCKETS * 2) / 64];
@@ -2869,6 +3006,7 @@ static void staging_cache_clear(void) {
     memset(g_ubo_cache, 0, sizeof g_ubo_cache);
     memset(g_idx_cache, 0, sizeof g_idx_cache);
     memset(g_vtx_cache, 0, sizeof g_vtx_cache);
+    memset(g_drv_cache, 0, sizeof g_drv_cache);
     memset(g_ubo_used, 0, sizeof g_ubo_used);
     memset(g_idx_used, 0, sizeof g_idx_used);
     memset(g_vtx_used, 0, sizeof g_vtx_used);
@@ -3015,7 +3153,13 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
         di = &resolved_di;
     }
     uint64_t _tp = prof_start();
-    prog_vk *pv = pvk_get_stages(stg, 0x1fu);   // the draw stages, not a bound compute program
+    prog_vk *pv = NULL;
+    if (stg == g_bound_stage && g_draw_pvk_idx && g_draw_pvk_idx <= g_npvk) {
+        pv = &g_pvks[g_draw_pvk_idx - 1];
+    } else {
+        pv = pvk_get_stages(stg, 0x1fu);   // the draw stages, not a bound compute program
+        if (pv && stg == g_bound_stage) g_draw_pvk_idx = (size_t)(pv - g_pvks) + 1;
+    }
     prof_add(PROF_STAGES, _tp);
     if (g_debug) LOG("[nvn/vk] draw: program %llu pv %p rt %d count %d", pv ? (unsigned long long)pv->serial : 0ull, (void *)pv, g_rt.n, indexed ? di->count : da->count);
     if (!pv) return;
@@ -3067,15 +3211,51 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
             }
         }
     }
+    static struct {
+        int ncolor;
+        VkFormat color[8];
+        tex_ent *ce[8];
+        VkImageView views[9];
+        uint32_t nv, dww, dhh, samples;
+        tex_ent *de;
+        VkFormat depth_fmt;
+        VkImageView depth_view;
+        VkRenderPass rp;
+        uint32_t chmask;
+        uint64_t retire_gen;
+    } rtc;
     VkFormat color[8]; tex_ent *ce[8] = {0};
     VkImageView views[9]; uint32_t nv = 0;
     uint32_t dww = 1, dhh = 1;
+    uint32_t samples = 1;
+    tex_ent *de = NULL; VkFormat depth_fmt = VK_FORMAT_UNDEFINED; VkImageView depth_view = VK_NULL_HANDLE;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    uint64_t cur_rgen = atomic_load_explicit(&g_tex_retire_gen, memory_order_relaxed);
+    if (g_rt_cache_valid && !trace_draw && rtc.chmask == g_st.chmask.mask && rtc.retire_gen == cur_rgen) {
+        ncolor = rtc.ncolor;
+        if (ncolor) {
+            memcpy(color, rtc.color, (size_t)ncolor * sizeof color[0]);
+            memcpy(ce, rtc.ce, (size_t)ncolor * sizeof ce[0]);
+        }
+        nv = rtc.nv;
+        if (nv) memcpy(views, rtc.views, (size_t)nv * sizeof views[0]);
+        dww = rtc.dww; dhh = rtc.dhh; samples = rtc.samples;
+        de = rtc.de; depth_fmt = rtc.depth_fmt; depth_view = rtc.depth_view;
+        rp = rtc.rp;
+    } else {
     for (int i = 0; i < ncolor; i++) {
         const tex_t *texture = g_rt.color[i];
         if (!texture) { ncolor = i; break; }
         ce[i] = tex_ensure(texture);
         if (!ce[i]) return;
         const view_t *view = g_rt.has_cview[i] ? &g_rt.cview[i] : NULL;
+        view_t alias_view;
+        if (texture->d.format != ce[i]->t.d.format && (!view || !view->set_format)) {
+            alias_view = view ? *view : (view_t){0};
+            alias_view.set_format = 1;
+            alias_view.format = texture->d.format;
+            view = &alias_view;
+        }
         int view_format = view && view->set_format ? view->format : texture->d.format;
         int bw = 1, bh = 1, block_view = 0;
         if (ce[i]->block_attachment && view_format != texture->d.format && vkfmt(view_format) != VK_FORMAT_UNDEFINED) {
@@ -3115,8 +3295,7 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
         views[nv++] = attachment;
     }
     if (!ncolor && !g_rt.depth) return;
-    uint32_t samples = ncolor ? ce[0]->samples : 1;
-    tex_ent *de = NULL; VkFormat depth_fmt = VK_FORMAT_UNDEFINED; VkImageView depth_view = VK_NULL_HANDLE;
+    samples = ncolor ? ce[0]->samples : 1;
     if (g_rt.depth) { de = tex_ensure(g_rt.depth); if (de && !de->can_attach) {
         static int warned;
         if (!warned++) LOG("[RED] [nvn/vk] depth target format %d cannot be a render target on this device; the draw is dropped",
@@ -3133,7 +3312,15 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
             if (!dhh) dhh = 1;
             samples = de->samples;
         }
-        depth_view = cached_view(de, g_rt.has_dview ? &g_rt.dview : NULL, &depth_fmt, 0, VK_IMAGE_VIEW_TYPE_MAX_ENUM);
+        const view_t *dview = g_rt.has_dview ? &g_rt.dview : NULL;
+        view_t alias_dview;
+        if (g_rt.depth->d.format != de->t.d.format && (!dview || !dview->set_format)) {
+            alias_dview = dview ? *dview : (view_t){0};
+            alias_dview.set_format = 1;
+            alias_dview.format = g_rt.depth->d.format;
+            dview = &alias_dview;
+        }
+        depth_view = cached_view(de, dview, &depth_fmt, 0, VK_IMAGE_VIEW_TYPE_MAX_ENUM);
         if (!depth_view) return;
     }
     if (trace_draw && de && de->t.d.width == 896 && de->t.d.format == NVN_FORMAT_DEPTH16)
@@ -3157,8 +3344,22 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
             last_color = c0; last_depth = ds;
         }
     }
-    VkRenderPass rp = rp_get(ncolor, color, depth_fmt, samples);
+    rp = rp_get(ncolor, color, depth_fmt, samples);
     if (!rp) return;
+    rtc.ncolor = ncolor;
+    if (ncolor) {
+        memcpy(rtc.color, color, (size_t)ncolor * sizeof color[0]);
+        memcpy(rtc.ce, ce, (size_t)ncolor * sizeof ce[0]);
+    }
+    rtc.nv = nv;
+    if (nv) memcpy(rtc.views, views, (size_t)nv * sizeof views[0]);
+    rtc.dww = dww; rtc.dhh = dhh; rtc.samples = samples;
+    rtc.de = de; rtc.depth_fmt = depth_fmt; rtc.depth_view = depth_view;
+    rtc.rp = rp;
+    rtc.chmask = g_st.chmask.mask;
+    rtc.retire_gen = atomic_load_explicit(&g_tex_retire_gen, memory_order_relaxed);
+    g_rt_cache_valid = 1;
+    }
     int prim = da ? da->prim : di->prim;
     int expand_prim = prim == NVN_DRAW_PRIMITIVE_QUADS || prim == NVN_DRAW_PRIMITIVE_QUAD_STRIP ||
                       prim == NVN_DRAW_PRIMITIVE_POLYGON || prim == NVN_DRAW_PRIMITIVE_LINE_LOOP;
@@ -3179,6 +3380,17 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
         const float *fv = (const float *)(uintptr_t)g_st.vbuf[0].address;
         if (fv) LOG("[nvn/vk] draw: first vertices %g %g, %g %g, %g %g", fv[0], fv[1], fv[2], fv[3], fv[4], fv[5]);
     }
+    // A CPU-visible linear render target (e.g. BotW's 256x256 R16 heightmap
+    // clipmap rings) may be recreated over existing guest pool memory and
+    // updated only inside a scissored strip. Upload its guest memory before
+    // the first draw so pixels outside the scissor are preserved on readback.
+    for (int i = 0; i < ncolor; i++) if (color[i] != VK_FORMAT_UNDEFINED && linear_tex_cpu_visible(ce[i]) && !ce[i]->gpu_dirty && !ce[i]->up_valid) {
+        nvkd_rp_close();
+        if (linear_readback_overlaps(ce[i]->t.mem, ce[i]->t.L.size)) sub_flush();
+        upload_guest_texture(&ce[i]->t, ce[i]);
+        ce[i]->recycled_dirty = 0;
+    }
+
     VkCommandBuffer cb = rp_cb();
     if (!cb) return;
 
@@ -3252,12 +3464,7 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
 
 
     // Descriptors: one set for all stages, built from each stage's reflection.
-    uint32_t total = 0, write_cap = 0;
-    for (int st = 0; st < 5; st++) if (pv->have[st])
-        for (int i = 0; i < pv->sh[st].ndesc; i++) {
-            total += pv->sh[st].desc[i].count ? pv->sh[st].desc[i].count : 1;
-            write_cap++;
-        }
+    uint32_t total = pv->draw_total_desc, write_cap = pv->draw_write_cap;
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (write_cap && !pv->push_descriptors) {
         VkDescriptorPool pool = batch_desc_pool();
@@ -3287,9 +3494,6 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
     if (!wr || !bvs || !hb || !tbufs || !bi || !ii || !image_uses) {
         rp_done(cb); return;
     }
-    memset(wr, 0, write_slots * sizeof *wr);
-    memset(hb, 0, write_slots * sizeof *hb);
-    memset(tbufs, 0, write_slots * sizeof *tbufs);
     if (g_profile || trace_draw) g_sub_draws++;
     { extern uint64_t g_last_window_draw; if (ncolor && g_rt.color[0] && g_rt.color[0]->serial >= 2 && g_rt.color[0]->serial <= 4) g_last_window_draw = g_rt.color[0]->serial; }
     if (trace_draw) {
@@ -3380,6 +3584,22 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
                 }
                 break;
             case NVDK_DRVCB: {
+                if (uniform && (r->bank == 0 || r->bank == 2)) {
+                    drv_cache_ent *dc = &g_drv_cache[r->bank][st];
+                    uint64_t gen = g_drv_gen[r->bank][st];
+                    if (dc->valid && dc->gen == gen) {
+                        buf = dc->buf; offset = dc->offset; range = DMSH_DRV_SIZE;
+                        break;
+                    }
+                    hbuf *b = &hb[nhb];
+                    if (make_uniform(b, NULL, DMSH_DRV_SIZE) != 0) { ok = 0; break; }
+                    drv_fill(b->map, r->bank, st, sh->key);
+                    if (g_profile) g_prof_drv_b += DMSH_DRV_SIZE;
+                    dc->valid = 1; dc->gen = gen; dc->buf = b->buf; dc->offset = b->offset;
+                    g_staging_cache_active = 1;
+                    nhb++; buf = b->buf;
+                    break;
+                }
                 hbuf *b = &hb[nhb];
                 if (make_uniform(b, NULL, DMSH_DRV_SIZE) != 0) { ok = 0; break; }
                 drv_fill(b->map, r->bank, st, sh->key);
@@ -3998,6 +4218,11 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
             g_rp.on = 1; g_rp.cb = cb; g_rp.rp = rp; g_rp.fb = fb;
             g_rp.w = dww; g_rp.h = dhh; g_rp.nv = nv;
             memcpy(g_rp.views, views, nv * sizeof *views);
+            g_rp.nlin_rt = 0;
+            for (int i = 0; i < ncolor; i++) {
+                if (color[i] != VK_FORMAT_UNDEFINED && linear_tex_cpu_visible(ce[i]) && g_rp.nlin_rt < 8)
+                    g_rp.lin_rt[g_rp.nlin_rt++] = ce[i];
+            }
             prof_add(PROF_FB, _tfb);
         }
     }
@@ -4016,11 +4241,13 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
                         if (w->descriptorCount == 1 && !w->pTexelBufferView &&
                             cd->binding == w->dstBinding && cd->type == w->descriptorType) {
                             if (w->pBufferInfo) {
-                                same = memcmp(&cd->b, w->pBufferInfo, sizeof cd->b) == 0;
-                                if (!same) cd->b = *w->pBufferInfo;
+                                const VkDescriptorBufferInfo *nb = w->pBufferInfo;
+                                same = cd->b.buffer == nb->buffer && cd->b.offset == nb->offset && cd->b.range == nb->range;
+                                if (!same) cd->b = *nb;
                             } else if (w->pImageInfo) {
-                                same = memcmp(&cd->i, w->pImageInfo, sizeof cd->i) == 0;
-                                if (!same) cd->i = *w->pImageInfo;
+                                const VkDescriptorImageInfo *ni = w->pImageInfo;
+                                same = cd->i.imageView == ni->imageView && cd->i.sampler == ni->sampler && cd->i.imageLayout == ni->imageLayout;
+                                if (!same) cd->i = *ni;
                             }
                         } else {
                             cd->binding = UINT32_MAX;
@@ -4056,8 +4283,7 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
                 desc_cache_reset();
             }
         }
-        if ((pv->sh[0].push_size || pv->sh[1].push_size || pv->sh[2].push_size || pv->sh[3].push_size || pv->sh[4].push_size) &&
-            (g_push_dirty || g_cur_push_pl != pv->pl)) {
+        if (pv->has_push && (g_push_dirty || g_cur_push_pl != pv->pl)) {
             vkCmdPushConstants(cb, pv->pl, pv->push_stages, 0, 256, g_st.push[0]);
             g_push_dirty = 0;
             g_cur_push_pl = pv->pl;
@@ -4094,6 +4320,19 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
             sc = (VkRect2D){{(int32_t)sx0, (int32_t)sy0}, {(uint32_t)(sx1 - sx0), (uint32_t)(sy1 - sy0)}};
         } else {
             sc = (VkRect2D){{0, 0}, {dww, dhh}};
+        }
+        if (g_rp.nlin_rt) {
+            uint32_t sx0 = (uint32_t)sc.offset.x, sy0 = (uint32_t)sc.offset.y;
+            uint32_t sx1 = sx0 + sc.extent.width, sy1 = sy0 + sc.extent.height;
+            if (!g_rp.lin_has_rect) {
+                g_rp.lin_x0 = sx0; g_rp.lin_y0 = sy0; g_rp.lin_x1 = sx1; g_rp.lin_y1 = sy1;
+                g_rp.lin_has_rect = 1;
+            } else {
+                if (sx0 < g_rp.lin_x0) g_rp.lin_x0 = sx0;
+                if (sy0 < g_rp.lin_y0) g_rp.lin_y0 = sy0;
+                if (sx1 > g_rp.lin_x1) g_rp.lin_x1 = sx1;
+                if (sy1 > g_rp.lin_y1) g_rp.lin_y1 = sy1;
+            }
         }
         if (!g_cur_vp_valid || memcmp(&g_cur_vp, &vp, sizeof vp)) { vkCmdSetViewport(cb, 0, 1, &vp); g_cur_vp = vp; g_cur_vp_valid = 1; }
         if (!g_cur_sc_valid || g_cur_sc.offset.x != sc.offset.x || g_cur_sc.offset.y != sc.offset.y ||
@@ -4175,10 +4414,11 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
         {
             // The same first-unused-stream choice pvk_pipeline made (see it).
             int dummy_stream = -1, any_unbound = 0;
-            for (int i = 0; i < pv->sh[0].nvin; i++) {
-                int loc = pv->sh[0].vin[i].location;
-                if (loc < 0 || loc >= 32) continue;
-                if (!g_st.attr[loc].fmt) any_unbound = 1;
+            uint32_t m = pv->vloc_mask;
+            while (m) {
+                int loc = __builtin_ctz(m);
+                m &= m - 1;
+                if (!g_st.attr[loc].fmt) { any_unbound = 1; break; }
             }
             if (any_unbound)
                 for (int s = 0; s < 16; s++) if (!used_stream[s]) { dummy_stream = s; break; }
@@ -4865,9 +5105,9 @@ static int nvn_copy_region_make(const tex_t *t, tex_ent *e, const view_t *view,
     if (!t || !e || !r || !out || !bpp || e->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
         r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0) return -1;
     uint32_t level = view && view->set_levels ? view->base_level : 0;
-    uint32_t nlevels = view && view->set_levels ? view->nlevels : e->levels - level;
+    uint32_t nlevels = (view && view->set_levels && view->nlevels) ? view->nlevels : (e->levels > level ? e->levels - level : 0);
     uint32_t base_layer = view && view->set_layers ? view->min_layer : 0;
-    uint32_t nlayers = view && view->set_layers ? view->nlayers : e->layers - base_layer;
+    uint32_t nlayers = (view && view->set_layers && view->nlayers) ? view->nlayers : (e->layers > base_layer ? e->layers - base_layer : 0);
     if (level >= e->levels || !nlevels || nlevels > e->levels - level ||
         base_layer >= e->layers || !nlayers || nlayers > e->layers - base_layer) return -1;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
@@ -5231,7 +5471,10 @@ static void clear_color_record(const p_clear_color *c) {
         vkCmdClearColorImage(cb, e->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
         copy_transition(cb, e, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        if (linear_tex_cpu_visible(e))
+            linear_tex_readback_record(cb, e, 0, 0, width, height);
         rp_done(cb);
+        if (mip == 0 && e->levels == 1 && (is_3d || (base_layer == 0 && layers == e->layers))) e->recycled_dirty = 0;
         e->gpu_dirty = 1; e->wgen++;
         return;
     }
@@ -5302,9 +5545,60 @@ static void clear_color_record(const p_clear_color *c) {
         sub_free_fb(fb); sub_free_iv(iv);
     }
     e->layout = VK_IMAGE_LAYOUT_GENERAL;
+    if (linear_tex_cpu_visible(e))
+        linear_tex_readback_record(cb, e, x0, y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0));
     rp_done(cb);
     e->gpu_dirty = 1; e->wgen++;
 }
+// Mirror GPU writes to CPU-visible LINEAR / LINEAR_RENDER_TARGET textures back
+// into their guest pool memory asynchronously when the batch retires. On unified
+// Tegra memory (and Metal shared-buffer linear textures) the CPU can read t->mem
+// directly after a fence wait (e.g. BotW's ksys::tera::Core::getHeight sampling
+// 256x256 R16 terrain heightmaps for FootIK).
+static void linear_tex_readback_record(VkCommandBuffer cb, tex_ent *e, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+    if (!cb || !linear_tex_cpu_visible(e)) return;
+    int bw = 1, bh = 1, bpb = nvn_fmt_bpb(e->t.d.format, &bw, &bh);
+    if (!bpb || bw != 1 || bh != 1) return;
+    uint32_t tw = e->t.d.width ? e->t.d.width : 1;
+    uint32_t th = e->t.d.height ? e->t.d.height : 1;
+    if (!w) w = tw;
+    if (!h) h = th;
+    if (x0 >= tw || y0 >= th || w > tw - x0 || h > th - y0) return;
+    size_t dst_pitch = tex_linear_row(&e->t);
+    size_t row_bytes = (size_t)w * (size_t)bpb;
+    if ((size_t)x0 * (size_t)bpb + row_bytes > dst_pitch ||
+        (size_t)(y0 + h) * dst_pitch > e->t.L.size ||
+        !nvn_host_readable((uint64_t)(uintptr_t)e->t.mem, e->t.L.size))
+        return;
+    size_t staging_bytes = row_bytes * (size_t)h;
+    hbuf staging;
+    if (hbuf_make(&staging, NULL, staging_bytes) != 0) return;
+    if (!staging.map) { sub_free_hbuf(&staging); return; }
+    copy_transition(cb, e, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy r = {0};
+    r.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageOffset = (VkOffset3D){(int32_t)x0, (int32_t)y0, 0};
+    r.imageExtent = (VkExtent3D){w, h, 1};
+    vkCmdCopyImageToBuffer(cb, e->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buf, 1, &r);
+    VkBufferMemoryBarrier bb = {0};
+    bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.buffer = staging.buf;
+    bb.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &bb, 0, NULL);
+    copy_transition(cb, e, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    uint8_t *dst = e->t.mem + (size_t)y0 * dst_pitch + (size_t)x0 * (size_t)bpb;
+    linear_readback_push(dst, (const uint8_t *)staging.map, h, (uint32_t)row_bytes, (uint32_t)dst_pitch);
+    sub_free_hbuf(&staging);
+}
+
 static void copy_t2b(const p_copy_b2t *c, uint32_t rec_size) {
     nvkd_rp_close();   // these record outside a render pass
     if (!c || !c->tex || !c->src) return;
@@ -5351,7 +5645,11 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t rec_size) {
     bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bb.buffer = staging.buf; bb.size = VK_WHOLE_SIZE;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &bb, 0, NULL);
-    copy_transition(cb, e, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
+    copy_transition(cb, e, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     rp_done(cb);
     if (staging.map) {
         sub_flush();   // the CPU reads what this copy wrote
@@ -5471,6 +5769,8 @@ static void copy_t2t(const p_copy_t2t *c) {
         in.imageSubresource = dr.subresource; in.imageOffset = dr.offset; in.imageExtent = dr.extent;
         vkCmdCopyBufferToImage(cb, snap, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &in);
         copy_transition(cb, d, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        if (linear_tex_cpu_visible(d))
+            linear_tex_readback_record(cb, d, (uint32_t)dr.offset.x, (uint32_t)dr.offset.y, dr.extent.width, dr.extent.height);
         rp_done(cb);
         sub_free_buffer(snap, smem);
         d->gpu_dirty = 1; d->wgen++;
@@ -5536,6 +5836,8 @@ static void copy_t2t(const p_copy_t2t *c) {
     }
     copy_transition(cb, s, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
     copy_transition(cb, d, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    if (linear_tex_cpu_visible(d))
+        linear_tex_readback_record(cb, d, (uint32_t)dr.offset.x, (uint32_t)dr.offset.y, dr.extent.width, dr.extent.height);
     rp_done(cb);
     d->gpu_dirty = 1; d->wgen++;
 }
@@ -5588,7 +5890,10 @@ static void clear_tex_record(const p_clear_tex *c) {
         if (int_type) memcpy(v.uint32, bits, sizeof v.uint32);
         else memcpy(v.float32, bits, sizeof v.float32);
         vkCmdClearColorImage(cb, e->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
+        if (e->levels == 1) e->recycled_dirty = 0;
         copy_transition(cb, e, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        if (linear_tex_cpu_visible(e))
+            linear_tex_readback_record(cb, e, (uint32_t)region.offset.x, (uint32_t)region.offset.y, region.extent.width, region.extent.height);
     } else {
         if (!e->can_attach) {
             static int warned;
@@ -5671,6 +5976,8 @@ static void clear_tex_record(const p_clear_tex *c) {
             sub_free_iv(iv);
         }
         e->layout = VK_IMAGE_LAYOUT_GENERAL;
+        if (linear_tex_cpu_visible(e))
+            linear_tex_readback_record(cb, e, (uint32_t)region.offset.x, (uint32_t)region.offset.y, region.extent.width, region.extent.height);
         rp_done(cb);
     }
     e->gpu_dirty = 1; e->wgen++;

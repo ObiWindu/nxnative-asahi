@@ -716,10 +716,21 @@ void nx_vk_destroy_buffer(NxVk *vk, VkBuffer buf, VkDeviceMemory mem) {
     if (mem) vkFreeMemory(vk->device, mem, NULL);
 }
 
-int nx_vk_create_image(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D extent, uint32_t mips, uint32_t layers,
-                       uint32_t samples, VkImageTiling tiling, VkImageCreateFlags flags, VkImageUsageFlags usage, VkImageLayout initial,
-                       VkImage *img, VkDeviceMemory *mem) {
+int nx_vk_format_list_compatible(VkFormat img_fmt, VkFormat view_fmt) {
+    if (img_fmt == view_fmt) return 1;
+    if ((img_fmt == VK_FORMAT_R8G8B8A8_UNORM && view_fmt == VK_FORMAT_R8G8B8A8_SRGB) ||
+        (img_fmt == VK_FORMAT_R8G8B8A8_SRGB && view_fmt == VK_FORMAT_R8G8B8A8_UNORM) ||
+        (img_fmt == VK_FORMAT_B8G8R8A8_UNORM && view_fmt == VK_FORMAT_B8G8R8A8_SRGB) ||
+        (img_fmt == VK_FORMAT_B8G8R8A8_SRGB && view_fmt == VK_FORMAT_B8G8R8A8_UNORM))
+        return 1;
+    return 0;
+}
+
+int nx_vk_create_image_ex(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D extent, uint32_t mips, uint32_t layers,
+                          uint32_t samples, VkImageTiling tiling, VkImageCreateFlags flags, VkImageUsageFlags usage, VkImageLayout initial,
+                          int allow_format_list, int *used_format_list, VkImage *img, VkDeviceMemory *mem) {
     *img = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE;
+    if (used_format_list) *used_format_list = 0;
     VkImageCreateInfo ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.flags = flags;
@@ -735,7 +746,8 @@ int nx_vk_create_image(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D exte
     ci.initialLayout = initial;
     VkFormat fmt_list[2];
     VkImageFormatListCreateInfo flci = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
-    if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+    if (allow_format_list &&
+        (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
         !(flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
         !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
         (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -749,6 +761,7 @@ int nx_vk_create_image(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D exte
         flci.viewFormatCount = nf;
         flci.pViewFormats = fmt_list;
         ci.pNext = &flci;
+        if (used_format_list) *used_format_list = 1;
     }
     VkResult r = vkCreateImage(vk->device, &ci, NULL, img);
     if (r != VK_SUCCESS) { NX_LOGE("vkCreateImage(%dx%dx%d fmt %d) failed: %d", extent.width, extent.height, extent.depth, (int)fmt, (int)r); return -1; }
@@ -773,6 +786,12 @@ int nx_vk_create_image(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D exte
         *mem = VK_NULL_HANDLE; *img = VK_NULL_HANDLE; return -1;
     }
     return 0;
+}
+
+int nx_vk_create_image(NxVk *vk, VkImageType type, VkFormat fmt, VkExtent3D extent, uint32_t mips, uint32_t layers,
+                       uint32_t samples, VkImageTiling tiling, VkImageCreateFlags flags, VkImageUsageFlags usage, VkImageLayout initial,
+                       VkImage *img, VkDeviceMemory *mem) {
+    return nx_vk_create_image_ex(vk, type, fmt, extent, mips, layers, samples, tiling, flags, usage, initial, 1, NULL, img, mem);
 }
 
 void nx_vk_destroy_image(NxVk *vk, VkImage img, VkDeviceMemory mem) {

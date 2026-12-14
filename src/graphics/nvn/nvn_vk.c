@@ -73,6 +73,7 @@ typedef struct tex_ent {
     int can_storage;                  // this image was created for storage access
     int block_attachment;             // an uncompressed attachment view may write the blocks
     int recycled_dirty;               // recycled from img_pool; zero-clear before uninitialized attachment load
+    int has_fmt_list;                 // created with VkImageFormatListCreateInfo (only nx_vk_format_list_compatible views legal)
     int has_ikey;
     VkImageType ikey_type;
     uint32_t ikey_w, ikey_h, ikey_d;
@@ -290,6 +291,9 @@ static int g_push_dirty = 1;
 static VkPipelineLayout g_cur_push_pl = VK_NULL_HANDLE;
 static void fb_cache_drop_view(VkImageView iv);
 static void staging_cache_clear(void);
+static uint64_t g_drv_gen[3][6];
+static int g_rt_cache_valid;
+static size_t g_draw_pvk_idx;
 static void staging_cache_invalidate_range(uint64_t addr, uint64_t size);
 static void desc_cache_reset(void);
 static void tid_fast_bump_id(int id);
@@ -336,6 +340,7 @@ typedef struct {
     uint32_t w, h, d, levels, layers, samples;
     VkImageCreateFlags flags;
     VkImageUsageFlags usage;
+    int has_fmt_list;
 } img_pool_key;
 typedef struct tex_gc { struct tex_gc *next; uint64_t serial; VkImage img; VkDeviceMemory mem; VkImageView view; VkFramebuffer fb; int has_ikey; img_pool_key ikey; } tex_gc;
 static tex_gc *g_tex_gc;
@@ -401,6 +406,11 @@ typedef struct {
     VkBuffer buffer;
     const void *map;
 } compute_write;
+typedef struct {
+    uint8_t *dst;
+    const uint8_t *src;
+    uint32_t rows, row_bytes, dst_pitch;
+} linear_readback;
 // A submitted batch: its command buffer, its fence, the objects it uses and
 // the NVN fence number and event posts it completes with. Batches are waited
 // and freed in submission order.
@@ -413,13 +423,45 @@ typedef struct sub_batch {
     upload_block *uploads;
     post_event *posts;
     size_t nposts;
+    linear_readback *lin_rbs;
+    size_t nlin_rbs;
     uint64_t compute_lo, compute_hi;
+    uint64_t placed_ubo_lo, placed_ubo_hi;
     VkQueryPool prof_qp;
     sample_event *samples;
     size_t ncompute;
     compute_write compute[];
 } sub_batch;
 static sub_batch *g_batches_head, *g_batches_tail;
+static linear_readback *g_lin_rbs;
+static size_t g_nlin_rb, g_lin_rb_cap;
+static void linear_readback_push(uint8_t *dst, const uint8_t *src, uint32_t rows, uint32_t row_bytes, uint32_t dst_pitch) {
+    if (g_nlin_rb == g_lin_rb_cap) {
+        size_t ncap = g_lin_rb_cap ? g_lin_rb_cap * 2 : 16;
+        linear_readback *nr = realloc(g_lin_rbs, ncap * sizeof *nr);
+        if (!nr) return;
+        g_lin_rbs = nr;
+        g_lin_rb_cap = ncap;
+    }
+    g_lin_rbs[g_nlin_rb++] = (linear_readback){dst, src, rows, row_bytes, dst_pitch};
+}
+static int linear_readback_overlaps(const uint8_t *mem, size_t size) {
+    if (!mem || !size) return 0;
+    uintptr_t lo = (uintptr_t)mem, hi = lo + size;
+    for (size_t i = 0; i < g_nlin_rb; i++) {
+        uintptr_t rlo = (uintptr_t)g_lin_rbs[i].dst;
+        uintptr_t rhi = rlo + (size_t)g_lin_rbs[i].rows * g_lin_rbs[i].dst_pitch;
+        if (lo < rhi && rlo < hi) return 1;
+    }
+    for (const sub_batch *b = g_batches_head; b; b = b->next) {
+        for (size_t i = 0; i < b->nlin_rbs; i++) {
+            uintptr_t rlo = (uintptr_t)b->lin_rbs[i].dst;
+            uintptr_t rhi = rlo + (size_t)b->lin_rbs[i].rows * b->lin_rbs[i].dst_pitch;
+            if (lo < rhi && rlo < hi) return 1;
+        }
+    }
+    return 0;
+}
 static compute_write g_compute_writes[128];
 static uint64_t g_gmem_epoch;   // bumped per submitted batch (raw-global-memory mirror refresh)
 static size_t g_compute_write_count, g_submitted_compute_batches;
@@ -724,12 +766,35 @@ static VkCommandBuffer rp_cb(void) {
 }
 // An operation's last call: the recording continues into the submission batch.
 static int rp_done(VkCommandBuffer cb) { (void)cb; return 0; }
+enum { FENCE_POOL_CAP = 32 };
+static VkFence g_fence_pool[FENCE_POOL_CAP];
+static int g_fence_pool_n;
+
+static VkFence fence_pool_take(void) {
+    if (g_fence_pool_n > 0) {
+        VkFence f = g_fence_pool[--g_fence_pool_n];
+        if (vkResetFences(g_vk.device, 1, &f) == VK_SUCCESS) return f;
+        vkDestroyFence(g_vk.device, f, NULL);
+    }
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f = VK_NULL_HANDLE;
+    return vkCreateFence(g_vk.device, &fi, NULL, &f) == VK_SUCCESS ? f : VK_NULL_HANDLE;
+}
+
+static void fence_pool_put(VkFence f) {
+    if (!f) return;
+    if (g_fence_pool_n < FENCE_POOL_CAP) { g_fence_pool[g_fence_pool_n++] = f; return; }
+    vkDestroyFence(g_vk.device, f, NULL);
+}
+
 // End the open recording and submit it without waiting: the GPU runs it while
 // the next submission is recorded. The queue is ordered, so a later submission
 // sees its results; only a CPU read, a present or a wait needs completion.
 static int sub_submit(void) {
+    uint64_t placed_ubo_lo = g_placed_ubo_lo, placed_ubo_hi = g_placed_ubo_hi;
     staging_cache_clear();
     desc_cache_reset();
+    g_rt_cache_valid = 0;
     g_cur_push_pl = VK_NULL_HANDLE;
     tex_gc_drain();
     if (!g_cb && !g_npost && !g_sub_objs && !g_recorded_uploads) return 0;
@@ -749,9 +814,8 @@ static int sub_submit(void) {
         prof_add(PROF_CMD, end_start);
         if (r != VK_SUCCESS) goto fail;
     }
-    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    r = vkCreateFence(g_vk.device, &fi, NULL, &b->fence);
-    if (r != VK_SUCCESS) goto fail;
+    b->fence = fence_pool_take();
+    if (!b->fence) { r = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = cb ? 1 : 0,
@@ -782,8 +846,14 @@ static int sub_submit(void) {
     b->uploads = g_recorded_uploads;
     g_recorded_uploads = NULL;
     b->fence_no = g_logical_fence;
+    b->placed_ubo_lo = placed_ubo_lo;
+    b->placed_ubo_hi = placed_ubo_hi;
     b->posts = g_post;
     b->nposts = g_npost;
+    b->lin_rbs = g_lin_rbs;
+    b->nlin_rbs = g_nlin_rb;
+    g_lin_rbs = NULL;
+    g_nlin_rb = g_lin_rb_cap = 0;
     if (g_compute_write_count) {
         b->ncompute = g_compute_write_count;
         b->compute_lo = g_compute_write_lo;
@@ -812,6 +882,9 @@ fail:
     g_compute_write_count = 0;
     g_compute_write_lo = UINT64_MAX;
     g_compute_write_hi = 0;
+    free(g_lin_rbs);
+    g_lin_rbs = NULL;
+    g_nlin_rb = g_lin_rb_cap = 0;
     sample_events_discard(g_sample_events);
     g_sample_events = NULL;
     g_sample_tail = &g_sample_events;
@@ -852,6 +925,19 @@ static void sub_retire_oldest(void) {
         }
         g_submitted_compute_batches--;
     }
+    if (b->nlin_rbs) {
+        for (size_t i = 0; i < b->nlin_rbs; i++) {
+            const linear_readback *rb = &b->lin_rbs[i];
+            if (rb->dst_pitch == rb->row_bytes) {
+                memcpy(rb->dst, rb->src, (size_t)rb->rows * rb->row_bytes);
+            } else {
+                for (uint32_t y = 0; y < rb->rows; y++)
+                    memcpy(rb->dst + (size_t)y * rb->dst_pitch,
+                           rb->src + (size_t)y * rb->row_bytes, rb->row_bytes);
+            }
+        }
+        free(b->lin_rbs);
+    }
     sample_events_retire(b->samples);
     for (size_t i = 0; i < b->nposts; i++) {
         const post_event *post = &b->posts[i];
@@ -872,7 +958,7 @@ static void sub_retire_oldest(void) {
         }
         vkDestroyQueryPool(g_vk.device, b->prof_qp, NULL);
     }
-    vkDestroyFence(g_vk.device, b->fence, NULL);
+    fence_pool_put(b->fence);
     if (b->cb) vkFreeCommandBuffers(g_vk.device, g_vk.cmd_pool, 1, &b->cb);
     free(b);
     prof_add(PROF_FREE, start);
@@ -1677,14 +1763,26 @@ static tex_ent *tex_ensure_impl(const tex_t *t) {
             usage = block_usage;
         }
     }
-    img_pool_key ikey = {image_type, e->fmt, extent.width, extent.height, extent.depth, levels, layers, samples, image_flags, usage};
+    // Honeykrisp AGX lossless compression on A2B10G10R10_UNORM_PACK32 or 3D
+    // attachments can surface AGX's (1,0,1,1) magenta fault color across
+    // GENERAL-layout loads/aliases (BotW Load Saves / Pause screen capture).
+    int want_fmt_list = (image_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+                        !(image_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
+                        !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                        (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+                        e->fmt != VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                        t->d.target != NVN_TEXTURE_TARGET_3D &&
+                        (g_vk.caps.api_version >= VK_API_VERSION_1_2 || nx_vk_supports_extension(&g_vk, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME));
+    img_pool_key ikey = {image_type, e->fmt, extent.width, extent.height, extent.depth, levels, layers, samples, image_flags, usage, want_fmt_list};
     int recycled = img_pool_take(&ikey, &e->img, &e->mem);
+    int used_fmt_list = want_fmt_list;
     if (!recycled) {
-        if (nx_vk_create_image(&g_vk, image_type, e->fmt, extent, levels, layers, samples, VK_IMAGE_TILING_OPTIMAL, image_flags,
-                               usage, VK_IMAGE_LAYOUT_UNDEFINED, &e->img, &e->mem) != 0) return NULL;
+        if (nx_vk_create_image_ex(&g_vk, image_type, e->fmt, extent, levels, layers, samples, VK_IMAGE_TILING_OPTIMAL, image_flags,
+                                  usage, VK_IMAGE_LAYOUT_UNDEFINED, want_fmt_list, &used_fmt_list, &e->img, &e->mem) != 0) return NULL;
         g_dbg_img_create++;
     }
     e->recycled_dirty = recycled;
+    e->has_fmt_list = used_fmt_list;
     e->has_ikey = 1;
     e->ikey_type = image_type;
     e->ikey_w = extent.width; e->ikey_h = extent.height; e->ikey_d = extent.depth;
@@ -2529,7 +2627,7 @@ static void tex_retire(tex_ent *e) {
     g->fb = e->fb;
     g->has_ikey = e->has_ikey;
     if (e->has_ikey) {
-        g->ikey = (img_pool_key){e->ikey_type, e->fmt, e->ikey_w, e->ikey_h, e->ikey_d, e->levels, e->layers, e->samples, e->ikey_flags, e->ikey_usage};
+        g->ikey = (img_pool_key){e->ikey_type, e->fmt, e->ikey_w, e->ikey_h, e->ikey_d, e->levels, e->layers, e->samples, e->ikey_flags, e->ikey_usage, e->has_fmt_list};
     }
     pthread_mutex_lock(&g_tex_gc_mu);
     g->next = g_tex_gc;
@@ -2592,7 +2690,7 @@ void mtl_tex_unpin(uint64_t serial) {
 static void tex_dirty_set(const tex_t *t, int gpu) {
     if (!t) return;
     mu_lock();
-    tex_ent *e = tex_find(t->serial);
+    tex_ent *e = tex_find_locked(t->serial);
     if (e) e->gpu_dirty = gpu;
     mu_unlock();
 }
@@ -3261,7 +3359,6 @@ static int upload_guest_texture_impl(const tex_t *t, tex_ent *e) {
 
 #include "nvn_vk_draw.inc"
 
-static int g_present_warned;
 static float nx_half_to_float(uint16_t hv) {
     uint32_t sign = (uint32_t)(hv >> 15) << 31;
     uint32_t exp = (hv >> 10) & 0x1f;
@@ -3520,7 +3617,7 @@ static void shot_capture(const tex_t *t, const int crop[4], const char *path) {
             } else if (rg8) {
                 o[0] = p[0]; o[1] = p[1]; o[2] = p[0]; o[3] = 255;
             } else {
-                o[0] = bgra ? p[2] : p[0]; o[1] = p[1]; o[2] = bgra ? p[0] : p[2]; o[3] = p[3];
+                o[0] = bgra ? p[2] : p[0]; o[1] = p[1]; o[2] = bgra ? p[0] : p[2]; o[3] = 255;
             }
         }
     }
@@ -3897,6 +3994,7 @@ static uint64_t mtl_present_locked(const tex_t *t, double period_s, const int cr
     present_dump(t, g_present_count);
     present_requests(t, crop);
     uint64_t p2 = prof_start();
+static int g_present_warned;
     // NVN scans out the window texture's encoded bytes even when the image
     // was declared RGBA8 and the game rendered through an sRGB view.
     int r = nx_vk_present_image(&g_vk, e->img, e->fmt, e->layout, t->d.width ? t->d.width : 1,
@@ -3953,9 +4051,13 @@ void mtl_exec(const uint8_t *p) {
             memcpy(&n, a + 8, 8);
             if (compute_write_overlaps(d, n)) sub_flush();
             if (d && n) {
-                if (g_placed_ubo_lo < g_placed_ubo_hi && d < g_placed_ubo_hi && d + n > g_placed_ubo_lo)
-                    sub_flush();
-                ub_dyn_mark(d, n);
+                if (!ub_dyn_overlaps(d, n)) {
+                    int hit = g_placed_ubo_lo < g_placed_ubo_hi && d < g_placed_ubo_hi && d + n > g_placed_ubo_lo;
+                    for (sub_batch *b = g_batches_head; !hit && b; b = b->next)
+                        if (b->placed_ubo_lo < b->placed_ubo_hi && d < b->placed_ubo_hi && d + n > b->placed_ubo_lo) hit = 1;
+                    if (hit) sub_flush();
+                    ub_dyn_mark(d, n);
+                }
                 staging_cache_invalidate_range(d, n);
                 memcpy((void *)(uintptr_t)d, a + 16, n);
             }
@@ -3968,11 +4070,10 @@ void mtl_exec(const uint8_t *p) {
                 early_submit_frame = g_present_count;
                 early_submit_count = 0;
             }
-            // Start the GPU once a long frame has recorded a complete prefix
-            // when no compute writes are pending (extra vkQueueSubmit on Honeykrisp
-            // costs ~5 ms of driver overhead).
-            if (g_sub_ops >= 1000 && early_submit_count < 1 &&
-                !g_compute_write_count && !g_submitted_compute_batches) {
+            // Honeykrisp's vkQueueSubmit CPU cost scales superlinearly with
+            // batch size; splitting a long frame into up to 3 non-blocking
+            // batches cuts total submit CPU and overlaps GPU with recording.
+            if (g_sub_ops >= 300 && early_submit_count < 16) {
                 early_submit_count++;
                 sub_submit();
             }
@@ -3983,6 +4084,7 @@ void mtl_exec(const uint8_t *p) {
             }
             if (rt.depth) { memcpy(&g_rt_depth_copy, rt.depth, sizeof g_rt_depth_copy); rt.depth = &g_rt_depth_copy; }
             g_rt = rt;
+            g_rt_cache_valid = 0;
             break;
         }
         case OP_RESET_COUNTER: {
@@ -3994,11 +4096,12 @@ void mtl_exec(const uint8_t *p) {
             break;
         }
         case OP_REPORT_COUNTER: nvn_report_counter(a); break;
-        case OP_SET_TEX_POOL: g_st.tex_base = nvn_dpool_base(((const p_set_pool *)a)->pool, 1); break;
-        case OP_SET_SAMP_POOL: g_st.samp_base = nvn_dpool_base(((const p_set_pool *)a)->pool, 0); break;
+        case OP_SET_TEX_POOL: g_st.tex_base = nvn_dpool_base(((const p_set_pool *)a)->pool, 1); for (int st = 0; st < 6; st++) g_drv_gen[2][st]++; break;
+        case OP_SET_SAMP_POOL: g_st.samp_base = nvn_dpool_base(((const p_set_pool *)a)->pool, 0); for (int st = 0; st < 6; st++) g_drv_gen[2][st]++; break;
         case OP_BIND_PROGRAM: {
             const p_bind_program *b = (const p_bind_program *)a;
             uint32_t mask = (uint32_t)b->stages;
+            if (mask & 0x1fu) g_draw_pvk_idx = 0;
             for (int st = 0; st < 6; st++) if (mask & (1u << st)) {
                 if (!b->prog) { g_bound_stage[st] = NULL; continue; }
                 memcpy(&g_bound_prog_copy[st], b->prog, sizeof g_bound_prog_copy[st]);
@@ -4010,8 +4113,8 @@ void mtl_exec(const uint8_t *p) {
         case OP_BIND_VSTREAM: { const p_bind_vstream *b = (const p_bind_vstream *)a; if (b->n > 0 && b->first >= 0 && b->first + b->n <= 16) { memcpy(&g_st.stream[b->first], b->st, (size_t)b->n * sizeof b->st[0]); g_st.nstream = b->first + b->n; g_state_dirty = 1; } break; }
         case OP_BIND_VBUF: { p_bind_vbuf tmp; const p_bind_vbuf *b = vbuf_rec(h.op, a, &tmp); if (b->n > 0 && b->first >= 0 && b->first + b->n <= 16) { memcpy(&g_st.vbuf[b->first], b->r, (size_t)b->n * sizeof b->r[0]); g_vbuf_addr = b->r[0].address; g_vbuf_size = b->r[0].size; } break; }
         case OP_BIND_VBUF1: { p_bind_vbuf tmp; const p_bind_vbuf *b = vbuf_rec(h.op, a, &tmp); if (b->n > 0 && b->first >= 0 && b->first + b->n <= 16) { memcpy(&g_st.vbuf[b->first], b->r, (size_t)b->n * sizeof b->r[0]); g_vbuf_addr = b->r[0].address; g_vbuf_size = b->r[0].size; } break; }
-        case OP_BIND_UBO: case OP_BIND_UBO_SMALL: { p_bind_buf tmp; const p_bind_buf *b = bind_buf_rec(h.op, a, &tmp); if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) { g_st.ubo[b->stage][b->index] = *b; g_st.ubo_set[b->stage] |= (uint16_t)(1u << b->index); } break; }
-        case OP_BIND_SSBO: { const p_bind_buf *b = (const p_bind_buf *)a; if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) g_st.ssbo[b->stage][b->index] = *b; break; }
+        case OP_BIND_UBO: case OP_BIND_UBO_SMALL: { p_bind_buf tmp; const p_bind_buf *b = bind_buf_rec(h.op, a, &tmp); if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) { g_st.ubo[b->stage][b->index] = *b; g_st.ubo_set[b->stage] |= (uint16_t)(1u << b->index); if (b->stage == 5) g_drv_gen[0][5]++; } break; }
+        case OP_BIND_SSBO: { const p_bind_buf *b = (const p_bind_buf *)a; if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) { g_st.ssbo[b->stage][b->index] = *b; g_drv_gen[0][b->stage]++; } break; }
         case OP_BIND_TEX: case OP_BIND_TEX1: {
             p_bind_handles tmp;
             const p_bind_handles *b = bind_rec(h.op, a, &tmp);
@@ -4025,10 +4128,11 @@ void mtl_exec(const uint8_t *p) {
                 handles = (const void *)(uintptr_t)b->src;
             }
             memcpy(&g_st.tex[b->stage][b->first], handles, bytes);
+            g_drv_gen[2][b->stage]++;
             break;
         }
-        case OP_BIND_SAMP: { const p_bind_handles *b = (const p_bind_handles *)a; if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n > 0 && b->first + b->n <= 128) memcpy(&g_st.samp[b->stage][b->first], b->h, (size_t)b->n * 8); break; }
-        case OP_BIND_IMG: { const p_bind_handles *b = (const p_bind_handles *)a; if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n > 0 && b->first + b->n <= 32) memcpy(&g_st.img[b->stage][b->first], b->h, (size_t)b->n * 8); break; }
+        case OP_BIND_SAMP: { const p_bind_handles *b = (const p_bind_handles *)a; if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n > 0 && b->first + b->n <= 128) { memcpy(&g_st.samp[b->stage][b->first], b->h, (size_t)b->n * 8); g_drv_gen[2][b->stage]++; } break; }
+        case OP_BIND_IMG: { const p_bind_handles *b = (const p_bind_handles *)a; if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n > 0 && b->first + b->n <= 32) { memcpy(&g_st.img[b->stage][b->first], b->h, (size_t)b->n * 8); g_drv_gen[2][b->stage]++; } break; }
         case OP_VIEWPORTS: { const p_viewports *b = (const p_viewports *)a; for (int i = 0; i < b->n && b->first + i < 16; i++) memcpy(g_st.vp[b->first + i], b->v[i], 16); g_st.has_vp = b->n > 0; break; }
         case OP_VP_SWIZZLE: {
             const p_vp_swizzle *b = (const p_vp_swizzle *)a;

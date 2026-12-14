@@ -489,7 +489,14 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
         die("guest address-space reservation is too large");
     *stack_out = base_stack;
     *alias_out = base_alias;
-    return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    size_t total = stack_offset + base_stack + base_alias + padding;
+#ifdef __linux__
+    // Prefer an address below 2^39 (matching Switch's 39-bit address space); Linux honors non-FIXED hints when free.
+    void *hint = (total <= (UINT64_C(1) << 39) - UINT64_C(0x1000000000)) ? (void *)UINT64_C(0x1000000000) : NULL;
+    return mmap(hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
+    return mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
 }
 
 static void mem_init_once(void) {
