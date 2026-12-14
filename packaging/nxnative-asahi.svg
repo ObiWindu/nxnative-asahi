@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1b2234"/>
+      <stop offset="100%" stop-color="#2c5fe0"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="52" fill="url(#bg)"/>
+  <rect x="34" y="54" width="66" height="148" rx="28" fill="#ffffff" fill-opacity="0.92"/>
+  <rect x="156" y="54" width="66" height="148" rx="28" fill="#ff4d6d" fill-opacity="0.92"/>
+  <circle cx="67" cy="100" r="14" fill="#1b2234"/>
+  <circle cx="189" cy="148" r="14" fill="#ffffff"/>
+  <text x="128" y="142" text-anchor="middle" font-family="sans-serif" font-size="42" font-weight="700" fill="#ffffff">NX</text>
+</svg>

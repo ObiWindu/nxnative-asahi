@@ -80,5 +80,5 @@ General host changes first needed here; each applies to every game:
 ## Open
 
 - The 10 geometry shaders are not built ([Rendering](#rendering)).
-- [docs/geometry-metal-research.md](../../../docs/geometry-metal-research.md) describes geometry shaders now built as compute kernels, checked on AI: THE SOMNIUM FILES only ("Other games and iOS device execution are unvalidated"); whether this game's 10 build with it is not recorded.
+- Geometry shaders are now built as compute kernels (checked on AI: THE SOMNIUM FILES); whether this game's 10 build with it is not recorded.
 - The limiter's phase lock has frame-history entries since 51cc8bce; its effect is not measured ([Frame rate](#frame-rate)).

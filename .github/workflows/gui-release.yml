@@ -1,23 +1,23 @@
-# Automatically builds, tests, and publishes a new macOS GUI .dmg release whenever gui/ or
-# the bundled build files (dm/, scripts/, LICENSE) change on main, using UTC datetime build
-# numbers (YYYYMMDDHHMM), cancelling any in-progress older run when a newer commit arrives,
-# and retaining only the 10 most recent GUI DMG releases.
+# Automatically builds, tests, and publishes a new Asahi Linux AArch64 AppImage
+# release whenever launcher, packaging, scripts, or runtime sources change on main,
+# retaining the 10 most recent AppImage releases.
 name: gui-release
 
 on:
   push:
     branches: [main]
     paths:
-      - 'gui/**'
-      - 'dm/**'
+      - 'src/**'
+      - 'packaging/**'
       - 'scripts/**'
+      - 'dm/**'
+      - 'CMakeLists.txt'
       - 'LICENSE'
       - '.github/workflows/gui-release.yml'
       - '!dm/host/tests/**'
       - '!dm/gfx/tests/**'
       - '!dm/tools/tests/**'
       - '!dm/tools/fuzz/**'
-      - '!dm/ios/tests/**'
       - '!dm/sanitizers/**'
       - '!dm/games/*/README.md'
       - '!dm/games/*/pso_manifest.tsv.gz'
@@ -27,7 +27,6 @@ on:
 permissions:
   contents: write
 
-# Drop any older in-progress release run when a newer commit arrives on main.
 concurrency:
   group: gui-release-${{ github.ref }}
   cancel-in-progress: true
@@ -37,21 +36,31 @@ defaults:
     shell: bash
 
 jobs:
-  release-dmg:
-    name: Build and release macOS GUI (.dmg)
-    runs-on: xcode-27
-    timeout-minutes: 20
+  release-appimage:
+    name: Build and release Asahi Linux AppImage (AArch64)
+    runs-on: ubuntu-24.04-arm
+    container: fedora:44
+    timeout-minutes: 30
     steps:
+      - name: Install git and gh CLI
+        run: dnf install -y --setopt=install_weak_deps=False git tar gzip gh
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Run GUI unit tests
-        run: swift test --package-path gui
+      - name: Install build, test, and AppImage dependencies
+        run: >
+          dnf install -y --setopt=install_weak_deps=False
+          cmake ninja-build gcc python3 python3-pyside6 openssl-devel
+          vulkan-loader-devel vulkan-headers SDL3 desktop-file-utils
+          squashfs-tools curl file
 
-      - name: Check the GUI's privacy usage strings and bundled repo
-        # gui/-only changes skip the Tool tests (tests.yml), so the release checks build_app.sh's Info.plist and bundle_repo.py directly
-        run: python3 -m unittest dm/tools/tests/test_gui_app.py
+      - name: Test native Qt6 launcher
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python3 src/launcher/nxnative_gui.py --self-test
+          desktop-file-validate packaging/nxnative-asahi.desktop
 
       - name: Compute datetime build number
         id: version
@@ -59,7 +68,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOW_BUILD="$(date -u +%Y%m%d%H%M)"
-          # Use UTC YYYYMMDDHHMM; if a release already exists with >= NOW_BUILD (same minute), bump by 1.
           NEXT_BUILD="$(
             gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
               --jq '.[].tag_name' 2>/dev/null \
@@ -68,33 +76,39 @@ jobs:
           now_b = int(os.environ["NOW_BUILD"])
           max_b = 0
           for line in sys.stdin:
-              m = re.fullmatch(r"gui-v\d+\.\d+\.(\d+)", line.strip())
+              m = re.fullmatch(r"appimage-v\d+\.\d+\.(\d+)", line.strip())
               if m:
                   max_b = max(max_b, int(m.group(1)))
           print(max(now_b, max_b + 1))
           '
           )"
-          APP_VERSION="1.0.${NEXT_BUILD}"
-          TAG="gui-v${APP_VERSION}"
+          APP_VERSION="0.2.${NEXT_BUILD}"
+          TAG="appimage-v${APP_VERSION}"
           echo "build_number=${NEXT_BUILD}" >> "$GITHUB_OUTPUT"
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Next release: ${TAG} (build ${NEXT_BUILD})"
 
-      - name: Build NxNative.app and DMG
-        env:
-          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
-          APP_VERSION: ${{ steps.version.outputs.app_version }}
-          MAKE_DMG: "1"
+      - name: Download appimagetool (aarch64)
         run: |
-          chmod +x gui/build_app.sh
-          ./gui/build_app.sh
-          DMG_PATH="gui/dist/NxNative-${APP_VERSION}.dmg"
-          test -f "$DMG_PATH"
-          SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
-          echo "dmg_path=${DMG_PATH}" >> "$GITHUB_ENV"
-          echo "dmg_sha256=${SHA256}" >> "$GITHUB_ENV"
-          ls -lh "$DMG_PATH"
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-aarch64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+
+      - name: Build Asahi Linux AppImage
+        env:
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+          VERSION: ${{ steps.version.outputs.app_version }}
+          BUILD_DIR: build
+          APPIMAGE_OUT: dist/appimage
+        run: |
+          packaging/build_appimage.sh
+          APPIMAGE_PATH="dist/appimage/nxnative-asahi-${VERSION}-aarch64.AppImage"
+          test -f "$APPIMAGE_PATH"
+          SHA256="$(sha256sum "$APPIMAGE_PATH" | awk '{print $1}')"
+          echo "appimage_path=${APPIMAGE_PATH}" >> "$GITHUB_ENV"
+          echo "appimage_sha256=${SHA256}" >> "$GITHUB_ENV"
+          ls -lh "$APPIMAGE_PATH"
 
       - name: Publish GitHub Release
         env:
@@ -105,38 +119,40 @@ jobs:
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           NOTES="$(cat <<EOF
-          Automated macOS GUI release for commit \`${SHORT_SHA}\`.
-
-          > **Note:** This GUI is provided as a bare-minimum alternative to the CLI (\`scripts/build_ipa_from_nsp.py\`). For fuller launchers and libraries, see the community front ends in the README.
+          Automated Asahi Linux (AArch64) AppImage release for commit \`${SHORT_SHA}\`.
 
           - **Version:** \`${APP_VERSION}\` (build \`${BUILD_NUMBER}\`)
-          - **File:** \`$(basename "$dmg_path")\`
-          - **SHA-256:** \`${dmg_sha256}\`
+          - **File:** \`$(basename "$appimage_path")\`
+          - **SHA-256:** \`${appimage_sha256}\`
 
-          Open the \`.dmg\` and drag **NxNative.app** into **Applications**.
+          Run with:
+          \`\`\`bash
+          chmod +x $(basename "$appimage_path")
+          ./$(basename "$appimage_path")
+          \`\`\`
+          Use \`--sdl\` for the lightweight SDL3 launcher or \`--cli\` for the runtime CLI.
           EOF
           )"
-          gh release create "$TAG" "$dmg_path" \
+          gh release create "$TAG" "$appimage_path" \
             --target "$GITHUB_SHA" \
-            --title "nxnative macOS GUI ${APP_VERSION}" \
+            --title "nxnative-asahi AppImage ${APP_VERSION}" \
             --notes "$NOTES"
 
-      - name: Keep only the 10 most recent GUI DMG releases
+      - name: Keep only the 10 most recent AppImage releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           KEEP_COUNT: "10"
         run: |
-          # List all gui-v* releases sorted by numeric build number descending, then delete older ones and their tags.
           OLD_TAGS="$(
             gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              --jq '.[] | select(.tag_name | startswith("gui-v")) | .tag_name' \
+              --jq '.[] | select(.tag_name | startswith("appimage-v")) | .tag_name' \
             | python3 -c '
           import os, re, sys
           keep = int(os.environ["KEEP_COUNT"])
           items = []
           for line in sys.stdin:
               tag = line.strip()
-              m = re.fullmatch(r"gui-v\d+\.\d+\.(\d+)", tag)
+              m = re.fullmatch(r"appimage-v\d+\.\d+\.(\d+)", tag)
               if m:
                   items.append((int(m.group(1)), tag))
           items.sort(key=lambda x: x[0], reverse=True)
@@ -145,7 +161,7 @@ jobs:
           '
           )"
           if [[ -z "$OLD_TAGS" ]]; then
-            echo "10 or fewer GUI releases exist; nothing to prune."
+            echo "10 or fewer AppImage releases exist; nothing to prune."
             exit 0
           fi
           while IFS= read -r old_tag; do

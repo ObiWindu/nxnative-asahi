@@ -49,7 +49,7 @@ jobs:
       - name: Install the build dependencies
         run: >
           dnf install -y --setopt=install_weak_deps=False
-          cmake ninja-build gcc python3
+          cmake ninja-build gcc python3 openssl-devel
           vulkan-loader-devel vulkan-headers
       - name: Configure and build without a game profile
         run: |
@@ -70,8 +70,9 @@ jobs:
       - name: Install the test dependencies
         run: >
           dnf install -y --setopt=install_weak_deps=False
-          cmake ninja-build gcc python3 python3-pip
-          vulkan-loader-devel vulkan-headers mesa-vulkan-drivers SDL3 libshaderc
+          cmake ninja-build gcc python3 python3-pip python3-pyside6
+          openssl-devel vulkan-loader-devel vulkan-headers
+          mesa-vulkan-drivers SDL3 libshaderc desktop-file-utils
       - name: Build a profile host and run CTest
         env:
           NX_VK_ALLOW_CPU: '1'   # no GPU on the runner: Mesa's lavapipe renders the tests
@@ -80,6 +81,12 @@ jobs:
           # buffer-texture draw; the test passes on Honeykrisp and in a local run.
           CTEST_ARGS: '-E nvn_tbuf'
         run: GAME="$GAME" BUILD_DIR=build scripts/build_asahi.sh
+      - name: Native Qt6 launcher self-test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python3 src/launcher/nxnative_gui.py --self-test
+          desktop-file-validate packaging/nxnative-asahi.desktop
       - name: Python tool tests
         run: |
           python3 -m venv "$RUNNER_TEMP/py"
@@ -101,7 +108,7 @@ jobs:
       - name: Install the packaging dependencies
         run: >
           dnf install -y --setopt=install_weak_deps=False
-          cmake ninja-build gcc python3 rpm-build tar gzip
+          cmake ninja-build gcc python3 rpm-build tar gzip openssl-devel
           vulkan-loader-devel vulkan-headers libavcodec-free-devel libavutil-free-devel libvpx-devel
       - name: Build the platform RPM
         run: RPM_OUT=dist/platform packaging/build_rpm.sh
@@ -113,5 +120,40 @@ jobs:
           path: |
             dist/platform/*.rpm
             dist/game/*.rpm
+          if-no-files-found: error
+          retention-days: 30
+
+  appimage:
+    name: Package (Asahi AArch64 AppImage)
+    runs-on: ubuntu-24.04-arm
+    container: fedora:44
+    timeout-minutes: 30
+    steps:
+      - name: Install git for the checkout
+        run: dnf install -y --setopt=install_weak_deps=False git tar gzip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install AppImage build dependencies
+        run: >
+          dnf install -y --setopt=install_weak_deps=False
+          cmake ninja-build gcc python3 openssl-devel
+          vulkan-loader-devel vulkan-headers desktop-file-utils
+          squashfs-tools curl file
+      - name: Download appimagetool (aarch64)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-aarch64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+      - name: Build AArch64 AppImage
+        env:
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+          BUILD_DIR: build
+          APPIMAGE_OUT: dist/appimage
+        run: packaging/build_appimage.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nxnative-asahi-appimage
+          path: dist/appimage/*.AppImage
           if-no-files-found: error
           retention-days: 30

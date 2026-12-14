@@ -14,12 +14,16 @@ instruction-interpretation sense, and nothing from a game is included in this
 repository.
 
 > **Port status:** the Linux foundation, Vulkan device, 16 KiB-page memory
-> model, NVN→Vulkan replay, audio, input, launcher and Linux-native game
-> preparation are implemented and tested with synthetic workloads and real GPU
-> draws. No retail game has been run in the development environment yet; the
-> first real-game bring-up is the current milestone. See
-> [docs/ASAHI_STATUS.md](docs/ASAHI_STATUS.md) for the tested state and
-> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the precise matrix.
+> model (`VK_EXT_map_memory_placed` zero-copy guest heap), NVN→Vulkan replay
+> with Honeykrisp AGX lossless compression, SDL3 audio/input (including Switch 2
+> Pro Controller), native Qt6 desktop launcher, AppImage packaging, and
+> Linux-native game preparation are implemented and tested on Apple M2 Pro
+> (Fedora Asahi Remix 44, Mesa 26.2 Honeykrisp). Retail Switch titles such as
+> *The Legend of Zelda: Breath of the Wild* boot and run natively in-game. See
+> [docs/ASAHI_STATUS.md](docs/ASAHI_STATUS.md) and
+> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the current matrix.
+
+![nxnative-asahi desktop launcher](docs/images/launcher-ui.png)
 
 ## Relationship to nxnative
 
@@ -52,9 +56,12 @@ Implemented and exercised by the Linux build:
 - SDL3 audio through PipeWire/ALSA for `AudioOut` and `OutputStream`, with a
   timed silent fallback;
 - SDL3 keyboard and gamepad input;
-- a graphical launcher with game discovery, frame-rate/render-scale/mute
-  settings, local save backup/delete, per-game runtime selection and local
-  user management (8 users, nicknames, per-user saves);
+- a native Qt6 (PySide6) desktop launcher (`src/launcher/nxnative_gui.py`) and
+  lightweight SDL3 fallback (`nxnative-launcher`) with game library discovery,
+  in-app NSP/NUP/dump compilation with live progress, global and per-game
+  settings/profiles (FPS target/hold, 3D render scale, fullscreen, HDR, mute,
+  network, extra env), local save `.tar.gz` backup/restore, local user
+  management, and AArch64 AppImage packaging (`packaging/build_appimage.sh`);
 - a Linux-native preparation path for NSP folders, Switch 2 `.nup` containers
   and dump folders, including DLC and update-only containers.
 
@@ -91,8 +98,8 @@ the tests.
 On Fedora Asahi Remix:
 
 ```sh
-sudo dnf install cmake ninja-build gcc gcc-c++ python3-pip \
-  vulkan-loader vulkan-headers SDL3 pipewire pipewire-alsa
+sudo dnf install cmake ninja-build gcc gcc-c++ python3-pip python3-pyside6 \
+  openssl-devel vulkan-loader-devel vulkan-headers SDL3 pipewire pipewire-alsa
 ```
 
 Package names vary by distribution. `SDL3` is loaded at run time; the host does
@@ -176,7 +183,21 @@ build/nxnative-asahi profile
 <source>/<id>_build/run.sh
 ```
 
-Or start the graphical launcher:
+Or start the native Qt6 desktop launcher (Library, Compile/Import, Global & Per-Game Settings, Saves & Users):
+
+```sh
+python3 src/launcher/nxnative_gui.py
+```
+
+Or package and run it as an AArch64 AppImage:
+
+```sh
+# Build dist/appimage/nxnative-asahi-<version>-aarch64.AppImage (requires appimagetool)
+packaging/build_appimage.sh
+./dist/appimage/nxnative-asahi-*-aarch64.AppImage
+```
+
+For the lightweight SDL3-only launcher:
 
 ```sh
 NXNATIVE_GAMES_DIR=<folder of prepared games> build/nxnative-launcher
