@@ -56,12 +56,15 @@ Implemented and exercised by the Linux build:
 - SDL3 audio through PipeWire/ALSA for `AudioOut` and `OutputStream`, with a
   timed silent fallback;
 - SDL3 keyboard and gamepad input;
-- a native Qt6 (PySide6) desktop launcher (`src/launcher/nxnative_gui.py`) and
-  lightweight SDL3 fallback (`nxnative-launcher`) with game library discovery,
-  in-app NSP/NUP/dump compilation with live progress, global and per-game
-  settings/profiles (FPS target/hold, 3D render scale, fullscreen, HDR, mute,
-  network, extra env), local save `.tar.gz` backup/restore, local user
-  management, and AArch64 AppImage packaging (`packaging/build_appimage.sh`);
+- a native Qt6 (PySide6) desktop launcher (`src/launcher/nxnative_gui.py`) with
+  an NX2Apple-style Dark Glass interface: a full-bleed key-art hero, a
+  cover-art library rail and Library / Builds / Settings / Saves tabs, plus a
+  lightweight SDL3 fallback (`nxnative-launcher`); both offer game library
+  discovery, in-app NSP/NUP/dump compilation with live progress, global and
+  per-game settings/profiles (FPS target/hold, 3D render scale, fullscreen,
+  HDR, mute, network, extra env), local save `.tar.gz` backup/restore, local
+  user management, and AArch64 AppImage packaging
+  (`packaging/build_appimage.sh`);
 - a Linux-native preparation path for NSP folders, Switch 2 `.nup` containers
   and dump folders, including DLC and update-only containers.
 
@@ -183,7 +186,7 @@ build/nxnative-asahi profile
 <source>/<id>_build/run.sh
 ```
 
-Or start the native Qt6 desktop launcher (Library, Compile/Import, Global & Per-Game Settings, Saves & Users):
+Or start the native Qt6 desktop launcher (Library, Builds, Settings, Saves):
 
 ```sh
 python3 src/launcher/nxnative_gui.py

@@ -81,11 +81,15 @@ The same claim discipline applies to everything the tests cover; see
   those files on re-import.
   Pipeline-state precompilation from those captures is not implemented. NUP and
   dump builds need no keys.
-- Graphical launcher: game library scan, keyboard navigation, per-game settings
-  (frame rate, render scale, mute), local users (the F3 picker: select/add/rename
-  over the host's `<save>.users` registry, passed to the game as `DM_USER`),
-  local save backup/restore/delete, and launch with
-  the prepared game folder and environment.
+- Graphical launcher: the Qt6 launcher follows NX2Apple's Dark Glass design
+  (near-black surfaces, cream accent, centred Library / Builds / Settings /
+  Saves tabs, a full-bleed key-art hero and a cover-art library rail), and the
+  SDL3 fallback keeps the table view with keyboard navigation. Both scan the
+  game library, offer per-game settings (frame rate, render scale, mute), local
+  users (the F3 picker: select/add/rename over the host's `<save>.users`
+  registry, passed to the game as `DM_USER`), local save
+  backup/restore/delete, and launch with the prepared game folder and
+  environment.
 
 ### Graphics
 

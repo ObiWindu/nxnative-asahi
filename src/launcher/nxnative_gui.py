@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """nxnative-asahi native desktop UI launcher (Qt6 / PySide6).
 
-Provides an nx2apple-style desktop experience for Asahi Linux:
-- Game Library discovery, search, status badges, and one-click launching
-- Game Compilation / Preparation wizard wrapping scripts/build_asahi_from_nsp.py
-- Global and per-game Settings (FPS target/hold, 3D render scale, fullscreen, HDR, audio, network)
-- Save backup/restore and local Switch user profile management
-- Designed to run directly from the repo or packaged inside an AArch64 AppImage.
+Follows the NX2Apple launcher's Dark Glass design for Asahi Linux:
+- Near-black surfaces, cream accent and pill controls (palette after NX2Apple's
+  `frontend-qt/nspb_qt/style.py` / design tokens)
+- Top bar with centred Library / Builds / Settings / Saves segments
+- Full-bleed hero of the selected game with key art and a Play pill
+- Horizontal cover rail of the games in the library
+- Build wizard wrapping scripts/build_asahi_from_nsp.py
+- Per-game launch options and global settings, saves and local users
 """
 
 from __future__ import annotations
@@ -17,16 +19,26 @@ import json
 import os
 import re
 import shlex
-import shutil
-import subprocess
 import sys
 import tarfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QTextCharFormat
+from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QFontMetrics,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -45,13 +57,14 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
-    QSplitter,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -62,135 +75,523 @@ from PySide6.QtWidgets import (
 APP_NAME = "nxnative-asahi"
 APP_VERSION = "0.2.0"
 
-DARK_QSS = """
-QMainWindow, QWidget {
-    background-color: #16181d;
-    color: #e6e9ef;
-    font-family: "Inter", "Noto Sans", "Cantarell", sans-serif;
-    font-size: 13px;
-}
-#sidebar {
-    background-color: #111318;
-    border-right: 1px solid #262a34;
-}
-#brandTitle {
-    font-size: 17px;
-    font-weight: 700;
-    color: #f4f6fa;
-    padding: 4px 2px;
-}
-#brandSub {
-    font-size: 11px;
-    color: #8b93a6;
-}
-QListWidget#navList {
-    background: transparent;
-    border: none;
-    outline: none;
-    font-size: 14px;
-}
-QListWidget#navList::item {
-    padding: 10px 14px;
-    margin: 3px 6px;
-    border-radius: 8px;
-    color: #b7bfcf;
-}
-QListWidget#navList::item:hover {
-    background-color: #1e222b;
-    color: #ffffff;
-}
-QListWidget#navList::item:selected {
-    background-color: #2c5fe0;
-    color: #ffffff;
-    font-weight: 600;
-}
-QGroupBox {
-    background-color: #1c1f26;
-    border: 1px solid #2a2f3a;
-    border-radius: 10px;
-    margin-top: 12px;
-    padding: 14px 12px 12px 12px;
-    font-weight: 600;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 12px;
-    padding: 0 6px;
-    color: #9fb4ff;
-}
-QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {
-    background-color: #121419;
-    border: 1px solid #2d3340;
+# ---- Dark Glass palette (NX2Apple design tokens) ----
+BG = "#0e0e0f"
+SURFACE = "#141416"
+CARD = "#1a1a1c"
+RAISED = "#202023"
+BORDER = "#2a2a2d"
+TEXT = "#f5f5f7"
+MUTED = "#a1a1a8"
+FAINT = "#787880"
+ACCENT = "#fff0d6"
+ACCENT_HOVER = "#fff6e6"
+ACCENT_INK = "#000000"
+GREEN = "#40d678"
+AMBER = "#ffc73d"
+DANGER = "#ff6b66"
+DANGER_FILL = "#d23b36"
+HAIRLINE = "rgba(255, 255, 255, 0.08)"
+SEPARATOR = "rgba(255, 255, 255, 0.10)"
+MONO = '"JetBrains Mono", "Cascadia Mono", "DejaVu Sans Mono", monospace'
+
+DARK_QSS = f"""
+QMainWindow, QWidget#root {{
+    background-color: {BG};
+    color: {TEXT};
+    font-family: "Inter", "Noto Sans", "Cantarell", "Segoe UI", sans-serif;
+    font-size: 10pt;
+}}
+QDialog, QMessageBox {{
+    background-color: {SURFACE};
+    color: {TEXT};
+    font-family: "Inter", "Noto Sans", "Cantarell", "Segoe UI", sans-serif;
+}}
+QMessageBox QLabel, QDialog QLabel {{
+    color: {TEXT};
+}}
+QToolTip {{
+    background-color: {RAISED};
+    color: {TEXT};
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 6px;
-    padding: 6px 8px;
-    color: #e6e9ef;
-    selection-background-color: #2c5fe0;
-}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QPlainTextEdit:focus {
-    border-color: #4c7df0;
-}
-QPushButton {
-    background-color: #262b36;
-    border: 1px solid #353c4b;
+    padding: 5px 9px;
+}}
+QMenu {{
+    background-color: {RAISED};
+    color: {TEXT};
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    padding: 6px;
+}}
+QMenu::item {{
+    padding: 7px 18px;
+    border-radius: 6px;
+}}
+QMenu::item:selected {{
+    background-color: rgba(255, 255, 255, 0.11);
+    color: #ffffff;
+}}
+QMenu::item:disabled {{
+    color: {FAINT};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {SEPARATOR};
+    margin: 5px 10px;
+}}
+QFrame#topBar {{
+    background-color: {BG};
+    border-bottom: 1px solid {HAIRLINE};
+}}
+QFrame#activityBar {{
+    background-color: {SURFACE};
+    border-top: 1px solid {HAIRLINE};
+}}
+QLabel {{
+    background: transparent;
+    color: {TEXT};
+}}
+QLabel#brandTitle {{
+    font-size: 15pt;
+    font-weight: 800;
+    color: {TEXT};
+    letter-spacing: 0.2px;
+}}
+QLabel#brandBadge {{
+    background-color: rgba(255, 240, 214, 0.14);
+    color: {ACCENT};
+    border: 1px solid rgba(255, 240, 214, 0.30);
     border-radius: 7px;
-    padding: 7px 14px;
-    color: #eef1f7;
-    font-weight: 500;
-}
-QPushButton:hover {
-    background-color: #313847;
-}
-QPushButton:disabled {
-    background-color: #1c1f26;
-    color: #636b7d;
-    border-color: #252933;
-}
-QPushButton#primaryBtn {
-    background-color: #2c5fe0;
-    border-color: #3a6df0;
-    color: #ffffff;
+    padding: 2px 7px;
+    font-size: 8pt;
+    font-weight: 700;
+}}
+QFrame#navPill {{
+    background-color: {CARD};
+    border: 1px solid {HAIRLINE};
+    border-radius: 18px;
+}}
+QPushButton#navTab {{
+    background: transparent;
+    color: {MUTED};
+    border: 1px solid transparent;
+    border-radius: 15px;
+    padding: 6px 18px;
+    min-height: 18px;
+    font-size: 9.5pt;
     font-weight: 600;
-}
-QPushButton#primaryBtn:hover {
-    background-color: #3a6df0;
-}
-QPushButton#dangerBtn {
-    background-color: #b5343c;
-    border-color: #cc3f48;
-    color: #ffffff;
+}}
+QPushButton#navTab:hover {{
+    color: {TEXT};
+    background-color: rgba(255, 255, 255, 0.06);
+}}
+QPushButton#navTab:checked {{
+    background-color: {ACCENT};
+    color: {ACCENT_INK};
+    border-color: {ACCENT};
+    font-weight: 800;
+}}
+QLineEdit#search {{
+    background-color: {SURFACE};
+    border: 1px solid {HAIRLINE};
+    border-radius: 15px;
+    padding: 6px 14px;
+    color: {TEXT};
+}}
+QLineEdit#search:focus {{
+    border-color: rgba(255, 240, 214, 0.45);
+}}
+QLabel#heroTitle {{
+    font-size: 32pt;
+    font-weight: 800;
+    color: {TEXT};
+}}
+QLabel#heroMeta {{
+    font-size: 10pt;
+    color: rgba(245, 245, 247, 0.72);
+}}
+QLabel#pageTitle {{
+    font-size: 22pt;
+    font-weight: 800;
+    color: {TEXT};
+}}
+QLabel#sectionTitle {{
+    font-size: 14pt;
+    font-weight: 700;
+    color: {TEXT};
+}}
+QLabel#sectionNote {{
+    font-size: 9.5pt;
+    color: {MUTED};
+}}
+QLabel#muted {{
+    color: {MUTED};
+}}
+QLabel#faint {{
+    color: {FAINT};
+    font-size: 8.5pt;
+}}
+QLabel#mono {{
+    color: {MUTED};
+    font-family: {MONO};
+    font-size: 9pt;
+}}
+QLabel#coverTitle {{
+    color: {TEXT};
+    font-size: 9.5pt;
     font-weight: 600;
-}
-QPushButton#dangerBtn:hover {
-    background-color: #cc3f48;
-}
-QTableWidget {
-    background-color: #1a1d24;
-    alternate-background-color: #1e222b;
-    border: 1px solid #2a2f3a;
-    border-radius: 8px;
-    gridline-color: #262b36;
-    selection-background-color: #26489e;
-}
-QHeaderView::section {
-    background-color: #14171d;
-    color: #9aa3b5;
+    padding-top: 2px;
+}}
+QLabel#coverMeta {{
+    color: {MUTED};
+    font-size: 8.5pt;
+}}
+QFrame#card {{
+    background-color: {CARD};
+    border: 1px solid {HAIRLINE};
+    border-radius: 12px;
+}}
+QFrame#subcard {{
+    background-color: {RAISED};
+    border: 1px solid {HAIRLINE};
+    border-radius: 10px;
+}}
+QGroupBox {{
+    background-color: {CARD};
+    border: 1px solid {HAIRLINE};
+    border-radius: 12px;
+    margin-top: 12px;
+    padding: 16px 14px 14px 14px;
+    font-weight: 700;
+}}
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    left: 14px;
+    padding: 0 6px;
+    color: {ACCENT};
+}}
+QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {{
+    background-color: #161618;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9px;
+    padding: 7px 10px;
+    color: {TEXT};
+    selection-background-color: {ACCENT};
+    selection-color: {ACCENT_INK};
+}}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QPlainTextEdit:focus {{
+    border-color: rgba(255, 240, 214, 0.45);
+}}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
+    color: {FAINT};
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: 24px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {RAISED};
+    color: {TEXT};
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    selection-background-color: rgba(255, 255, 255, 0.12);
+    selection-color: #ffffff;
+    outline: none;
+}}
+QCheckBox {{
+    color: {TEXT};
+    spacing: 8px;
+}}
+QPushButton {{
+    background: rgba(255, 255, 255, 0.07);
+    color: {TEXT};
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 11px;
+    padding: 7px 16px;
+    min-height: 18px;
+    font-weight: 600;
+    font-size: 9.5pt;
+    outline: none;
+}}
+QPushButton:hover {{
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.20);
+}}
+QPushButton:pressed {{
+    background: rgba(255, 255, 255, 0.05);
+}}
+QPushButton:disabled {{
+    background: rgba(255, 255, 255, 0.03);
+    color: #5a5a62;
+    border-color: rgba(255, 255, 255, 0.05);
+}}
+QPushButton#primaryBtn {{
+    background-color: {ACCENT};
+    color: {ACCENT_INK};
+    border: 1px solid transparent;
+    border-radius: 17px;
+    padding: 8px 22px;
+    min-height: 20px;
+    font-size: 10pt;
+    font-weight: 800;
+}}
+QPushButton#primaryBtn:hover {{
+    background-color: {ACCENT_HOVER};
+}}
+QPushButton#primaryBtn:pressed {{
+    background-color: #e8d7ba;
+}}
+QPushButton#primaryBtn:disabled {{
+    background-color: #262523;
+    color: #706d67;
+}}
+QPushButton#heroPlay {{
+    background-color: {ACCENT};
+    color: {ACCENT_INK};
+    border: 1px solid transparent;
+    border-radius: 19px;
+    padding: 10px 30px;
+    min-height: 24px;
+    font-size: 11pt;
+    font-weight: 800;
+}}
+QPushButton#heroPlay:hover {{
+    background-color: {ACCENT_HOVER};
+}}
+QPushButton#heroPlay:pressed {{
+    background-color: #e8d7ba;
+}}
+QPushButton#heroPlay:disabled {{
+    background-color: rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.40);
+}}
+QPushButton#heroSecondary {{
+    background-color: rgba(26, 26, 28, 0.76);
+    color: {TEXT};
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 17px;
+    padding: 8px 18px;
+    min-height: 20px;
+    font-size: 9.5pt;
+    font-weight: 600;
+}}
+QPushButton#heroSecondary:hover {{
+    background-color: rgba(40, 40, 44, 0.90);
+    border-color: rgba(255, 255, 255, 0.30);
+}}
+QPushButton#heroMore {{
+    background-color: rgba(26, 26, 28, 0.76);
+    color: {TEXT};
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 19px;
+    padding: 0px;
+    min-width: 38px;
+    max-width: 38px;
+    min-height: 38px;
+    max-height: 38px;
+    font-size: 14pt;
+    font-weight: 700;
+}}
+QPushButton#heroMore:hover {{
+    background-color: rgba(40, 40, 44, 0.90);
+    border-color: rgba(255, 255, 255, 0.30);
+}}
+QPushButton#chip {{
+    background: rgba(255, 255, 255, 0.05);
+    color: {MUTED};
+    border: 1px solid {HAIRLINE};
+    border-radius: 14px;
+    padding: 5px 13px;
+    min-height: 16px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}}
+QPushButton#chip:hover {{
+    color: {TEXT};
+    background: rgba(255, 255, 255, 0.10);
+}}
+QPushButton#chip:checked {{
+    background: rgba(255, 240, 214, 0.14);
+    color: {ACCENT};
+    border-color: rgba(255, 240, 214, 0.34);
+}}
+QPushButton#dangerBtn {{
+    background-color: {DANGER_FILL};
+    color: #ffffff;
+    border: 1px solid rgba(255, 107, 102, 0.45);
+    border-radius: 11px;
+    padding: 7px 16px;
+    min-height: 18px;
+    font-weight: 600;
+}}
+QPushButton#dangerBtn:hover {{
+    background-color: #e04640;
+}}
+QPushButton#dangerBtn:disabled {{
+    background-color: rgba(210, 59, 54, 0.28);
+    color: rgba(255, 255, 255, 0.42);
+    border-color: rgba(255, 107, 102, 0.16);
+}}
+QPushButton#flatBtn {{
+    background: transparent;
+    color: {MUTED};
+    border: 1px solid transparent;
+    padding: 5px 10px;
+    min-height: 16px;
+    font-size: 8.5pt;
+}}
+QPushButton#flatBtn:hover {{
+    color: {TEXT};
+    background: rgba(255, 255, 255, 0.07);
+}}
+QTableWidget {{
+    background-color: {CARD};
+    alternate-background-color: #1d1d20;
+    border: 1px solid {HAIRLINE};
+    border-radius: 10px;
+    gridline-color: #242427;
+    selection-background-color: rgba(255, 240, 214, 0.14);
+    selection-color: {TEXT};
+}}
+QHeaderView::section {{
+    background-color: {SURFACE};
+    color: {MUTED};
     padding: 7px 10px;
     border: none;
-    border-bottom: 1px solid #2a2f3a;
+    border-bottom: 1px solid {HAIRLINE};
     font-weight: 600;
-}
-QProgressBar {
-    background-color: #121419;
-    border: 1px solid #2d3340;
-    border-radius: 6px;
-    text-align: center;
-    height: 20px;
-}
-QProgressBar::chunk {
-    background-color: #2c5fe0;
+}}
+QProgressBar {{
+    background-color: #1a1a1c;
+    border: 1px solid {HAIRLINE};
     border-radius: 5px;
-}
+    text-align: center;
+    height: 10px;
+    color: {MUTED};
+}}
+QProgressBar::chunk {{
+    background-color: {ACCENT};
+    border-radius: 4px;
+}}
+QSlider::groove:horizontal {{
+    height: 4px;
+    background: #2a2a2d;
+    border-radius: 2px;
+}}
+QSlider::sub-page:horizontal {{
+    background: {ACCENT};
+    border-radius: 2px;
+}}
+QSlider::handle:horizontal {{
+    background: {ACCENT};
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+}}
+QListWidget {{
+    background-color: #161618;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9px;
+    padding: 4px;
+    outline: none;
+}}
+QListWidget::item {{
+    padding: 6px 8px;
+    border-radius: 6px;
+}}
+QListWidget::item:selected {{
+    background-color: rgba(255, 240, 214, 0.14);
+    color: {TEXT};
+}}
+QScrollArea {{
+    background: transparent;
+    border: none;
+}}
+QScrollArea > QWidget > QWidget {{
+    background: transparent;
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 4px 2px 4px 0px;
+}}
+QScrollBar::handle:vertical {{
+    background: rgba(255, 255, 255, 0.18);
+    min-height: 28px;
+    border-radius: 3px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: rgba(255, 255, 255, 0.30);
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: none;
+    height: 0px;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 8px;
+    margin: 2px 4px 0px 4px;
+}}
+QScrollBar::handle:horizontal {{
+    background: rgba(255, 255, 255, 0.18);
+    min-width: 28px;
+    border-radius: 3px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: rgba(255, 255, 255, 0.30);
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: none;
+    width: 0px;
+}}
 """
+
+
+def _build_palette() -> QPalette:
+    """Fusion palette matching the Dark Glass tokens, so standard dialogs stay dark."""
+    pal = QPalette()
+    bg = QColor(BG)
+    surface = QColor(SURFACE)
+    card = QColor(CARD)
+    raised = QColor(RAISED)
+    text = QColor(TEXT)
+    muted = QColor(MUTED)
+    faint = QColor(FAINT)
+    accent = QColor(ACCENT)
+    ink = QColor(ACCENT_INK)
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        pal.setColor(group, QPalette.ColorRole.Window, bg)
+        pal.setColor(group, QPalette.ColorRole.WindowText, text)
+        pal.setColor(group, QPalette.ColorRole.Base, surface)
+        pal.setColor(group, QPalette.ColorRole.AlternateBase, card)
+        pal.setColor(group, QPalette.ColorRole.ToolTipBase, raised)
+        pal.setColor(group, QPalette.ColorRole.ToolTipText, text)
+        pal.setColor(group, QPalette.ColorRole.Text, text)
+        pal.setColor(group, QPalette.ColorRole.Button, card)
+        pal.setColor(group, QPalette.ColorRole.ButtonText, text)
+        pal.setColor(group, QPalette.ColorRole.BrightText, QColor(DANGER))
+        pal.setColor(group, QPalette.ColorRole.Link, accent)
+        pal.setColor(group, QPalette.ColorRole.LinkVisited, accent)
+        pal.setColor(group, QPalette.ColorRole.Highlight, accent)
+        pal.setColor(group, QPalette.ColorRole.HighlightedText, ink)
+        if hasattr(QPalette.ColorRole, "PlaceholderText"):
+            pal.setColor(group, QPalette.ColorRole.PlaceholderText, muted)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, bg)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, faint)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, surface)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, faint)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, surface)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, faint)
+    return pal
+
+
+def apply_theme(app: QApplication) -> None:
+    app.setStyle("Fusion")
+    app.setPalette(_build_palette())
+    app.setStyleSheet(DARK_QSS)
 
 
 def find_repo_root() -> Path:
@@ -232,6 +633,7 @@ def default_settings() -> dict:
         "keys_path": "",
         "extra_env": "",
         "per_game": {},
+        "last_game": "",
     }
 
 
@@ -311,6 +713,7 @@ class GameEntry:
     version: str = ""
     render_base: str = ""
     notes: str = ""
+    icon_path: Optional[Path] = None
 
 
 def load_profiles(repo_root: Path) -> Dict[str, Dict[str, str]]:
@@ -335,6 +738,24 @@ def load_profiles(repo_root: Path) -> Dict[str, Dict[str, str]]:
             pass
         profiles[child.name.upper()] = meta
     return profiles
+
+
+def _find_icon(build_dir: Path) -> Optional[Path]:
+    """The game's extracted 256x256 key art (icon.jpg), else icon.png, if present."""
+    for name in ("icon.jpg", "icon.png"):
+        p = build_dir / name
+        if p.is_file():
+            return p
+    found = []
+    for ext in ("jpg", "png"):
+        found.extend(build_dir.glob(f"extract/*/icon.{ext}"))
+        found.extend(build_dir.glob(f"extract/*/*/icon.{ext}"))
+    if found:
+        try:
+            return max(found, key=lambda p: p.stat().st_mtime)
+        except OSError:
+            return found[-1]
+    return None
 
 
 def _scan_build_dir(build_dir: Path, profiles: Dict[str, Dict[str, str]]) -> Optional[GameEntry]:
@@ -372,6 +793,7 @@ def _scan_build_dir(build_dir: Path, profiles: Dict[str, Dict[str, str]]) -> Opt
         version=version,
         render_base=meta.get("render_base", ""),
         notes=str(build_dir),
+        icon_path=_find_icon(build_dir),
     )
 
 
@@ -399,7 +821,6 @@ def discover_games(repo_root: Path, extra_dirs: List[str]) -> List[GameEntry]:
         if r in seen_dirs:
             continue
         seen_dirs.add(r)
-        # Check root itself, 1-level children, and 2-level children (*/*_build)
         candidates = [r]
         try:
             for c1 in r.iterdir():
@@ -425,7 +846,7 @@ def discover_games(repo_root: Path, extra_dirs: List[str]) -> List[GameEntry]:
                     name=meta.get("name", tid),
                     status="Profile Only",
                     render_base=meta.get("render_base", ""),
-                    notes="Supported profile — use Compile / Import to prepare your NSP/NUP.",
+                    notes="Supported profile — use Builds to prepare your NSP/NUP.",
                 )
             )
     return entries
@@ -468,15 +889,285 @@ def format_scale_label(scale_pct: int, render_base: str) -> str:
     return f"{scale_pct}%"
 
 
+def _status_color(status: str) -> str:
+    if status == "Ready":
+        return GREEN
+    if status == "Profile Only":
+        return FAINT
+    return AMBER
+
+
+# ---- Custom-painted widgets (NX2Apple hero and cover rail) ----
+
+class CoverArt(QWidget):
+    """Rounded 16:9 key-art tile: blurred fill with the sharp icon fitted on top."""
+
+    def __init__(self, icon_path: Optional[Path], name: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(224, 126)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.selected = False
+        self.hovered = False
+        self._name = name
+        self._pixmap = QPixmap(str(icon_path)) if icon_path and Path(icon_path).is_file() else QPixmap()
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_selected(self, selected: bool) -> None:
+        if self.selected != selected:
+            self.selected = selected
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        path = QPainterPath()
+        path.addRoundedRect(r, 12, 12)
+        p.save()
+        p.setClipPath(path)
+        if not self._pixmap.isNull():
+            # blurred cover fill
+            small = self._pixmap.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                        Qt.TransformationMode.SmoothTransformation)
+            blurred = small.scaled(self.width(), self.height(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                   Qt.TransformationMode.SmoothTransformation)
+            bx = (self.width() - blurred.width()) // 2
+            by = (self.height() - blurred.height()) // 2
+            p.setOpacity(0.75)
+            p.drawPixmap(bx, by, blurred)
+            p.setOpacity(1.0)
+            # sharp, aspect-fitted icon
+            sharp = self._pixmap.scaled(self.height(), self.height(), Qt.AspectRatioMode.KeepAspectRatio,
+                                        Qt.TransformationMode.SmoothTransformation)
+            sx = (self.width() - sharp.width()) // 2
+            p.drawPixmap(sx, 0, sharp)
+        else:
+            g = QLinearGradient(0, 0, self.width(), self.height())
+            g.setColorAt(0, QColor("#23242a"))
+            g.setColorAt(1, QColor("#141416"))
+            p.fillRect(self.rect(), g)
+            p.setPen(QColor(255, 240, 214, 120))
+            f = QFont(self.font())
+            f.setPointSize(26)
+            f.setBold(True)
+            p.setFont(f)
+            initial = (self._name.strip()[:1] or "?").upper()
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, initial)
+        # bottom vignette for legibility
+        vg = QLinearGradient(0, self.height() * 0.55, 0, self.height())
+        vg.setColorAt(0, QColor(0, 0, 0, 0))
+        vg.setColorAt(1, QColor(0, 0, 0, 120))
+        p.fillRect(self.rect(), vg)
+        p.restore()
+
+        if self.selected:
+            pen = QPen(QColor(ACCENT), 2.4)
+        elif self.hovered:
+            pen = QPen(QColor(255, 255, 255, 90), 1.6)
+        else:
+            pen = QPen(QColor(255, 255, 255, 22), 1.0)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+
+class CoverCard(QFrame):
+    """A cover in the library rail (NX2Apple "Recently played" card)."""
+
+    clicked = Signal(str)
+    activated = Signal(str)
+
+    def __init__(self, game: GameEntry, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.game = game
+        self.setObjectName("coverCard")
+        self.setFixedWidth(224)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QFrame#coverCard { background: transparent; border: none; }")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(4)
+
+        self.art = CoverArt(game.icon_path, game.name, self)
+        v.addWidget(self.art)
+
+        fm = QFontMetrics(QFont(self.font().family(), 10))
+        self.title_lbl = QLabel(fm.elidedText(game.name, Qt.TextElideMode.ElideRight, 220), self)
+        self.title_lbl.setObjectName("coverTitle")
+        self.title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        v.addWidget(self.title_lbl)
+
+        sub = game.status
+        if game.version:
+            sub += f" · {game.version}"
+        self.meta_lbl = QLabel(sub, self)
+        self.meta_lbl.setObjectName("coverMeta")
+        self.meta_lbl.setStyleSheet(f"color: {_status_color(game.status)}; font-size: 8.5pt;")
+        self.meta_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        v.addWidget(self.meta_lbl)
+
+    def set_selected(self, selected: bool) -> None:
+        self.art.set_selected(selected)
+        self.title_lbl.setStyleSheet(
+            f"color: {TEXT if selected else 'rgba(245, 245, 247, 0.82)'}; "
+            f"font-size: 9.5pt; font-weight: {700 if selected else 600}; padding-top: 2px;"
+        )
+
+    def enterEvent(self, event) -> None:
+        self.art.hovered = True
+        self.art.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.art.hovered = False
+        self.art.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.game.title_id)
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.activated.emit(self.game.title_id)
+        super().mouseDoubleClickEvent(event)
+
+
+class HeroPanel(QFrame):
+    """Full-bleed selected-game hero: blurred key art backdrop, title and Play pill."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(300)
+        self._pixmap = QPixmap()
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(40, 30, 40, 30)
+        v.setSpacing(8)
+        v.addStretch(1)
+
+        self.title_lbl = QLabel("", self)
+        self.title_lbl.setObjectName("heroTitle")
+        self.title_lbl.setWordWrap(True)
+        v.addWidget(self.title_lbl)
+
+        self.meta_lbl = QLabel("", self)
+        self.meta_lbl.setObjectName("heroMeta")
+        v.addWidget(self.meta_lbl)
+        v.addSpacing(6)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.play_btn = QPushButton("▶  Play", self)
+        self.play_btn.setObjectName("heroPlay")
+        row.addWidget(self.play_btn)
+
+        self.stop_btn = QPushButton("Stop", self)
+        self.stop_btn.setObjectName("dangerBtn")
+        self.stop_btn.setVisible(False)
+        row.addWidget(self.stop_btn)
+
+        self.more_btn = QPushButton("⋯", self)
+        self.more_btn.setObjectName("heroMore")
+        self.more_btn.setToolTip("More options")
+        row.addWidget(self.more_btn)
+        row.addStretch(1)
+        v.addLayout(row)
+
+    def set_game(self, game: Optional[GameEntry], subtitle: str = "") -> None:
+        if game is None:
+            self.title_lbl.setText("Your library is empty")
+            self.meta_lbl.setText(subtitle or "Prepare a Switch game in Builds to get started.")
+            self._pixmap = QPixmap()
+        else:
+            self.title_lbl.setText(game.name)
+            parts = [game.status]
+            if game.version:
+                parts.append(game.version)
+            if game.render_base:
+                parts.append(f"Base {game.render_base}")
+            parts.append(game.title_id)
+            self.meta_lbl.setText("   •   ".join(parts))
+            self._pixmap = QPixmap(str(game.icon_path)) if game.icon_path and Path(game.icon_path).is_file() else QPixmap()
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        r = self.rect()
+        p.fillRect(r, QColor(BG))
+
+        if not self._pixmap.isNull():
+            # full-bleed, intentionally soft backdrop from the 256px icon
+            small = self._pixmap.scaled(40, 40, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                        Qt.TransformationMode.SmoothTransformation)
+            bg = small.scaled(r.width(), r.height(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                              Qt.TransformationMode.SmoothTransformation)
+            bx = (r.width() - bg.width()) // 2
+            by = (r.height() - bg.height()) // 2
+            p.setOpacity(0.9)
+            p.drawPixmap(bx, by, bg)
+            p.setOpacity(1.0)
+
+            hg = QLinearGradient(0, 0, r.width(), 0)
+            hg.setColorAt(0.0, QColor(14, 14, 15, 242))
+            hg.setColorAt(0.45, QColor(14, 14, 15, 175))
+            hg.setColorAt(1.0, QColor(14, 14, 15, 120))
+            p.fillRect(r, hg)
+            vg = QLinearGradient(0, r.height() * 0.30, 0, r.height())
+            vg.setColorAt(0.0, QColor(14, 14, 15, 0))
+            vg.setColorAt(1.0, QColor(14, 14, 15, 255))
+            p.fillRect(r, vg)
+
+            # sharp square cover on the right on wide windows
+            if r.width() >= 860 and r.height() >= 260:
+                size = min(248, r.height() - 78)
+                x = r.width() - size - 52
+                y = (r.height() - size) // 2
+                box = QRectF(x, y, size, size)
+                path = QPainterPath()
+                path.addRoundedRect(box, 18, 18)
+                p.save()
+                p.setClipPath(path)
+                sharp = self._pixmap.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                            Qt.TransformationMode.SmoothTransformation)
+                p.drawPixmap(int(x), int(y), sharp)
+                p.restore()
+                p.setPen(QPen(QColor(255, 255, 255, 40), 1.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(path)
+        else:
+            g = QLinearGradient(0, 0, r.width(), r.height())
+            g.setColorAt(0.0, QColor("#1b1d24"))
+            g.setColorAt(0.6, QColor("#121317"))
+            g.setColorAt(1.0, QColor("#0e0e0f"))
+            p.fillRect(r, g)
+            glow = QRadialGradient(QPointF(r.width() * 0.78, r.height() * 0.35), max(r.width(), r.height()) * 0.6)
+            glow.setColorAt(0.0, QColor(255, 240, 214, 26))
+            glow.setColorAt(1.0, QColor(255, 240, 214, 0))
+            p.fillRect(r, glow)
+            vg = QLinearGradient(0, r.height() * 0.4, 0, r.height())
+            vg.setColorAt(0.0, QColor(14, 14, 15, 0))
+            vg.setColorAt(1.0, QColor(14, 14, 15, 255))
+            p.fillRect(r, vg)
+
+        # hairline at the bottom to separate hero from the rail
+        p.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
+        p.drawLine(0, r.height() - 1, r.width(), r.height() - 1)
+
+
 class GameSettingsDialog(QDialog):
-    """Per-game settings & profile override editor opened from the Library."""
+    """Per-game launch options and profile override editor."""
 
     def __init__(self, game: GameEntry, cfg: ConfigStore, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.game = game
         self.cfg = cfg
-        self.setWindowTitle(f"Game Settings — {game.name}")
-        self.resize(560, 480)
+        self.setWindowTitle(f"Options — {game.name}")
+        self.resize(580, 520)
 
         per_game = cfg.data.get("per_game", {})
         existing = per_game.get(game.title_id) if isinstance(per_game, dict) else None
@@ -486,38 +1177,44 @@ class GameSettingsDialog(QDialog):
             initial.update(existing)
 
         vbox = QVBoxLayout(self)
+        vbox.setContentsMargins(22, 20, 22, 18)
         vbox.setSpacing(10)
 
         info = QLabel(
-            f"<b>{game.name}</b>  <span style='color:#8b93a6;'>({game.title_id})</span><br>"
-            f"<span style='color:#8b93a6;'>Status: {game.status}"
-            + (f" • Base 3D: {game.render_base}" if game.render_base else "")
-            + (f" • Build: {game.version}" if game.version else "")
+            f"<span style='font-size:14pt; font-weight:800;'>{game.name}</span><br>"
+            f"<span style='color:{MUTED};'>{game.title_id}   •   {game.status}"
+            + (f"   •   Base 3D {game.render_base}" if game.render_base else "")
+            + (f"   •   Build {game.version}" if game.version else "")
             + "</span>"
         )
         vbox.addWidget(info)
 
-        self.use_custom = QCheckBox("Use custom per-game profile (overrides Global Settings)")
+        presets = QHBoxLayout()
+        presets.setSpacing(6)
+        p_bal = QPushButton("60 FPS Balanced (85%)")
+        p_bal.setObjectName("chip")
+        p_bal.clicked.connect(lambda: self._apply_preset("uncapped", 85))
+        p_qual = QPushButton("Max Quality (100%)")
+        p_qual.setObjectName("chip")
+        p_qual.clicked.connect(lambda: self._apply_preset("60", 100))
+        p_bat = QPushButton("30 FPS Battery")
+        p_bat.setObjectName("chip")
+        p_bat.clicked.connect(lambda: self._apply_preset("30", 100))
+        for b in (p_bal, p_qual, p_bat):
+            presets.addWidget(b)
+        presets.addStretch()
+        vbox.addLayout(presets)
+
+        self.use_custom = QCheckBox("Use custom options for this game (overrides global settings)")
         self.use_custom.setChecked(has_custom)
         self.use_custom.toggled.connect(self._on_toggle_custom)
         vbox.addWidget(self.use_custom)
 
-        # Quick presets
-        presets = QHBoxLayout()
-        p_bal = QPushButton("60 FPS Balanced (85%)")
-        p_bal.clicked.connect(lambda: self._apply_preset("uncapped", 85))
-        p_qual = QPushButton("Max Quality (100%)")
-        p_qual.clicked.connect(lambda: self._apply_preset("60", 100))
-        p_bat = QPushButton("30 FPS Battery")
-        p_bat.clicked.connect(lambda: self._apply_preset("30", 100))
-        p_rst = QPushButton("Reset to Global")
-        p_rst.clicked.connect(self._reset_to_global)
-        for b in (p_bal, p_qual, p_bat, p_rst):
-            presets.addWidget(b)
-        vbox.addLayout(presets)
-
-        self.form_box = QGroupBox("Per-Game Overrides")
+        self.form_box = QFrame()
+        self.form_box.setObjectName("card")
         form = QFormLayout(self.form_box)
+        form.setContentsMargins(16, 14, 16, 14)
+        form.setSpacing(10)
 
         self.fps_combo = QComboBox()
         self.fps_combo.addItem("60 FPS (default)", "60")
@@ -526,7 +1223,7 @@ class GameSettingsDialog(QDialog):
         idx = self.fps_combo.findData(initial.get("fps_mode", "60"))
         self.fps_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.fps_combo.currentIndexChanged.connect(self._update_preview)
-        form.addRow("Frame Rate:", self.fps_combo)
+        form.addRow("Frame rate", self.fps_combo)
 
         scale_row = QHBoxLayout()
         self.scale_slider = QSlider(Qt.Orientation.Horizontal)
@@ -537,19 +1234,19 @@ class GameSettingsDialog(QDialog):
         self.scale_slider.valueChanged.connect(self._on_scale_changed)
         scale_row.addWidget(self.scale_slider, 1)
         scale_row.addWidget(self.scale_lbl)
-        form.addRow("3D Render Scale:", scale_row)
+        form.addRow("Render scale", scale_row)
 
-        self.fullscreen_cb = QCheckBox("Start in Fullscreen (DM_FULLSCREEN=1)")
+        self.fullscreen_cb = QCheckBox("Start in fullscreen (DM_FULLSCREEN=1)")
         self.fullscreen_cb.setChecked(bool(initial.get("fullscreen", False)))
         self.fullscreen_cb.toggled.connect(self._update_preview)
         form.addRow("", self.fullscreen_cb)
 
-        self.hdr_cb = QCheckBox("Enable HDR PQ Output (DM_HDR=on)")
+        self.hdr_cb = QCheckBox("HDR PQ output (DM_HDR=on)")
         self.hdr_cb.setChecked(bool(initial.get("hdr", False)))
         self.hdr_cb.toggled.connect(self._update_preview)
         form.addRow("", self.hdr_cb)
 
-        self.mute_cb = QCheckBox("Mute Audio (DM_AUDIO_MUTE=1)")
+        self.mute_cb = QCheckBox("Mute audio (DM_AUDIO_MUTE=1)")
         self.mute_cb.setChecked(bool(initial.get("audio_mute", False)))
         self.mute_cb.toggled.connect(self._update_preview)
         form.addRow("", self.mute_cb)
@@ -559,17 +1256,17 @@ class GameSettingsDialog(QDialog):
         nidx = self.net_combo.findText(initial.get("network", "off"))
         self.net_combo.setCurrentIndex(nidx if nidx >= 0 else 0)
         self.net_combo.currentIndexChanged.connect(self._update_preview)
-        form.addRow("Network Mode:", self.net_combo)
+        form.addRow("Network", self.net_combo)
 
         self.extra_env = QLineEdit(str(initial.get("extra_env", "")))
         self.extra_env.setPlaceholderText("e.g. NX_VK_PROF=1 DM_LAN_PEERS=192.168.1.50")
         self.extra_env.textChanged.connect(self._update_preview)
-        form.addRow("Extra Env Vars:", self.extra_env)
+        form.addRow("Extra env", self.extra_env)
         vbox.addWidget(self.form_box)
 
         self.env_preview = QLabel("")
         self.env_preview.setWordWrap(True)
-        self.env_preview.setStyleSheet("color: #9aa3b5; font-family: Monospace; font-size: 11px;")
+        self.env_preview.setObjectName("mono")
         vbox.addWidget(self.env_preview)
 
         btns = QDialogButtonBox(
@@ -596,20 +1293,6 @@ class GameSettingsDialog(QDialog):
         if idx >= 0:
             self.fps_combo.setCurrentIndex(idx)
         self.scale_slider.setValue(scale)
-        self._update_preview()
-
-    def _reset_to_global(self) -> None:
-        self.use_custom.setChecked(False)
-        d = self.cfg.data
-        idx = self.fps_combo.findData(d.get("fps_mode", "60"))
-        self.fps_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self.scale_slider.setValue(int(d.get("render_scale", 100)))
-        self.fullscreen_cb.setChecked(bool(d.get("fullscreen", False)))
-        self.hdr_cb.setChecked(bool(d.get("hdr", False)))
-        self.mute_cb.setChecked(bool(d.get("audio_mute", False)))
-        nidx = self.net_combo.findText(d.get("network", "off"))
-        self.net_combo.setCurrentIndex(nidx if nidx >= 0 else 0)
-        self.extra_env.setText(str(d.get("extra_env", "")))
         self._update_preview()
 
     def current_override(self) -> Optional[dict]:
@@ -655,158 +1338,239 @@ class MainWindow(QMainWindow):
         self.repo_root = repo_root
         self.cfg = cfg
         self.games: List[GameEntry] = []
+        self._visible_games: List[GameEntry] = []
+        self.cover_cards: Dict[str, CoverCard] = {}
+        self.selected_game: Optional[GameEntry] = None
         self.game_proc: Optional[QProcess] = None
         self.compile_proc: Optional[QProcess] = None
 
-        self.setWindowTitle(f"{APP_NAME} — Asahi Linux Launcher")
-        self.resize(1120, 740)
+        self.setWindowTitle(f"{APP_NAME} — Asahi Linux")
+        self.resize(1320, 860)
+
         self._build_ui()
         self.refresh_library()
         self.refresh_saves_and_users()
 
+    # ---- Chrome ----
     def _build_ui(self) -> None:
         root = QWidget()
+        root.setObjectName("root")
         self.setCentralWidget(root)
-        hbox = QHBoxLayout(root)
-        hbox.setContentsMargins(0, 0, 0, 0)
-        hbox.setSpacing(0)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # Sidebar
-        sidebar = QFrame()
-        sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(220)
-        sbox = QVBoxLayout(sidebar)
-        sbox.setContentsMargins(12, 16, 12, 14)
-        sbox.setSpacing(6)
+        outer.addWidget(self._build_top_bar())
 
-        title = QLabel("nxnative-asahi")
-        title.setObjectName("brandTitle")
-        sub = QLabel(f"Asahi Linux • v{APP_VERSION}")
-        sub.setObjectName("brandSub")
-        sbox.addWidget(title)
-        sbox.addWidget(sub)
-        sbox.addSpacing(12)
-
-        self.nav = QListWidget()
-        self.nav.setObjectName("navList")
-        for label in ("Library", "Compile / Import", "Settings", "Saves & Users"):
-            self.nav.addItem(QListWidgetItem(label))
-        self.nav.setCurrentRow(0)
-        self.nav.currentRowChanged.connect(self._on_nav)
-        sbox.addWidget(self.nav, 1)
-
-        self.status_badge = QLabel("Ready")
-        self.status_badge.setObjectName("brandSub")
-        self.status_badge.setWordWrap(True)
-        sbox.addWidget(self.status_badge)
-        hbox.addWidget(sidebar)
-
-        # Main stack
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_library_page())
-        self.stack.addWidget(self._build_compile_page())
+        self.stack.addWidget(self._build_builds_page())
         self.stack.addWidget(self._build_settings_page())
         self.stack.addWidget(self._build_saves_users_page())
-        hbox.addWidget(self.stack, 1)
+        outer.addWidget(self.stack, 1)
+
+        outer.addWidget(self._build_activity_bar())
+
+    def _build_top_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("topBar")
+        bar.setFixedHeight(64)
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(24, 0, 24, 0)
+        h.setSpacing(12)
+
+        brand = QHBoxLayout()
+        brand.setSpacing(8)
+        title = QLabel("nxnative")
+        title.setObjectName("brandTitle")
+        badge = QLabel("asahi")
+        badge.setObjectName("brandBadge")
+        brand.addWidget(title, 0, Qt.AlignmentFlag.AlignVCenter)
+        brand.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        h.addLayout(brand)
+
+        h.addStretch(1)
+
+        pill = QFrame()
+        pill.setObjectName("navPill")
+        pill.setFixedHeight(42)
+        pl = QHBoxLayout(pill)
+        pl.setContentsMargins(4, 4, 4, 4)
+        pl.setSpacing(2)
+        self.nav_buttons: List[QPushButton] = []
+        for idx, label in enumerate(("Library", "Builds", "Settings", "Saves")):
+            b = QPushButton(label)
+            b.setObjectName("navTab")
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, i=idx: self._on_nav(i))
+            pl.addWidget(b)
+            self.nav_buttons.append(b)
+        self.nav_buttons[0].setChecked(True)
+        h.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        h.addStretch(1)
+
+        self.search_box = QLineEdit()
+        self.search_box.setObjectName("search")
+        self.search_box.setPlaceholderText("Search library")
+        self.search_box.setFixedSize(190, 34)
+        self.search_box.textChanged.connect(self._apply_library_filter)
+        h.addWidget(self.search_box, 0, Qt.AlignmentFlag.AlignVCenter)
+        return bar
+
+    def _build_activity_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("activityBar")
+        bar.setFixedHeight(36)
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(24, 0, 20, 0)
+        h.setSpacing(10)
+
+        dot = QLabel("●")
+        dot.setStyleSheet(f"color: {GREEN}; font-size: 8pt;")
+        h.addWidget(dot)
+        left = QLabel("Local library")
+        left.setObjectName("muted")
+        h.addWidget(left)
+        h.addWidget(QLabel("·"))
+        self.status_badge = QLabel("")
+        self.status_badge.setObjectName("faint")
+        h.addWidget(self.status_badge)
+        h.addStretch(1)
+
+        self.log_toggle = QPushButton("Game log")
+        self.log_toggle.setObjectName("flatBtn")
+        self.log_toggle.setCheckable(True)
+        self.log_toggle.toggled.connect(self._set_log_visible)
+        h.addWidget(self.log_toggle)
+
+        self.folder_btn = QPushButton("Open folder")
+        self.folder_btn.setObjectName("flatBtn")
+        self.folder_btn.clicked.connect(self._open_selected_dir)
+        h.addWidget(self.folder_btn)
+
+        self.options_btn = QPushButton("Options")
+        self.options_btn.setObjectName("flatBtn")
+        self.options_btn.clicked.connect(self._open_game_settings)
+        h.addWidget(self.options_btn)
+        return bar
 
     def _on_nav(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
+        for i, b in enumerate(self.nav_buttons):
+            b.setChecked(i == idx)
+        self.search_box.setVisible(idx == 0)
         if idx == 3:
             self.refresh_saves_and_users()
 
-    # ---- Page 1: Library ----
+    # ---- Library ----
     def _build_library_page(self) -> QWidget:
         page = QWidget()
-        vbox = QVBoxLayout(page)
-        vbox.setContentsMargins(20, 18, 20, 16)
-        vbox.setSpacing(12)
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
 
-        top = QHBoxLayout()
-        hdr = QLabel("Game Library")
-        hdr.setStyleSheet("font-size: 20px; font-weight: 700;")
-        top.addWidget(hdr)
-        top.addStretch()
+        self.hero = HeroPanel()
+        self.hero.play_btn.clicked.connect(self._launch_selected)
+        self.hero.stop_btn.clicked.connect(self._stop_game)
+        self.hero.more_btn.clicked.connect(self._show_hero_menu)
+        v.addWidget(self.hero, 1)
 
-        self.search_box = QLineEdit()
-        self.search_box.setPlaceholderText("Filter by title or Title ID...")
-        self.search_box.setFixedWidth(250)
-        self.search_box.textChanged.connect(self._apply_library_filter)
-        top.addWidget(self.search_box)
+        rail = QWidget()
+        rv = QVBoxLayout(rail)
+        rv.setContentsMargins(28, 14, 28, 10)
+        rv.setSpacing(10)
 
-        self.filter_combo = QComboBox()
-        self.filter_combo.addItems(["Prepared Games", "All (incl. Profiles)"])
-        self.filter_combo.currentIndexChanged.connect(self._apply_library_filter)
-        top.addWidget(self.filter_combo)
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self.rail_title = QLabel("Your Library")
+        self.rail_title.setObjectName("sectionTitle")
+        head.addWidget(self.rail_title)
+        self.rail_count = QLabel("")
+        self.rail_count.setObjectName("sectionNote")
+        head.addWidget(self.rail_count)
+        head.addStretch(1)
+
+        self.show_profiles = QPushButton("Show profiles")
+        self.show_profiles.setObjectName("chip")
+        self.show_profiles.setCheckable(True)
+        self.show_profiles.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.show_profiles.toggled.connect(self._apply_library_filter)
+        head.addWidget(self.show_profiles)
+
+        self.build_btn = QPushButton("Build game")
+        self.build_btn.setObjectName("chip")
+        self.build_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.build_btn.clicked.connect(lambda: self._on_nav(1))
+        head.addWidget(self.build_btn)
 
         refresh_btn = QPushButton("Refresh")
+        refresh_btn.setObjectName("chip")
+        refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh_btn.clicked.connect(self.refresh_library)
-        top.addWidget(refresh_btn)
-        vbox.addLayout(top)
+        head.addWidget(refresh_btn)
+        rv.addLayout(head)
 
-        splitter = QSplitter(Qt.Orientation.Vertical)
+        self.rail_scroll = QScrollArea()
+        self.rail_scroll.setWidgetResizable(True)
+        self.rail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.rail_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.rail_scroll.setFixedHeight(176)
+        self.rail_inner = QWidget()
+        self.rail_layout = QHBoxLayout(self.rail_inner)
+        self.rail_layout.setContentsMargins(0, 0, 0, 6)
+        self.rail_layout.setSpacing(16)
+        self.rail_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.rail_scroll.setWidget(self.rail_inner)
+        rv.addWidget(self.rail_scroll)
 
-        self.game_table = QTableWidget(0, 5)
-        self.game_table.setHorizontalHeaderLabels(["Game", "Title ID", "Status", "Profile", "Build"])
-        self.game_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.game_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.game_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.game_table.setAlternatingRowColors(True)
-        self.game_table.verticalHeader().setVisible(False)
-        hdr_view = self.game_table.horizontalHeader()
-        hdr_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr_view.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr_view.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr_view.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr_view.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.game_table.itemSelectionChanged.connect(self._update_library_buttons)
-        self.game_table.doubleClicked.connect(self._launch_selected)
-        splitter.addWidget(self.game_table)
+        self.empty_lbl = QLabel("No prepared games yet. Open Builds to prepare one from your own NSP, NUP or dump folder.")
+        self.empty_lbl.setObjectName("muted")
+        self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_lbl.setFixedHeight(120)
+        rv.addWidget(self.empty_lbl)
+        v.addWidget(rail)
 
-        console_box = QGroupBox("Game Output")
-        cbox = QVBoxLayout(console_box)
+        # Game output drawer (hidden until toggled / a game starts)
+        self.log_frame = QFrame()
+        self.log_frame.setObjectName("card")
+        lv = QVBoxLayout(self.log_frame)
+        lv.setContentsMargins(14, 10, 14, 12)
+        lv.setSpacing(6)
+        lhead = QHBoxLayout()
+        ltitle = QLabel("Game output")
+        ltitle.setObjectName("sectionNote")
+        lhead.addWidget(ltitle)
+        lhead.addStretch(1)
+        close_log = QPushButton("Hide")
+        close_log.setObjectName("flatBtn")
+        close_log.clicked.connect(lambda: self.log_toggle.setChecked(False))
+        lhead.addWidget(close_log)
+        lv.addLayout(lhead)
         self.game_console = QPlainTextEdit()
         self.game_console.setReadOnly(True)
         self.game_console.setMaximumBlockCount(4000)
-        self.game_console.setFont(QFont("Monospace", 10))
-        cbox.addWidget(self.game_console)
-        splitter.addWidget(console_box)
-        splitter.setSizes([420, 170])
-        vbox.addWidget(splitter, 1)
-
-        actions = QHBoxLayout()
-        self.launch_btn = QPushButton("Launch Game")
-        self.launch_btn.setObjectName("primaryBtn")
-        self.launch_btn.clicked.connect(self._launch_selected)
-        actions.addWidget(self.launch_btn)
-
-        self.stop_game_btn = QPushButton("Stop")
-        self.stop_game_btn.setObjectName("dangerBtn")
-        self.stop_game_btn.setEnabled(False)
-        self.stop_game_btn.clicked.connect(self._stop_game)
-        actions.addWidget(self.stop_game_btn)
-
-        self.game_settings_btn = QPushButton("Game Settings...")
-        self.game_settings_btn.clicked.connect(self._open_game_settings)
-        actions.addWidget(self.game_settings_btn)
-
-        self.open_dir_btn = QPushButton("Open Build Folder")
-        self.open_dir_btn.clicked.connect(self._open_selected_dir)
-        actions.addWidget(self.open_dir_btn)
-
-        self.import_shortcut_btn = QPushButton("Import / Compile New Game...")
-        self.import_shortcut_btn.clicked.connect(lambda: self.nav.setCurrentRow(1))
-        actions.addWidget(self.import_shortcut_btn)
-        actions.addStretch()
-        vbox.addLayout(actions)
+        self.game_console.setFont(QFont("Monospace", 9))
+        self.game_console.setMaximumHeight(150)
+        lv.addWidget(self.game_console)
+        self.log_frame.setVisible(False)
+        v.addWidget(self.log_frame)
         return page
 
     def refresh_library(self) -> None:
         self.games = discover_games(self.repo_root, self.cfg.data.get("library_dirs", []))
         self._apply_library_filter()
 
+    def _set_log_visible(self, visible: bool) -> None:
+        self.log_frame.setVisible(visible)
+        if self.log_toggle.isChecked() != visible:
+            self.log_toggle.setChecked(visible)
+
     def _apply_library_filter(self) -> None:
         q = self.search_box.text().strip().lower()
-        show_profiles = self.filter_combo.currentIndex() == 1
+        show_profiles = self.show_profiles.isChecked()
         visible = []
         for g in self.games:
             if not show_profiles and g.status == "Profile Only":
@@ -816,67 +1580,125 @@ class MainWindow(QMainWindow):
             visible.append(g)
         self._visible_games = visible
 
-        self.game_table.setRowCount(len(visible))
-        per_game = self.cfg.data.get("per_game", {})
-        for row, g in enumerate(visible):
-            self.game_table.setItem(row, 0, QTableWidgetItem(g.name))
-            self.game_table.setItem(row, 1, QTableWidgetItem(g.title_id))
-            st_item = QTableWidgetItem(g.status)
-            if g.status == "Ready":
-                st_item.setForeground(QColor("#5bd68a"))
-            elif g.status == "Profile Only":
-                st_item.setForeground(QColor("#8b93a6"))
-            else:
-                st_item.setForeground(QColor("#f2b84b"))
-            self.game_table.setItem(row, 2, st_item)
+        # rebuild rail
+        while self.rail_layout.count():
+            item = self.rail_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self.cover_cards = {}
+        for g in visible:
+            card = CoverCard(g)
+            card.clicked.connect(self._select_game)
+            card.activated.connect(self._activate_game)
+            self.rail_layout.addWidget(card)
+            self.cover_cards[g.title_id] = card
+        self.rail_layout.addStretch(1)
 
-            ov = per_game.get(g.title_id) if isinstance(per_game, dict) else None
-            if isinstance(ov, dict) and ov:
-                fps_tag = "Uncapped" if ov.get("fps_mode") == "uncapped" else f"{ov.get('fps_mode', '60')} FPS"
-                sc_tag = f"{int(ov.get('render_scale', 100))}%"
-                prof_item = QTableWidgetItem(f"Custom ({fps_tag}, {sc_tag})")
-                prof_item.setForeground(QColor("#8fb2ff"))
-            else:
-                prof_item = QTableWidgetItem("Global")
-                prof_item.setForeground(QColor("#8b93a6"))
-            self.game_table.setItem(row, 3, prof_item)
-            self.game_table.setItem(row, 4, QTableWidgetItem(g.version or "—"))
+        has_prepared = any(g.status != "Profile Only" for g in visible)
+        self.rail_scroll.setVisible(bool(visible))
+        self.empty_lbl.setVisible(not visible)
+        self.rail_title.setText("Your Library")
+        self.rail_count.setText(
+            f"{len(visible)} shown" if not show_profiles else f"{len(visible)} including profiles"
+        )
 
-        if visible:
-            self.game_table.selectRow(0)
-        self._update_library_buttons()
+        # keep selection if still visible, else the game played last, else first Ready, else first
+        keep = self.selected_game.title_id if self.selected_game else self.cfg.data.get("last_game", "")
+        chosen = next((g for g in visible if g.title_id == keep), None)
+        if chosen is None:
+            chosen = next((g for g in visible if g.status == "Ready"), visible[0] if visible else None)
+        self._select_game(chosen.title_id if chosen else None, persist=False)
+
         ready_n = sum(1 for g in self.games if g.status == "Ready")
-        self.status_badge.setText(f"{ready_n} game(s) ready • {len(self.games)} total")
+        self.status_badge.setText(f"{ready_n} ready   •   {len(self.games)} titles")
+        _ = has_prepared
+
+    def _select_game(self, title_id: Optional[str], persist: bool = True) -> None:
+        if title_id is None:
+            self.selected_game = None
+        else:
+            self.selected_game = next((g for g in self._visible_games if g.title_id == title_id), None)
+        if persist and self.selected_game and self.cfg.data.get("last_game") != self.selected_game.title_id:
+            self.cfg.data["last_game"] = self.selected_game.title_id
+            self.cfg.save()
+        for tid, card in self.cover_cards.items():
+            card.set_selected(self.selected_game is not None and tid == self.selected_game.title_id)
+        if self.selected_game is not None:
+            tid = self.selected_game.title_id
+            QTimer.singleShot(0, lambda t=tid: self._scroll_to_card(t))
+
+        g = self.selected_game
+        if g is None:
+            empty = not self._visible_games
+            self.hero.set_game(
+                None,
+                "Prepare a Switch game in Builds to get started." if empty else "Select a game below.",
+            )
+        else:
+            self.hero.set_game(g)
+        self._update_library_buttons()
+
+    def _scroll_to_card(self, title_id: str) -> None:
+        card = self.cover_cards.get(title_id)
+        if card is not None and card.isVisible():
+            self.rail_scroll.ensureWidgetVisible(card, 32, 0)
+
+    def _activate_game(self, title_id: str) -> None:
+        self._select_game(title_id)
+        self._launch_selected()
 
     def _selected_game(self) -> Optional[GameEntry]:
-        row = self.game_table.currentRow()
-        if 0 <= row < len(getattr(self, "_visible_games", [])):
-            return self._visible_games[row]
-        return None
+        return self.selected_game
 
     def _update_library_buttons(self) -> None:
-        g = self._selected_game()
+        g = self.selected_game
         running = self.game_proc is not None and self.game_proc.state() != QProcess.ProcessState.NotRunning
-        self.launch_btn.setEnabled(bool(g and g.status == "Ready" and not running))
-        self.stop_game_btn.setEnabled(running)
-        self.game_settings_btn.setEnabled(g is not None)
-        self.open_dir_btn.setEnabled(bool(g and g.build_dir and g.build_dir.is_dir()))
+        ready = bool(g and g.status == "Ready" and not running)
+        self.hero.play_btn.setEnabled(ready)
+        self.hero.play_btn.setText("▶  Play")
+        self.hero.stop_btn.setVisible(running)
+        self.hero.more_btn.setEnabled(g is not None)
+        self.options_btn.setEnabled(g is not None)
+        self.folder_btn.setEnabled(bool(g and g.build_dir and g.build_dir.is_dir()))
+
+    def _show_hero_menu(self) -> None:
+        g = self.selected_game
+        menu = QMenu(self)
+        act_opts = menu.addAction("Options…")
+        act_opts.setEnabled(g is not None)
+        act_opts.triggered.connect(self._open_game_settings)
+        act_folder = menu.addAction("Open build folder")
+        act_folder.setEnabled(bool(g and g.build_dir and g.build_dir.is_dir()))
+        act_folder.triggered.connect(self._open_selected_dir)
+        act_save = menu.addAction("Open save folder")
+        act_save.setEnabled(bool(g and g.save_dir and g.save_dir.is_dir()))
+        act_save.triggered.connect(self._open_game_save)
+        menu.addSeparator()
+        act_log = menu.addAction("Game log")
+        act_log.triggered.connect(lambda: self.log_toggle.setChecked(not self.log_toggle.isChecked()))
+        if g and g.status != "Ready":
+            menu.addSeparator()
+            hint = menu.addAction("Prepare this game in Builds…")
+            hint.triggered.connect(lambda: self._on_nav(1))
+        menu.exec(self.hero.more_btn.mapToGlobal(self.hero.more_btn.rect().bottomLeft()))
 
     def _open_game_settings(self) -> None:
-        g = self._selected_game()
+        g = self.selected_game
         if not g:
             return
         dlg = GameSettingsDialog(g, self.cfg, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._apply_library_filter()
-            self.status_badge.setText(f"Updated profile for {g.name}.")
+            self.status_badge.setText(f"Options saved for {g.name}")
 
     def _launch_selected(self) -> None:
-        g = self._selected_game()
+        g = self.selected_game
         if not g or g.status != "Ready" or not g.run_script:
             return
         self.game_console.clear()
-        self.game_console.appendPlainText(f"Launching {g.name} ({g.title_id})...")
+        self.game_console.appendPlainText(f"Launching {g.name} ({g.title_id})…")
+        self._set_log_visible(True)
 
         proc = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
@@ -904,89 +1726,112 @@ class MainWindow(QMainWindow):
         self._update_library_buttons()
 
     def _open_selected_dir(self) -> None:
-        g = self._selected_game()
+        g = self.selected_game
         if g and g.build_dir and g.build_dir.is_dir():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(g.build_dir)))
 
-    # ---- Page 2: Compile / Import ----
-    def _build_compile_page(self) -> QWidget:
+    # ---- Builds ----
+    def _page_header(self, title: str, note: str = "") -> QVBoxLayout:
+        box = QVBoxLayout()
+        box.setSpacing(2)
+        t = QLabel(title)
+        t.setObjectName("pageTitle")
+        box.addWidget(t)
+        if note:
+            n = QLabel(note)
+            n.setObjectName("sectionNote")
+            n.setWordWrap(True)
+            box.addWidget(n)
+        return box
+
+    def _build_builds_page(self) -> QWidget:
         page = QWidget()
-        vbox = QVBoxLayout(page)
-        vbox.setContentsMargins(20, 18, 20, 16)
-        vbox.setSpacing(12)
+        v = QVBoxLayout(page)
+        v.setContentsMargins(28, 20, 28, 16)
+        v.setSpacing(14)
+        v.addLayout(self._page_header(
+            "Builds",
+            "Prepare a Switch game for Asahi Linux from your own NSP folder, .nup container or dump folder.",
+        ))
 
-        hdr = QLabel("Compile / Import Switch Game")
-        hdr.setStyleSheet("font-size: 20px; font-weight: 700;")
-        vbox.addWidget(hdr)
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(20, 16, 20, 16)
+        cl.setSpacing(10)
+        ctitle = QLabel("Game source")
+        ctitle.setObjectName("sectionTitle")
+        cl.addWidget(ctitle)
 
-        form_box = QGroupBox("Game Source & Build Options")
-        form = QFormLayout(form_box)
+        form = QFormLayout()
         form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        # Source path
         src_row = QHBoxLayout()
+        src_row.setSpacing(8)
         self.comp_source = QLineEdit()
-        self.comp_source.setPlaceholderText("Folder of NSPs, .nup container, or dump folder (base/, updates/, dlc/)")
-        src_dir_btn = QPushButton("Folder...")
+        self.comp_source.setPlaceholderText("Folder of NSPs, .nup file, or dump folder (base/, updates/, dlc/)")
+        src_dir_btn = QPushButton("Folder…")
         src_dir_btn.clicked.connect(lambda: self._pick_dir(self.comp_source, "Select NSP / Dump Folder"))
-        src_file_btn = QPushButton("File...")
+        src_file_btn = QPushButton("File…")
         src_file_btn.clicked.connect(lambda: self._pick_file(self.comp_source, "Select .nup / .nsp", "Switch Packages (*.nup *.nsp);;All Files (*)"))
         src_row.addWidget(self.comp_source, 1)
         src_row.addWidget(src_dir_btn)
         src_row.addWidget(src_file_btn)
-        form.addRow("Game Source:", src_row)
+        form.addRow("Game files", src_row)
 
-        # Keys path
         keys_row = QHBoxLayout()
+        keys_row.setSpacing(8)
         self.comp_keys = QLineEdit()
         default_keys = self.cfg.data.get("keys_path") or (
             str(Path.home() / ".switch" / "prod.keys") if (Path.home() / ".switch" / "prod.keys").is_file() else ""
         )
         self.comp_keys.setText(default_keys)
-        self.comp_keys.setPlaceholderText("Path to prod.keys (required for NSPs; optional for .nup/dump)")
-        keys_btn = QPushButton("Browse...")
+        self.comp_keys.setPlaceholderText("Path to prod.keys (needed for NSPs; optional for .nup/dump)")
+        keys_btn = QPushButton("Browse…")
         keys_btn.clicked.connect(lambda: self._pick_file(self.comp_keys, "Select prod.keys", "Keys (*.keys);;All Files (*)"))
         keys_row.addWidget(self.comp_keys, 1)
         keys_row.addWidget(keys_btn)
-        form.addRow("prod.keys:", keys_row)
+        form.addRow("prod.keys", keys_row)
 
-        # Output / work dir
         work_row = QHBoxLayout()
+        work_row.setSpacing(8)
         self.comp_work = QLineEdit()
         self.comp_work.setPlaceholderText("Optional: defaults to <source>/<title_id>_build")
-        work_btn = QPushButton("Folder...")
+        work_btn = QPushButton("Folder…")
         work_btn.clicked.connect(lambda: self._pick_dir(self.comp_work, "Select Output Build Directory"))
         work_row.addWidget(self.comp_work, 1)
         work_row.addWidget(work_btn)
-        form.addRow("Output Folder:", work_row)
+        form.addRow("Output folder", work_row)
 
-        # Options row
         opt_row = QHBoxLayout()
+        opt_row.setSpacing(10)
         self.comp_tid = QLineEdit()
-        self.comp_tid.setPlaceholderText("Auto-detect Title ID")
-        self.comp_tid.setFixedWidth(180)
+        self.comp_tid.setPlaceholderText("Auto-detect")
+        self.comp_tid.setFixedWidth(160)
         self.comp_jobs = QSpinBox()
         self.comp_jobs.setRange(0, max(1, os.cpu_count() or 8))
         self.comp_jobs.setValue(0)
         self.comp_jobs.setSpecialValueText("Auto")
-        self.comp_skip_shaders = QCheckBox("Skip Shaders")
-        self.comp_skip_host = QCheckBox("Skip Host Build")
-        opt_row.addWidget(QLabel("Title ID:"))
+        self.comp_skip_shaders = QCheckBox("Skip shaders")
+        self.comp_skip_host = QCheckBox("Skip host build")
+        opt_row.addWidget(QLabel("Title ID"))
         opt_row.addWidget(self.comp_tid)
-        opt_row.addSpacing(12)
-        opt_row.addWidget(QLabel("Workers:"))
+        opt_row.addSpacing(8)
+        opt_row.addWidget(QLabel("Workers"))
         opt_row.addWidget(self.comp_jobs)
-        opt_row.addSpacing(12)
+        opt_row.addSpacing(8)
         opt_row.addWidget(self.comp_skip_shaders)
         opt_row.addWidget(self.comp_skip_host)
-        opt_row.addStretch()
-        form.addRow("Options:", opt_row)
-        vbox.addWidget(form_box)
+        opt_row.addStretch(1)
+        form.addRow("Options", opt_row)
+        cl.addLayout(form)
 
-        # Progress + controls
         ctrl = QHBoxLayout()
-        self.compile_btn = QPushButton("Compile Game for Asahi Linux")
+        ctrl.setSpacing(10)
+        self.compile_btn = QPushButton("Build game")
         self.compile_btn.setObjectName("primaryBtn")
+        self.compile_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.compile_btn.clicked.connect(self._start_compile)
         self.cancel_compile_btn = QPushButton("Cancel")
         self.cancel_compile_btn.setObjectName("dangerBtn")
@@ -994,29 +1839,38 @@ class MainWindow(QMainWindow):
         self.cancel_compile_btn.clicked.connect(self._cancel_compile)
         ctrl.addWidget(self.compile_btn)
         ctrl.addWidget(self.cancel_compile_btn)
-        ctrl.addStretch()
-        vbox.addLayout(ctrl)
+        ctrl.addStretch(1)
+        cl.addLayout(ctrl)
 
         self.compile_stage = QLabel("Idle — select a game source to begin.")
+        self.compile_stage.setObjectName("sectionNote")
+        cl.addWidget(self.compile_stage)
         self.compile_progress = QProgressBar()
         self.compile_progress.setRange(0, 100)
         self.compile_progress.setValue(0)
-        vbox.addWidget(self.compile_stage)
-        vbox.addWidget(self.compile_progress)
+        self.compile_progress.setTextVisible(False)
+        cl.addWidget(self.compile_progress)
+        v.addWidget(card)
 
-        log_box = QGroupBox("Compilation Log")
-        lbox = QVBoxLayout(log_box)
+        log_card = QFrame()
+        log_card.setObjectName("card")
+        ll = QVBoxLayout(log_card)
+        ll.setContentsMargins(16, 12, 16, 14)
+        ll.setSpacing(8)
+        ltitle = QLabel("Build log")
+        ltitle.setObjectName("sectionNote")
+        ll.addWidget(ltitle)
         self.compile_log = QPlainTextEdit()
         self.compile_log.setReadOnly(True)
-        self.compile_log.setFont(QFont("Monospace", 10))
-        lbox.addWidget(self.compile_log)
-        vbox.addWidget(log_box, 1)
+        self.compile_log.setFont(QFont("Monospace", 9))
+        ll.addWidget(self.compile_log)
+        v.addWidget(log_card, 1)
         return page
 
     def _start_compile(self) -> None:
         source = self.comp_source.text().strip()
         if not source or not Path(source).exists():
-            QMessageBox.warning(self, "Missing Source", "Please choose an existing NSP folder, .nup file, or dump directory.")
+            QMessageBox.warning(self, "Missing source", "Please choose an existing NSP folder, .nup file, or dump directory.")
             return
         keys = self.comp_keys.text().strip()
         if keys:
@@ -1034,8 +1888,8 @@ class MainWindow(QMainWindow):
         )
         self.compile_log.clear()
         self.compile_log.appendPlainText("Running: " + " ".join(shlex.quote(x) for x in cmd if x != keys))
-        self.compile_progress.setRange(0, 0)  # indeterminate until stages report
-        self.compile_stage.setText("Starting build_asahi_from_nsp.py...")
+        self.compile_progress.setRange(0, 0)
+        self.compile_stage.setText("Starting build_asahi_from_nsp.py…")
 
         proc = QProcess(self)
         proc.setWorkingDirectory(str(self.repo_root))
@@ -1054,11 +1908,11 @@ class MainWindow(QMainWindow):
         self.compile_log.appendPlainText(data.rstrip("\n"))
         low = data.lower()
         stages = [
-            ("extract", 20, "Extracting NSP / RomFS..."),
-            ("patch_nso", 40, "Rewriting AArch64 NSO modules..."),
-            ("shader_split", 55, "Splitting shaders..."),
-            ("dmsh_build", 75, "Compiling SPIR-V shaders..."),
-            ("build_asahi", 90, "Building per-profile Asahi host runtime..."),
+            ("extract", 20, "Extracting NSP / RomFS…"),
+            ("patch_nso", 40, "Rewriting AArch64 NSO modules…"),
+            ("shader_split", 55, "Splitting shaders…"),
+            ("dmsh_build", 75, "Compiling SPIR-V shaders…"),
+            ("build_asahi", 90, "Building per-profile Asahi host runtime…"),
         ]
         for needle, pct, label in stages:
             if needle in low:
@@ -1079,89 +1933,106 @@ class MainWindow(QMainWindow):
         self.compile_progress.setRange(0, 100)
         if code == 0:
             self.compile_progress.setValue(100)
-            self.compile_stage.setText("Compilation complete! Library refreshed.")
+            self.compile_stage.setText("Build complete — library refreshed.")
             src_parent = str(Path(self.comp_source.text().strip()).resolve().parent)
             if src_parent not in self.cfg.data["library_dirs"]:
                 self.cfg.data["library_dirs"].append(src_parent)
                 self.cfg.save()
                 self._sync_settings_ui()
             self.refresh_library()
+            self._on_nav(0)
         else:
-            self.compile_stage.setText(f"Compilation failed (exit code {code}). See log below.")
+            self.compile_stage.setText(f"Build stopped (exit code {code}). See the log below.")
 
-    # ---- Page 3: Settings ----
+    # ---- Settings ----
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
-        vbox = QVBoxLayout(page)
-        vbox.setContentsMargins(20, 18, 20, 16)
-        vbox.setSpacing(12)
+        v = QVBoxLayout(page)
+        v.setContentsMargins(28, 20, 28, 16)
+        v.setSpacing(14)
+        v.addLayout(self._page_header("Settings", "Defaults applied to every game; per-game options override them."))
 
-        hdr = QLabel("Settings")
-        hdr.setStyleSheet("font-size: 20px; font-weight: 700;")
-        vbox.addWidget(hdr)
-
-        gfx_box = QGroupBox("Graphics, Performance & Audio")
-        gform = QFormLayout(gfx_box)
+        gfx_box = QFrame()
+        gfx_box.setObjectName("card")
+        gv = QVBoxLayout(gfx_box)
+        gv.setContentsMargins(20, 16, 20, 16)
+        gv.setSpacing(10)
+        gt = QLabel("Graphics, Performance & Audio")
+        gt.setObjectName("sectionTitle")
+        gv.addWidget(gt)
+        gform = QFormLayout()
+        gform.setSpacing(10)
+        gform.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         self.set_fps = QComboBox()
         self.set_fps.addItem("60 FPS (default)", "60")
         self.set_fps.addItem("30 FPS (power saver)", "30")
         self.set_fps.addItem("Uncapped (DM_FPS_HOLD=off)", "uncapped")
-        gform.addRow("Frame Rate:", self.set_fps)
+        gform.addRow("Frame rate", self.set_fps)
 
         scale_row = QHBoxLayout()
         self.set_scale = QSlider(Qt.Orientation.Horizontal)
         self.set_scale.setRange(50, 100)
         self.set_scale.setSingleStep(5)
         self.set_scale_lbl = QLabel("100%")
+        self.set_scale_slider_lbl = self.set_scale_lbl
         self.set_scale.valueChanged.connect(lambda v: self.set_scale_lbl.setText(f"{v}%"))
         scale_row.addWidget(self.set_scale, 1)
         scale_row.addWidget(self.set_scale_lbl)
-        gform.addRow("3D Render Scale:", scale_row)
+        gform.addRow("Render scale", scale_row)
 
-        self.set_fullscreen = QCheckBox("Start games in Fullscreen (DM_FULLSCREEN=1)")
-        self.set_hdr = QCheckBox("Enable HDR PQ Output (DM_HDR=on)")
-        self.set_mute = QCheckBox("Mute Audio (DM_AUDIO_MUTE=1)")
+        self.set_fullscreen = QCheckBox("Start games in fullscreen (DM_FULLSCREEN=1)")
+        self.set_hdr = QCheckBox("HDR PQ output (DM_HDR=on)")
+        self.set_mute = QCheckBox("Mute audio (DM_AUDIO_MUTE=1)")
         gform.addRow("", self.set_fullscreen)
         gform.addRow("", self.set_hdr)
         gform.addRow("", self.set_mute)
 
         self.set_net = QComboBox()
         self.set_net.addItems(["off", "lan", "online"])
-        gform.addRow("Network Mode:", self.set_net)
+        gform.addRow("Network", self.set_net)
 
         self.set_extra_env = QLineEdit()
         self.set_extra_env.setPlaceholderText("e.g. NX_VK_PROF=1 DM_LAN_PEERS=192.168.1.50")
-        gform.addRow("Extra Env Vars:", self.set_extra_env)
-        vbox.addWidget(gfx_box)
+        gform.addRow("Extra env", self.set_extra_env)
+        gv.addLayout(gform)
+        v.addWidget(gfx_box)
 
-        lib_box = QGroupBox("Library Folders")
-        lbox = QVBoxLayout(lib_box)
+        lib_box = QFrame()
+        lib_box.setObjectName("card")
+        lv = QVBoxLayout(lib_box)
+        lv.setContentsMargins(20, 16, 20, 16)
+        lv.setSpacing(10)
+        lt = QLabel("Library folders")
+        lt.setObjectName("sectionTitle")
+        lv.addWidget(lt)
         self.lib_list = QListWidget()
-        self.lib_list.setMaximumHeight(110)
-        lbox.addWidget(self.lib_list)
+        self.lib_list.setMaximumHeight(100)
+        lv.addWidget(self.lib_list)
         lbtns = QHBoxLayout()
-        add_dir = QPushButton("Add Folder...")
+        add_dir = QPushButton("Add folder…")
         add_dir.clicked.connect(self._add_library_dir)
-        rem_dir = QPushButton("Remove Selected")
+        rem_dir = QPushButton("Remove selected")
         rem_dir.clicked.connect(self._remove_library_dir)
         lbtns.addWidget(add_dir)
         lbtns.addWidget(rem_dir)
         lbtns.addStretch()
-        lbox.addLayout(lbtns)
-        vbox.addWidget(lib_box)
+        lv.addLayout(lbtns)
+        v.addWidget(lib_box)
 
         btns = QHBoxLayout()
-        save_btn = QPushButton("Save Settings")
+        btns.setSpacing(10)
+        save_btn = QPushButton("Save settings")
         save_btn.setObjectName("primaryBtn")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.clicked.connect(self._save_settings)
-        reset_btn = QPushButton("Reset Defaults")
+        reset_btn = QPushButton("Reset to defaults")
         reset_btn.clicked.connect(self._reset_settings)
         btns.addWidget(save_btn)
         btns.addWidget(reset_btn)
-        btns.addStretch()
-        vbox.addLayout(btns)
-        vbox.addStretch()
+        btns.addStretch(1)
+        v.addLayout(btns)
+        v.addStretch(1)
 
         self._sync_settings_ui()
         return page
@@ -1206,29 +2077,32 @@ class MainWindow(QMainWindow):
         self.cfg.data["network"] = self.set_net.currentText()
         self.cfg.data["extra_env"] = self.set_extra_env.text().strip()
         self.cfg.save()
-        self.status_badge.setText("Settings saved.")
+        self.status_badge.setText("Settings saved")
 
     def _reset_settings(self) -> None:
         self.cfg.data = default_settings()
         self.cfg.save()
         self._sync_settings_ui()
-        self.status_badge.setText("Settings reset to defaults.")
+        self.status_badge.setText("Settings reset to defaults")
 
-    # ---- Page 4: Saves & Users ----
+    # ---- Saves & Users ----
     def _build_saves_users_page(self) -> QWidget:
         page = QWidget()
-        vbox = QVBoxLayout(page)
-        vbox.setContentsMargins(20, 18, 20, 16)
-        vbox.setSpacing(12)
+        v = QVBoxLayout(page)
+        v.setContentsMargins(28, 20, 28, 16)
+        v.setSpacing(14)
+        v.addLayout(self._page_header("Saves & Users", "Back up local saves and manage local Switch profiles."))
 
-        hdr = QLabel("Saves & Local Users")
-        hdr.setStyleSheet("font-size: 20px; font-weight: 700;")
-        vbox.addWidget(hdr)
-
-        saves_box = QGroupBox("Game Saves")
+        saves_box = QFrame()
+        saves_box.setObjectName("card")
         sv = QVBoxLayout(saves_box)
+        sv.setContentsMargins(20, 16, 20, 16)
+        sv.setSpacing(10)
+        st = QLabel("Game saves")
+        st.setObjectName("sectionTitle")
+        sv.addWidget(st)
         self.saves_table = QTableWidget(0, 3)
-        self.saves_table.setHorizontalHeaderLabels(["Game", "Save Folder", "Size"])
+        self.saves_table.setHorizontalHeaderLabels(["Game", "Save folder", "Size"])
         self.saves_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.saves_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.saves_table.verticalHeader().setVisible(False)
@@ -1239,38 +2113,48 @@ class MainWindow(QMainWindow):
         sv.addWidget(self.saves_table)
 
         sbtns = QHBoxLayout()
-        bkp_btn = QPushButton("Backup Save (.tar.gz)")
+        sbtns.setSpacing(8)
+        bkp_btn = QPushButton("Backup save (.tar.gz)")
         bkp_btn.setObjectName("primaryBtn")
+        bkp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         bkp_btn.clicked.connect(self._backup_selected_save)
-        rst_btn = QPushButton("Restore Backup...")
+        rst_btn = QPushButton("Restore backup…")
         rst_btn.clicked.connect(self._restore_selected_save)
-        open_s = QPushButton("Open Save Folder")
+        open_s = QPushButton("Open save folder")
         open_s.clicked.connect(self._open_selected_save)
         sbtns.addWidget(bkp_btn)
         sbtns.addWidget(rst_btn)
         sbtns.addWidget(open_s)
-        sbtns.addStretch()
+        sbtns.addStretch(1)
         sv.addLayout(sbtns)
-        vbox.addWidget(saves_box, 1)
+        v.addWidget(saves_box, 1)
 
-        users_box = QGroupBox("Local Switch Users (~/.local/share/nxnative/users)")
+        users_box = QFrame()
+        users_box.setObjectName("card")
         uv = QVBoxLayout(users_box)
+        uv.setContentsMargins(20, 16, 20, 16)
+        uv.setSpacing(10)
+        ut = QLabel("Local Switch users")
+        ut.setObjectName("sectionTitle")
+        uv.addWidget(ut)
         self.users_list = QListWidget()
-        self.users_list.setMaximumHeight(130)
+        self.users_list.setMaximumHeight(120)
         uv.addWidget(self.users_list)
         ubtns = QHBoxLayout()
-        add_u = QPushButton("Add User")
+        ubtns.setSpacing(8)
+        add_u = QPushButton("Add user")
         add_u.clicked.connect(self._add_user)
         ren_u = QPushButton("Rename")
         ren_u.clicked.connect(self._rename_user)
         del_u = QPushButton("Delete")
+        del_u.setObjectName("dangerBtn")
         del_u.clicked.connect(self._delete_user)
         ubtns.addWidget(add_u)
         ubtns.addWidget(ren_u)
         ubtns.addWidget(del_u)
-        ubtns.addStretch()
+        ubtns.addStretch(1)
         uv.addLayout(ubtns)
-        vbox.addWidget(users_box)
+        v.addWidget(users_box)
         return page
 
     def _users_file(self) -> Path:
@@ -1320,7 +2204,7 @@ class MainWindow(QMainWindow):
         out = bdir / f"{g.title_id}-{stamp}.tar.gz"
         with tarfile.open(out, "w:gz") as tf:
             tf.add(g.save_dir, arcname="save")
-        QMessageBox.information(self, "Backup Created", f"Saved backup to:\n{out}")
+        QMessageBox.information(self, "Backup created", f"Saved backup to:\n{out}")
 
     def _restore_selected_save(self) -> None:
         g = self._selected_save_game()
@@ -1334,10 +2218,15 @@ class MainWindow(QMainWindow):
         with tarfile.open(archive, "r:gz") as tf:
             tf.extractall(g.save_dir.parent)
         self.refresh_saves_and_users()
-        QMessageBox.information(self, "Save Restored", f"Restored save for {g.name}.")
+        QMessageBox.information(self, "Save restored", f"Restored save for {g.name}.")
 
     def _open_selected_save(self) -> None:
         g = self._selected_save_game()
+        if g and g.save_dir:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(g.save_dir)))
+
+    def _open_game_save(self) -> None:
+        g = self._selected_game()
         if g and g.save_dir:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(g.save_dir)))
 
@@ -1363,7 +2252,7 @@ class MainWindow(QMainWindow):
         row = self.users_list.currentRow()
         users = self._load_users()
         if len(users) <= 1:
-            QMessageBox.information(self, "Cannot Delete", "At least one local user must exist.")
+            QMessageBox.information(self, "Cannot delete", "At least one local user must exist.")
             return
         if 0 <= row < len(users):
             users.pop(row)
@@ -1406,9 +2295,15 @@ def run_self_test(repo_root: Path) -> int:
         assert "-k" in cmd and "--jobs" in cmd
 
         app = QApplication.instance() or QApplication([])
-        app.setStyleSheet(DARK_QSS)
+        apply_theme(app)
         win = MainWindow(repo_root, cfg2)
-        assert win.game_table.columnCount() == 5
+        assert win.stack.count() == 4
+        assert len(win.nav_buttons) == 4
+        # Profile-only games are hidden until "Show profiles" is toggled.
+        win.show_profiles.setChecked(True)
+        assert len(win.cover_cards) == len(win._visible_games)
+        assert win.hero.title_lbl.text() != ""
+        assert win.log_frame.isHidden()
 
         # Test per-game profile override dialog & launch env isolation
         sample = GameEntry(
@@ -1441,7 +2336,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
-    app.setStyleSheet(DARK_QSS)
+    apply_theme(app)
 
     cfg = ConfigStore()
     win = MainWindow(repo_root, cfg)
