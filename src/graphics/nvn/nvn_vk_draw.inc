@@ -712,6 +712,7 @@ static prog_vk *pvk_get_stages(const prog_t *const stg[6], unsigned mask) {
         if (!programs) die("NVN Vulkan backend: cannot grow the program table");
         g_pvks = programs;
         g_cpvk = count;
+        desc_cache_reset();
     }
     prog_vk *pv = &g_pvks[g_npvk++];
     g_program_slots[slot] = g_npvk;
@@ -951,7 +952,7 @@ static uint64_t state_hash(int ncolor, const prog_vk *pv) {
 }
 
 typedef struct { int ncolor; VkFormat color[8]; VkFormat depth; uint32_t samples; VkRenderPass rp; } rp_ent;
-static rp_ent g_rps[32]; static int g_nrp;
+static rp_ent *g_rps; static int g_nrp, g_crp;
 
 static VkRenderPass rp_get(int ncolor, const VkFormat *color, VkFormat depth, uint32_t samples) {
     for (int i = 0; i < g_nrp; i++) {
@@ -961,7 +962,12 @@ static VkRenderPass rp_get(int ncolor, const VkFormat *color, VkFormat depth, ui
         for (int k = 0; k < ncolor; k++) if (r->color[k] != color[k]) same = 0;
         if (same) return r->rp;
     }
-    if (g_nrp == (int)(sizeof g_rps / sizeof *g_rps)) return VK_NULL_HANDLE;
+    if (g_nrp == g_crp) {
+        int cap = g_crp ? g_crp * 2 : 64;
+        rp_ent *nr = realloc(g_rps, (size_t)cap * sizeof *nr);
+        if (!nr) { LOG("[RED] [nvn/vk] cannot grow render pass cache (%d entries)", g_nrp); return VK_NULL_HANDLE; }
+        g_rps = nr; g_crp = cap;
+    }
     rp_ent *r = &g_rps[g_nrp];
     VkAttachmentDescription at[9] = {{0}};
     VkAttachmentReference ref[9] = {{0}};
@@ -1458,8 +1464,29 @@ static VkSampler sampler_get_impl(int sid, uint64_t *generation, int nocmp) {
         ci.mipmapMode = vkmip(p.minf);
         ci.addressModeU = vkwrap(p.ws); ci.addressModeV = vkwrap(p.wt); ci.addressModeW = vkwrap(p.wr);
         ci.mipLodBias = p.lod_bias;
-        ci.anisotropyEnable = p.aniso > 1.0f && g_vk.caps.features.samplerAnisotropy;
-        ci.maxAnisotropy = p.aniso > 1.0f ? p.aniso : 1.0f;
+        // Forced anisotropy (NX_VK_ANISO, or the profile's nvn_aniso): many games
+        // ask for none (aniso 1) because the console's fixed-function sampler
+        // hides it, which leaves grazing-angle ground mush on a desktop GPU.
+        // The guest's own request wins when it is higher.
+        static float aniso_force = -1.0f;
+        if (aniso_force < 0.0f) {
+#ifndef DM_GAME_NVn_ANISO
+#define DM_GAME_NVn_ANISO 1.0f
+#endif
+            aniso_force = DM_GAME_NVn_ANISO;
+            const char *ea = nx_env("NX_VK_ANISO");
+            if (ea && *ea) aniso_force = (float)strtod(ea, NULL);
+            if (aniso_force > 1.0f && g_vk.caps.features.samplerAnisotropy)
+                LOG("[nvn/vk] sampler anisotropy at least %.3g (profile, NX_VK_ANISO overrides)", aniso_force);
+        }
+        float aniso = p.aniso;
+        if (aniso_force > aniso && p.minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST &&
+            p.cmp_mode == NVN_COMPARE_MODE_NONE) aniso = aniso_force;
+        float aniso_max = g_vk.caps.props.limits.maxSamplerAnisotropy;
+        if (aniso_max >= 1.0f && aniso > aniso_max) aniso = aniso_max;
+        ci.anisotropyEnable = aniso > 1.0f && g_vk.caps.features.samplerAnisotropy;
+        ci.maxAnisotropy = aniso > 1.0f ? aniso : 1.0f;
+        { static int sl = -1; if (sl < 0) sl = nx_env_bool("NX_VK_SAMPLOG", 0); if (sl) LOG("[nvn/vk] sampler %d created: minf %d magf %d aniso %.3f (guest %.3f) lod_bias %.3f lod [%.3f, %.3f] cmp %d", sid, p.minf, p.magf, aniso, p.aniso, p.lod_bias, p.lod_min, p.lod_max, p.cmp_mode); }
         ci.compareEnable = !nocmp && p.cmp_mode != NVN_COMPARE_MODE_NONE;
         ci.compareOp = vkcmp(p.cmp_func);
         // NVN_MIN_FILTER_NEAREST / LINEAR disable mipmapping (always sample mip 0).
@@ -1572,7 +1599,7 @@ static void drv_fill(uint8_t *d, int bank, int st, const char *shader_key) {
 // Views: NVN texture views can change the format (an sRGB twin of a linear
 // texture) and pick a level/layer range. Vulkan requires a separate image view
 // for that; the images are created mutable, as Vulkan requires for twin views.
-typedef struct { uint64_t serial, used; int fmt, base, levels, minl, nlayers; VkImageViewType type; uint8_t has_swz, swz[4], one_alpha; VkImageView view; int hnext; } tex_view_ent;
+typedef struct { uint64_t serial, used; VkImage img; int fmt, base, levels, minl, nlayers; VkImageViewType type; uint8_t has_swz, swz[4], one_alpha; VkImageView view; int hnext; } tex_view_ent;
 static tex_view_ent g_tviews[1024]; static int g_ntv;
 // A hash of the cache key: walking up to 1,024 entries cost a frame's 2.5 ms.
 // Buckets hold entry index + 1; a removal that swaps entries rebuilds them.
@@ -1618,7 +1645,7 @@ static void tv_hash_del(int ix) {
 static uint64_t g_tv_clock;   // a view cache entry's last use, for eviction
 // 64-entry direct-mapped memo of recent non-plain view lookups.
 enum { TV_MEMO_N = 64 };
-static struct { uint64_t serial; int fmt, base, levels, minl, nlayers; VkImageViewType type; uint8_t has_swz, swz[4], one_alpha; VkImageView view; } g_tv_memo[TV_MEMO_N];
+static struct { uint64_t serial; VkImage img; int fmt, base, levels, minl, nlayers; VkImageViewType type; uint8_t has_swz, swz[4], one_alpha; VkImageView view; } g_tv_memo[TV_MEMO_N];
 
 static VkImageAspectFlags nvn_view_aspect(int fmt) {
     if (fmt == NVN_FORMAT_DEPTH16 || fmt == NVN_FORMAT_DEPTH24 || fmt == NVN_FORMAT_DEPTH32F) return VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -1794,22 +1821,34 @@ void nvkd_rp_close(void) {
     }
 }
 
-// A finalized texture's cached views are unreachable (serials are never
-// reused); drop them so no view outlives its image. Called under the replay lock.
-void nvn_views_drop_serial(uint64_t serial) {
+static uint64_t g_sampled_view_generation;
+
+// Drop cached views for a finalized or replaced texture image so no view
+// outlives its VkImage. Match by VkImage when provided: a texture finalized
+// while still referenced in a texture-ID slot can be recreated with the same
+// serial before tex_gc_drain() runs, and its new image's views must survive.
+// Always bump g_sampled_view_generation when views are removed so g_tid_fast
+// never returns a retired VkImageView. Called under the replay lock.
+void nvn_views_drop_image(uint64_t serial, VkImage img) {
     g_rt_cache_valid = 0;
     for (int i = 0; i < TV_MEMO_N; i++)
-        if (g_tv_memo[i].serial == serial) memset(&g_tv_memo[i], 0, sizeof g_tv_memo[i]);
+        if (g_tv_memo[i].serial == serial && (!img || g_tv_memo[i].img == img))
+            memset(&g_tv_memo[i], 0, sizeof g_tv_memo[i]);
     int removed = 0;
-    for (int i = 0; i < g_ntv; i++) if (g_tviews[i].serial == serial) {
+    for (int i = 0; i < g_ntv; i++) if (g_tviews[i].serial == serial && (!img || g_tviews[i].img == img)) {
         if (g_tviews[i].view) sub_free_iv(g_tviews[i].view);
         g_tviews[i] = g_tviews[--g_ntv];
         i--; removed = 1;
     }
-    if (removed) tv_hash_rebuild();
+    if (removed) {
+        tv_hash_rebuild();
+        g_sampled_view_generation++;
+    }
 }
 
-static uint64_t g_sampled_view_generation;
+void nvn_views_drop_serial(uint64_t serial) {
+    nvn_views_drop_image(serial, VK_NULL_HANDLE);
+}
 
 static void tex_drop_format_list(tex_ent *e) {
     if (!e || !e->has_fmt_list || !e->img) return;
@@ -1933,7 +1972,7 @@ static VkImageView cached_view(tex_ent *e, const view_t *v, VkFormat *fmt_out, i
     if (plain && type == e->view_type && !has_swz && !one_alpha &&
         (sampled || e->levels == 1)) { prof_add(PROF_VIEW, _tv); return e->view; }
     int mh = (int)(((e->serial * 0x9E3779B97F4A7C15ull) ^ (uint64_t)(fmt * 131 + base * 17 + levels * 7 + minl * 3 + nlayers + (int)type * 53)) & (TV_MEMO_N - 1));
-    if (g_tv_memo[mh].serial == e->serial && g_tv_memo[mh].fmt == fmt && g_tv_memo[mh].base == base &&
+    if (g_tv_memo[mh].serial == e->serial && g_tv_memo[mh].img == e->img && g_tv_memo[mh].fmt == fmt && g_tv_memo[mh].base == base &&
         g_tv_memo[mh].levels == levels && g_tv_memo[mh].minl == minl && g_tv_memo[mh].nlayers == nlayers && g_tv_memo[mh].type == type &&
         g_tv_memo[mh].has_swz == (uint8_t)has_swz && g_tv_memo[mh].one_alpha == (uint8_t)one_alpha &&
         (!has_swz || !memcmp(g_tv_memo[mh].swz, swz, 4)))
@@ -1942,11 +1981,11 @@ static VkImageView cached_view(tex_ent *e, const view_t *v, VkFormat *fmt_out, i
         int h = tv_hash_of(e->serial, fmt, base, levels, minl, nlayers, type, has_swz, swz, one_alpha);
         for (int i = g_tv_hash[h]; i; i = g_tviews[i - 1].hnext) {
             tex_view_ent *x = &g_tviews[i - 1];
-            if (x->serial != e->serial || x->fmt != fmt || x->base != base || x->levels != levels ||
+            if (x->serial != e->serial || x->img != e->img || x->fmt != fmt || x->base != base || x->levels != levels ||
                 x->minl != minl || x->nlayers != nlayers || x->type != type || x->has_swz != (uint8_t)has_swz ||
                 x->one_alpha != (uint8_t)one_alpha || (has_swz && memcmp(x->swz, swz, 4))) continue;
             x->used = ++g_tv_clock;
-            g_tv_memo[mh].serial = e->serial; g_tv_memo[mh].fmt = fmt; g_tv_memo[mh].base = base;
+            g_tv_memo[mh].serial = e->serial; g_tv_memo[mh].img = e->img; g_tv_memo[mh].fmt = fmt; g_tv_memo[mh].base = base;
             g_tv_memo[mh].levels = levels; g_tv_memo[mh].minl = minl; g_tv_memo[mh].nlayers = nlayers; g_tv_memo[mh].type = type;
             g_tv_memo[mh].has_swz = (uint8_t)has_swz; memcpy(g_tv_memo[mh].swz, swz, 4);
             g_tv_memo[mh].one_alpha = (uint8_t)one_alpha; g_tv_memo[mh].view = x->view;
@@ -1992,11 +2031,11 @@ static VkImageView cached_view(tex_ent *e, const view_t *v, VkFormat *fmt_out, i
     }
     if (!slot) tv_hash_ensure();
     tex_view_ent *x = slot ? slot : &g_tviews[g_ntv++];
-    *x = (tex_view_ent){e->serial, 0, fmt, base, levels, minl, nlayers, type, (uint8_t)has_swz, {0}, (uint8_t)one_alpha, iv};
+    *x = (tex_view_ent){e->serial, 0, e->img, fmt, base, levels, minl, nlayers, type, (uint8_t)has_swz, {0}, (uint8_t)one_alpha, iv};
     if (has_swz) memcpy(x->swz, swz, 4);
     x->used = ++g_tv_clock;
     tv_hash_add((int)(x - g_tviews));
-    g_tv_memo[mh].serial = e->serial; g_tv_memo[mh].fmt = fmt; g_tv_memo[mh].base = base;
+    g_tv_memo[mh].serial = e->serial; g_tv_memo[mh].img = e->img; g_tv_memo[mh].fmt = fmt; g_tv_memo[mh].base = base;
     g_tv_memo[mh].levels = levels; g_tv_memo[mh].minl = minl; g_tv_memo[mh].nlayers = nlayers; g_tv_memo[mh].type = type;
     g_tv_memo[mh].has_swz = (uint8_t)has_swz; memcpy(g_tv_memo[mh].swz, swz, 4);
     g_tv_memo[mh].one_alpha = (uint8_t)one_alpha; g_tv_memo[mh].view = iv;
@@ -2929,8 +2968,10 @@ static VkBuffer nvn_support_buffer(void) {
 static int compute_bindings_overlap(int first, int end) {
     for (int st = first; st < end; st++) for (int i = 0; i < 16; i++) {
         const p_bind_buf *u = &g_st.ubo[st][i], *s = &g_st.ssbo[st][i];
-        if (compute_write_overlaps(u->addr, u->size ? u->size : 16) ||
-            compute_write_overlaps(s->addr, s->size ? s->size : 4)) return 1;
+        // Most slots are unbound; an address of 0 never overlaps, so skip the
+        // calls (and their list walks) for them.
+        if ((u->addr && compute_write_overlaps(u->addr, u->size ? u->size : 16)) ||
+            (s->addr && compute_write_overlaps(s->addr, s->size ? s->size : 4))) return 1;
     }
     return 0;
 }
@@ -2945,6 +2986,7 @@ static void compute_prepare_draw(const p_draw_idx *di) {
     }
     for (int i = 0; i < 16; i++) {
         uint64_t address = g_st.vbuf[i].address, bytes = g_st.vbuf[i].size;
+        if (!address) continue;
         if (sample_write_overlaps(address, bytes) ||
             (compute_write_overlaps(address, bytes) && !compute_vertex_source(address, bytes))) {
             sub_flush();

@@ -343,6 +343,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** `samp_by_id` (NVN) and `vkCreateSampler` set it, clamped to that range (Vulkan to the ±15 the device reports as `maxSamplerLodBias`).
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (the Vulkan red line). MacNativeGames uses the property for its own MetalFX bias, which pointed to it.
 
+### A guest anisotropy of 1 smears grazing angles on a desktop GPU
+
+- **Symptom:** ground, roads and walls go to mush a few metres from the camera while geometry (grass tufts, bark, the HUD) stays crisp: the world textures look a mip too coarse everywhere they are foreshortened.
+- **Cause:** the game asks its samplers for anisotropy 1 (BOTW: every sampler but one, measured on M2 Pro; its one exception asks 2). On the console that costs little, because the picture is already soft at console output sizes; on a desktop GPU presenting at 1920x1080 the missing anisotropy is the first thing seen. Nothing is unimplemented: the host enables `samplerAnisotropy` when the device offers it and passes the guest's value through.
+- **Fix:** a profile floor (`nvn_aniso`, `NX_VK_ANISO` overrides) raises mipmapped, non-compare samplers to at least the floor, clamped to the device's `maxSamplerAnisotropy`; a higher guest request stands. BOTW sets 8: at 16 the shrine and Zora routes measured free of charge (44.7 and 42.5 FPS free-run against 44–45 and 42 without; the replay is recorder-bound there, so the extra texture bandwidth does not show). Anisotropy is an improvement over the console picture, not a fix for a host bug, so other games keep the guest's own until measured.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
+
 ### Border colours Metal has no sampler state for
 
 - **Symptom:** whatever a game keeps in a texture that it samples past its edge with clamp-to-border reads the wrong value there: grass flattened along Link's path in Tears of the Kingdom, its bend map filled with "bent" wherever the window scrolled.
@@ -461,7 +468,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** Checking whether a writable storage buffer aliases texture storage consumes replay CPU time even when the buffers and textures occupy disjoint guest ranges.
 - **Cause:** The dispatch scans every active texture range. A cache keyed by the texture generation rarely helps when the game creates transient textures during each frame.
-- **Fix:** Maintain counts for 64 KiB address buckets under the texture table lock. An empty bucket proves it contains no active texture bytes. A bucket hit or a range too large for the index still uses the exact scan. Texture allocation, alias lifetime and retirement continue to determine when each range enters and leaves the index.
+- **Fix:** Maintain counts for 64 KiB address buckets under the texture table lock. An empty bucket proves it contains no active texture bytes. A bucket hit or a range too large for the index still uses the exact scan. Texture allocation, alias lifetime and retirement continue to determine when each range enters and leaves the index. The pending samples-passed reports take the same shape: `sample_write_overlaps` answers from the pending list's cached address range (recomputed when the reports' generation moves) and only walks the list for a query the range cannot settle, and the per-draw binding scans skip unbound slots, whose address 0 never overlaps. On BOTW's shrine route that took the report walk from 3.1% to 0.6% of the replay thread's sampled CPU time and the draw path's own share from 4.6% to 2.5%; most of the replay thread is the driver's submit processing either way.
 - **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
 
 ### Vulkan stages only the vertex stream range a draw reads
@@ -825,7 +832,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** a long frame leaves the GPU idle while replay records thousands of commands.
 - **Cause:** replay generally collects commands through to present. The GPU starts only after the driver processes the entire Vulkan submission.
-- **Fix:** once per present, submit at a render-target binding after recording at least 1,000 operations. A recording with outstanding compute storage outputs keeps those producers with their consumers. The normal fence retirement path still releases resources in queue order.
+- **Fix:** once per present (up to 16 times), submit at a render-target binding after recording at least 60 operations (`NX_VK_EARLY_SUBMIT_OPS` overrides, 0 disables). A recording with outstanding compute storage outputs keeps those producers with their consumers. The normal fence retirement path still releases resources in queue order. On Honeykrisp (M2 Pro, BOTW's shrine route, free-run) the threshold is an overlap trade, not a submit saving: `vkQueueSubmit`'s driver and kernel processing of the frame's packets costs about 7 ms a frame however the frame is split, but a single late submit starves the GPU behind the whole recording (3,000 ops: 33.7 fps; 300: about 42; 60: 45.4; 20: 42.3; p50 frame 21.3 ms at 60).
 - **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux).
 
 ### Windowed Vulkan presentation on Asahi

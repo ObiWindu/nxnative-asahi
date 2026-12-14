@@ -16,6 +16,15 @@ ipa	ZeldaBreathOfTheWild.ipa
 app_category	public.app-category.adventure-games
 # the virtual gamepad starts in the 3D layout (D-pad, right stick, L3 / R3): the right stick turns the camera
 pad_layout	full
+# Docked (console operation mode) by default, with the 1920x1080 docked output and window: DM_OPMODE=0 switches to handheld
+# (1280x720). The game's 3D views stay at their docked base size below (render_base) times the render scale; true internal
+# 1920x1080 views would need a render scale above 1.0, which the loader refuses for this game (per-frame texture pool size
+# unverified above 1600x900; README.md, Render scale)
+op_mode	console
+# BOTW's samplers ask for anisotropy 1 almost everywhere (one sampler asks 2; measured on M2 Pro), which on the Switch hides
+# behind the console sampler but leaves grazing-angle ground and walls smeared on desktop GPUs: at least 8x here (NX_VK_ANISO
+# overrides; measured free of charge at 16x in the shrine and Zora routes, 2026-12-14)
+nvn_aniso	8
 
 # ---- Graphics ----
 # 60 fps (30 on the Switch): the host decides each frame's step in whole vsyncs and holds the frame that long (rewriter stubs at setWaitVsyncInterval and VFR::updateInterval,

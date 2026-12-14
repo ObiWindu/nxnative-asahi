@@ -229,6 +229,10 @@ def header_one(g):
     try: nev = float(ne)
     except ValueError: sys.exit(f'{g.id}: nvn_exposure must be a non-negative number: {ne}')
     if not 0.0 <= nev <= 16.0: sys.exit(f'{g.id}: nvn_exposure must be between 0 and 16: {ne}')
+    na = g.get('nvn_aniso', '1')   # least anisotropy the Vulkan host uses for a mipmapped sampler that asks for less (nvn_vk_draw.inc sampler_get_impl; NX_VK_ANISO overrides): 1 = the guest's own
+    try: nav = float(na)
+    except ValueError: sys.exit(f'{g.id}: nvn_aniso must be a number: {na}')
+    if not 1.0 <= nav <= 16.0: sys.exit(f'{g.id}: nvn_aniso must be between 1 and 16: {na}')
     utp = g.get('ue_texture_pool', '0')   # Unreal's r.Streaming.PoolSize in MB, raised to this on the Mac (hle_uecvar.c; DM_UE_TEXTURE_POOL overrides, and turns it on for iOS): 0 = the game's own pool
     if not utp.isdigit(): sys.exit(f"{g.id}: ue_texture_pool must be megabytes (0 = the game's own pool): {utp}")
     ufc = g.get('ue_fps_cvar', 't.MaxFPS')   # the Unreal console variable the host writes fps_target into (hle_fpslock.c; found by name by the rewriter, ue_cvar.py NAMES): a game's own frame limit its settings apply to t.MaxFPS
@@ -329,6 +333,7 @@ def header_one(g):
          f'#define DM_GAME_FPS_MAX {int(fm)}',
          f'#define DM_GAME_FPS_HOLD {int(fh == "on")}',
          f'#define DM_GAME_NVn_EXPOSURE {nev:.4f}f',
+         f'#define DM_GAME_NVn_ANISO {nav:.4f}f',
          f'#define DM_GAME_UE_TEXTURE_POOL {int(utp)}',
          f'#define DM_GAME_UE_FPS_CVAR {q(ufc)}',
          f'#define DM_GAME_PRESENT_SNAP {int(ps == "on")}',

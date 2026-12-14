@@ -478,8 +478,25 @@ static int compute_range_overlaps(const compute_write *writes, size_t count,
     return 0;
 }
 
+// The pending reports sit at a handful of guest addresses, but the overlap
+// check runs for every bound slot of every draw and walked the whole list
+// each time. Cache the list's address range (recomputed when its generation
+// moves) and answer disjoint queries without the walk.
+static uint64_t g_samp_rep_lo, g_samp_rep_hi, g_samp_rep_cached_gen = UINT64_MAX;
 static int sample_write_overlaps(uint64_t address, uint64_t bytes) {
-    if (!address || !bytes) return 0;
+    if (!address || !bytes || !g_pending_sample_reports) return 0;
+    if (g_samp_rep_cached_gen != g_sample_report_generation) {
+        uint64_t lo = UINT64_MAX, hi = 0;
+        for (sample_event *e = g_pending_sample_reports; e; e = e->report_next) {
+            if (!e->address) continue;
+            if (e->address < lo) lo = e->address;
+            if (e->address + sizeof(NVNcounterData) > hi) hi = e->address + sizeof(NVNcounterData);
+        }
+        g_samp_rep_lo = lo; g_samp_rep_hi = hi;
+        g_samp_rep_cached_gen = g_sample_report_generation;
+    }
+    if (address >= g_samp_rep_hi) return 0;
+    if (address < g_samp_rep_lo && g_samp_rep_lo - address >= bytes) return 0;
     for (sample_event *e = g_pending_sample_reports; e; e = e->report_next)
         if (e->address && (address >= e->address
             ? address - e->address < sizeof(NVNcounterData)
@@ -488,8 +505,9 @@ static int sample_write_overlaps(uint64_t address, uint64_t bytes) {
 }
 
 static int compute_write_overlaps(uint64_t address, uint64_t bytes) {
+    if (!address || !bytes) return 0;
     if (sample_write_overlaps(address, bytes)) return 1;
-    if (!address || !bytes || (!g_compute_write_count && !g_submitted_compute_batches)) return 0;
+    if (!g_compute_write_count && !g_submitted_compute_batches) return 0;
     if (nvn_sparse_gen()) return 1;
     if (address < g_compute_write_hi && (address >= g_compute_write_lo || bytes > g_compute_write_lo - address) &&
         compute_range_overlaps(g_compute_writes, g_compute_write_count, address, bytes)) return 1;
@@ -728,6 +746,7 @@ static void sub_frees_run(sub_obj *objs) {
 // first operation that needs one.
 // The view cache (nvn_vk_draw.inc) drops a finalized texture's views.
 void nvn_views_drop_serial(uint64_t serial);
+void nvn_views_drop_image(uint64_t serial, VkImage img);
 
 // Called with the replay lock held, before a batch is submitted: the texture
 // views and images of finalized textures join that batch's free list, so they
@@ -739,7 +758,7 @@ static void tex_gc_drain(void) {
     pthread_mutex_unlock(&g_tex_gc_mu);
     while (list) {
         tex_gc *g = list; list = g->next;
-        nvn_views_drop_serial(g->serial);
+        if (g->img) nvn_views_drop_image(g->serial, g->img);
         if (g->fb) sub_free_fb(g->fb);
         if (g->view) sub_free_iv(g->view);
         if (g->img) sub_free_image_keyed(g->img, g->mem, g->has_ikey, &g->ikey);
@@ -1871,7 +1890,8 @@ static void tex_hash_remove(tex_ent *e) {
     while (*pp && tex_at(*pp - 1) != e) pp = &tex_at(*pp - 1)->hnext;
     if (*pp) *pp = e->hnext;
 }
-void nvn_views_drop_serial(uint64_t serial);   // the view cache, in nvn_vk_draw.inc
+void nvn_views_drop_serial(uint64_t serial);
+void nvn_views_drop_image(uint64_t serial, VkImage img);   // the view cache, in nvn_vk_draw.inc
 static void tex_gc_drain(void);
 static prog_ent *prog_find(uint64_t serial) {
     mu_lock();
@@ -2691,7 +2711,11 @@ static void tex_dirty_set(const tex_t *t, int gpu) {
     if (!t) return;
     mu_lock();
     tex_ent *e = tex_find_locked(t->serial);
-    if (e) e->gpu_dirty = gpu;
+    if (e && e->storage) e = e->storage;
+    if (e) {
+        e->gpu_dirty = gpu;
+        if (!gpu) e->up_valid = 0;
+    }
     mu_unlock();
 }
 void mtl_tex_cpu_written(const tex_t *t) { tex_dirty_set(t, 0); }
@@ -4073,7 +4097,9 @@ void mtl_exec(const uint8_t *p) {
             // Honeykrisp's vkQueueSubmit CPU cost scales superlinearly with
             // batch size; splitting a long frame into up to 3 non-blocking
             // batches cuts total submit CPU and overlaps GPU with recording.
-            if (g_sub_ops >= 300 && early_submit_count < 16) {
+            static int early_submit_ops = -1;
+            if (early_submit_ops < 0) early_submit_ops = nx_env_int("NX_VK_EARLY_SUBMIT_OPS", 60);
+            if (g_sub_ops >= early_submit_ops && early_submit_ops > 0 && early_submit_count < 16) {
                 early_submit_count++;
                 sub_submit();
             }
