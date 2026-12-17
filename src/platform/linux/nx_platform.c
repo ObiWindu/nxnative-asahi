@@ -1,12 +1,17 @@
+#define _GNU_SOURCE
 #include "platform/linux/nx_platform.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -229,4 +234,106 @@ int nx_env_bool(const char *name, int fallback) {
     if (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "yes") || !strcasecmp(e, "true")) return 1;
     if (!strcmp(e, "0") || !strcasecmp(e, "off") || !strcasecmp(e, "no") || !strcasecmp(e, "false")) return 0;
     return atoi(e) != 0;
+}
+
+// CPU placement on heterogeneous machines. On macOS/iOS the replay thread and
+// the guest's critical threads are USER_INTERACTIVE QoS and stay on P-cores;
+// on Linux the compat header's pthread_set_qos_class_self_np is a no-op, so a
+// thread doing the frame's work can be scheduled on an E-core (or the lower
+// max frequency hurts it) and miss the 16.7 ms vsync budget. See
+// docs/PERFORMANCE_BOTTLENECKS.md section 4 and 7.1.
+struct nx_cpu_plan {
+    int mode;            // 0 off, 1 critical threads, 2 all tasks
+    int ok;              // heterogeneous fast-core mask found
+    cpu_set_t fast;
+};
+static struct nx_cpu_plan g_cpu_plan;
+static pthread_once_t g_cpu_plan_once = PTHREAD_ONCE_INIT;
+static _Atomic int g_cpu_pin_logs;
+static _Atomic int g_cpu_pin_all_done;
+static _Thread_local int g_cpu_pin_done;
+
+static long nx_cpu_capacity(int cpu) {
+    char path[160];
+    long v = 0;
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+    FILE *f = fopen(path, "r");
+    if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+    if (v > 0) return v;
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+    f = fopen(path, "r");
+    if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+    return v > 0 ? v : 0;
+}
+
+static void nx_cpu_plan_init(void) {
+    const char *e = getenv("NX_CPU_PIN");
+    g_cpu_plan.mode = 1;   // critical threads on the fast cores by default
+    if (e && *e) {
+        if (!strcasecmp(e, "off") || !strcmp(e, "0") || !strcasecmp(e, "no") || !strcasecmp(e, "false")) g_cpu_plan.mode = 0;
+        else if (!strcasecmp(e, "all") || !strcmp(e, "2")) g_cpu_plan.mode = 2;
+        else if (!strcasecmp(e, "critical") || !strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true")) g_cpu_plan.mode = 1;
+    }
+    if (!g_cpu_plan.mode) return;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return;
+    long *cap = calloc((size_t)CPU_SETSIZE, sizeof *cap);
+    if (!cap) return;
+    long maxcap = 0;
+    int nallowed = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        cap[cpu] = nx_cpu_capacity(cpu);
+        if (cap[cpu] <= 0) continue;
+        nallowed++;
+        if (cap[cpu] > maxcap) maxcap = cap[cpu];
+    }
+    if (maxcap > 0) {
+        CPU_ZERO(&g_cpu_plan.fast);
+        int nfast = 0;
+        for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+            if (!CPU_ISSET(cpu, &allowed) || cap[cpu] != maxcap) continue;
+            CPU_SET(cpu, &g_cpu_plan.fast);
+            nfast++;
+        }
+        // Only pin when there is a real difference; on a uniform machine the
+        // mask would just be the allowed set.
+        if (nfast > 0 && nfast < nallowed) g_cpu_plan.ok = 1;
+    }
+    free(cap);
+    if (g_cpu_plan.ok && !atomic_exchange(&g_cpu_pin_logs, 1))
+        NX_LOGI("cpu affinity: %d fast CPUs of %d allowed (NX_CPU_PIN=%s; use NX_CPU_PIN=off to disable)",
+                CPU_COUNT(&g_cpu_plan.fast), nallowed, g_cpu_plan.mode == 2 ? "all" : "critical");
+}
+
+void nx_thread_pin_fast(const char *role) {
+    pthread_once(&g_cpu_plan_once, nx_cpu_plan_init);
+    if (!g_cpu_plan.ok) return;
+    if (g_cpu_plan.mode == 2) {
+        // Diagnostic/reference mode: mirror `taskset -c <fast-cpus>` for all
+        // existing tasks. New threads inherit their parent's affinity.
+        if (atomic_exchange(&g_cpu_pin_all_done, 1)) return;
+        DIR *d = opendir("/proc/self/task");
+        int count = 0;
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d))) {
+                char *end = NULL;
+                long tid = strtol(ent->d_name, &end, 10);
+                if (!end || *end || tid <= 0) continue;
+                if (sched_setaffinity((pid_t)tid, sizeof g_cpu_plan.fast, &g_cpu_plan.fast) == 0) count++;
+            }
+            closedir(d);
+        }
+        if (!atomic_fetch_add(&g_cpu_pin_logs, 1))
+            NX_LOGI("cpu affinity: pinned %d tasks to %d fast CPUs", count, CPU_COUNT(&g_cpu_plan.fast));
+        return;
+    }
+    if (g_cpu_pin_done) return;
+    g_cpu_pin_done = 1;
+    if (pthread_setaffinity_np(pthread_self(), sizeof g_cpu_plan.fast, &g_cpu_plan.fast) == 0) {
+        if (atomic_fetch_add(&g_cpu_pin_logs, 1) < 8 && role)
+            NX_LOGD("cpu affinity: %s pinned to %d fast CPUs", role, CPU_COUNT(&g_cpu_plan.fast));
+    }
 }

@@ -59,6 +59,9 @@ static void version_str(uint32_t v, char *out, size_t n) {
     snprintf(out, n, "%u.%u.%u", VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v));
 }
 
+static void osd_swap_teardown(NxVk *vk);
+static void osd_destroy(NxVk *vk);
+
 int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     memset(vk, 0, sizeof *vk);
     vk->pipeline_cache = VK_NULL_HANDLE;
@@ -538,6 +541,7 @@ int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
 static void expo_teardown(NxVk *vk);   // below, before present_slot_prepare
 static void swap_destroy(NxVk *vk) {
     expo_teardown(vk);
+    osd_swap_teardown(vk);
     for (size_t i = 0; i < sizeof vk->swap_presented / sizeof *vk->swap_presented; i++) {
         VkFence present = vk->swap_presented[i];
         if (vk->swap_present_pending[i])
@@ -557,6 +561,7 @@ static void swap_destroy(NxVk *vk) {
         if (slot->commands) vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &slot->commands);
         if (slot->acquired) vkDestroySemaphore(vk->device, slot->acquired, NULL);
         if (slot->copied) vkDestroyFence(vk->device, slot->copied, NULL);
+        if (slot->osd_buf) nx_vk_destroy_buffer(vk, slot->osd_buf, slot->osd_mem);
         *slot = (NxVkPresentSlot){0};
     }
     if (vk->swapchain) vkDestroySwapchainKHR(vk->device, vk->swapchain, NULL);
@@ -567,6 +572,7 @@ void nx_vk_shutdown(NxVk *vk) {
     if (!vk) return;
     if (vk->device) {
         vkDeviceWaitIdle(vk->device);
+        osd_destroy(vk);
         swap_destroy(vk);
         if (vk->pipeline_cache) vkDestroyPipelineCache(vk->device, vk->pipeline_cache, NULL);
         if (vk->cmd_pool) vkDestroyCommandPool(vk->device, vk->cmd_pool, NULL);
@@ -1331,6 +1337,568 @@ void nx_vk_set_present_exposure(NxVk *vk, float exposure) {
     if (vk) vk->present_exposure = exposure;
 }
 
+// ---------------------------------------------------------------- stats overlay (OSD)
+// Top-right in-game stats panel: FPS, process CPU% (100% = one core), GPU
+// busy% and resident memory. Enabled for windowed presentation by default;
+// NX_OSD=0 disables it. The panel is a 256x160 UNORM texture refreshed four
+// times a second, drawn after the game image with one alpha-blended pass.
+#define OSD_TEX_W 256
+#define OSD_TEX_H 160
+#define OSD_LINES 4
+#define OSD_COLS 12
+
+static const uint8_t g_osd_font[64][7] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c}, {0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10},
+    {0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e}, {0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e},
+    {0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f}, {0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e},
+    {0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02}, {0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e},
+    {0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e}, {0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+    {0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e}, {0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c},
+    {0x00, 0x0c, 0x0c, 0x00, 0x00, 0x0c, 0x0c}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11},
+    {0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e}, {0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e},
+    {0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e}, {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f},
+    {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10}, {0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f},
+    {0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11}, {0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e},
+    {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c}, {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},
+    {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f}, {0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11},
+    {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, {0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e},
+    {0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10}, {0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d},
+    {0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11}, {0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e},
+    {0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e},
+    {0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04}, {0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11},
+    {0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11}, {0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04},
+    {0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+};
+
+extern uint64_t nvn_gpu_busy_ns(void) __attribute__((weak));
+
+typedef struct {
+    int failed;
+    VkImage image;
+    VkDeviceMemory image_mem;
+    VkImageView view;
+    VkImageLayout image_layout;
+    VkSampler sampler;
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout pipe_layout;
+    VkDescriptorPool desc_pool;
+    VkDescriptorSet desc_set;
+    VkPipeline pipe;
+    VkRenderPass rp;
+    VkFramebuffer fbs[8];
+    VkImageView swap_views[8];
+    VkSwapchainKHR swapchain;
+    VkFormat swap_format;
+    uint32_t swap_count;
+    int scale;
+    uint32_t panel_w, panel_h, margin;
+    uint8_t pixels[OSD_TEX_W * OSD_TEX_H * 4];
+    int dirty, uploaded;
+    uint64_t frames, frames_prev, t_prev, cpu_prev, gpu_prev, next_sample;
+    uint64_t rss_bytes;
+    int have_prev, have_gpu;
+    double fps, cpu_pct, gpu_pct;
+    char lines[OSD_LINES][32];
+} osd_state;
+
+static uint64_t osd_cpu_ns(void) {
+    FILE *f = fopen("/proc/self/stat", "r");
+    if (!f) return 0;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    if (!n) return 0;
+    buf[n] = 0;
+    char *p = strrchr(buf, ')');
+    if (!p || p[1] != ' ') return 0;
+    p += 2;
+    char *save = NULL;
+    if (!strtok_r(p, " ", &save)) return 0;   // state
+    unsigned long long utime = 0, stime = 0;
+    for (int i = 0; i <= 11; i++) {
+        char *t = strtok_r(NULL, " ", &save);
+        if (!t) return 0;
+        if (i == 10) utime = strtoull(t, NULL, 10);
+        else if (i == 11) stime = strtoull(t, NULL, 10);
+    }
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    return (utime + stime) * 1000000000ull / (unsigned long long)hz;
+}
+
+static uint64_t osd_rss_bytes(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long long size = 0, res = 0;
+    int ok = fscanf(f, "%llu %llu", &size, &res) == 2;
+    fclose(f);
+    if (!ok) return 0;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    return res * (uint64_t)ps;
+}
+
+static void osd_pixel(osd_state *o, int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if ((unsigned)x >= OSD_TEX_W || (unsigned)y >= OSD_TEX_H) return;
+    uint8_t *p = o->pixels + ((size_t)y * OSD_TEX_W + (size_t)x) * 4;
+    p[0] = r; p[1] = g; p[2] = b; p[3] = a;
+}
+
+static void osd_fill(osd_state *o, int x0, int y0, int x1, int y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) osd_pixel(o, x, y, r, g, b, a);
+}
+
+static void osd_draw_text(osd_state *o) {
+    int scale = o->scale;
+    if (scale < 1) scale = 1;
+    if (scale > 3) scale = 3;
+    o->scale = scale;
+    int pad = 4 * scale;
+    o->panel_w = (uint32_t)((OSD_COLS * 6 + 8) * scale);
+    o->panel_h = (uint32_t)((OSD_LINES * 9 + 8) * scale);
+    o->margin = (uint32_t)(8 * scale);
+    memset(o->pixels, 0, sizeof o->pixels);
+    osd_fill(o, 0, 0, (int)o->panel_w, (int)o->panel_h, 10, 12, 16, 190);
+    for (int row = 0; row < OSD_LINES; row++) {
+        const char *s = o->lines[row];
+        for (int col = 0; col < OSD_COLS && s[col]; col++) {
+            unsigned char ch = (unsigned char)s[col];
+            if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 32);
+            if (ch < 32 || ch > 95) continue;
+            const uint8_t *glyph = g_osd_font[ch - 32];
+            int gx0 = pad + col * 6 * scale, gy0 = pad + row * 9 * scale;
+            for (int gy = 0; gy < 7; gy++)
+                for (int gx = 0; gx < 5; gx++)
+                    if (glyph[gy] & (1u << (4 - gx)))
+                        osd_fill(o, gx0 + gx * scale, gy0 + gy * scale,
+                                 gx0 + (gx + 1) * scale, gy0 + (gy + 1) * scale, 245, 245, 245, 255);
+        }
+    }
+    o->dirty = 1;
+}
+
+static void osd_set_text(osd_state *o, int force) {
+    char nl[OSD_LINES][32];
+    snprintf(nl[0], sizeof nl[0], "FPS %.1f", o->fps);
+    snprintf(nl[1], sizeof nl[1], "CPU %.0f%%", o->cpu_pct);
+    if (o->have_gpu) snprintf(nl[2], sizeof nl[2], "GPU %.0f%%", o->gpu_pct);
+    else snprintf(nl[2], sizeof nl[2], "GPU --%%");
+    if (o->rss_bytes >= (1ull << 30))
+        snprintf(nl[3], sizeof nl[3], "MEM %.1f GB", (double)o->rss_bytes / 1073741824.0);
+    else
+        snprintf(nl[3], sizeof nl[3], "MEM %.0f MB", (double)o->rss_bytes / 1048576.0);
+    int changed = force;
+    for (int i = 0; i < OSD_LINES; i++) {
+        if (strcmp(nl[i], o->lines[i])) {
+            memcpy(o->lines[i], nl[i], sizeof nl[i]);
+            changed = 1;
+        }
+    }
+    if (changed) osd_draw_text(o);
+}
+
+static void osd_observe(NxVk *vk, osd_state *o, uint64_t now) {
+    int scale = vk->swap_extent.height >= 1000 ? 3 : vk->swap_extent.height >= 500 ? 2 : 1;
+    int force = scale != o->scale;
+    o->scale = scale;
+    o->frames++;
+    uint64_t cpu = osd_cpu_ns();
+    uint64_t gpu = 0;
+    int have_gpu = nvn_gpu_busy_ns ? (gpu = nvn_gpu_busy_ns(), 1) : 0;
+    if (!o->have_prev) {
+        o->have_prev = 1;
+        o->t_prev = now;
+        o->frames_prev = o->frames;
+        o->cpu_prev = cpu;
+        o->gpu_prev = gpu;
+        o->have_gpu = have_gpu;
+        o->rss_bytes = osd_rss_bytes();
+        o->next_sample = now + 250000000ull;
+        osd_set_text(o, 1);
+        return;
+    }
+    if (force) osd_draw_text(o);
+    if (now < o->next_sample) return;
+    uint64_t dt = now - o->t_prev;
+    if (dt < 50000000ull) return;
+    uint64_t df = o->frames - o->frames_prev;
+    o->fps = (double)df * 1e9 / (double)dt;
+    uint64_t dc = cpu >= o->cpu_prev ? cpu - o->cpu_prev : 0;
+    o->cpu_pct = 100.0 * (double)dc / (double)dt;
+    if (have_gpu) {
+        uint64_t dg = gpu >= o->gpu_prev ? gpu - o->gpu_prev : 0;
+        double g = 100.0 * (double)dg / (double)dt;
+        if (g > 100.0) g = 100.0;
+        o->gpu_pct = g;
+    } else o->gpu_pct = 0;
+    o->have_gpu = have_gpu;
+    o->rss_bytes = osd_rss_bytes();
+    o->t_prev = now;
+    o->frames_prev = o->frames;
+    o->cpu_prev = cpu;
+    o->gpu_prev = gpu;
+    o->next_sample = now + 250000000ull;
+    osd_set_text(o, force);
+}
+
+static void osd_swap_teardown(NxVk *vk) {
+    osd_state *o = vk ? (osd_state *)vk->osd : NULL;
+    if (!o) return;
+    if (vk->device) {
+        if (o->pipe) vkDestroyPipeline(vk->device, o->pipe, NULL);
+        if (o->rp) vkDestroyRenderPass(vk->device, o->rp, NULL);
+        for (int i = 0; i < 8; i++) {
+            if (o->fbs[i]) vkDestroyFramebuffer(vk->device, o->fbs[i], NULL);
+            if (o->swap_views[i]) vkDestroyImageView(vk->device, o->swap_views[i], NULL);
+        }
+    }
+    o->pipe = VK_NULL_HANDLE;
+    o->rp = VK_NULL_HANDLE;
+    for (int i = 0; i < 8; i++) { o->fbs[i] = VK_NULL_HANDLE; o->swap_views[i] = VK_NULL_HANDLE; }
+    o->swapchain = VK_NULL_HANDLE;
+    o->swap_format = VK_FORMAT_UNDEFINED;
+    o->swap_count = 0;
+}
+
+static void osd_destroy(NxVk *vk) {
+    osd_state *o = vk ? (osd_state *)vk->osd : NULL;
+    if (!o) return;
+    osd_swap_teardown(vk);
+    if (vk->device) {
+        if (o->desc_pool) vkDestroyDescriptorPool(vk->device, o->desc_pool, NULL);
+        if (o->pipe_layout) vkDestroyPipelineLayout(vk->device, o->pipe_layout, NULL);
+        if (o->set_layout) vkDestroyDescriptorSetLayout(vk->device, o->set_layout, NULL);
+        if (o->sampler) vkDestroySampler(vk->device, o->sampler, NULL);
+        if (o->view) vkDestroyImageView(vk->device, o->view, NULL);
+        if (o->image) nx_vk_destroy_image(vk, o->image, o->image_mem);
+    }
+    free(o);
+    vk->osd = NULL;
+}
+
+static int osd_base_init(NxVk *vk, osd_state *o) {
+    if (o->image) return 0;
+    VkDevice dev = vk->device;
+    if (nx_vk_create_image(vk, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                           (VkExtent3D){OSD_TEX_W, OSD_TEX_H, 1}, 1, 1, 1,
+                           VK_IMAGE_TILING_OPTIMAL, 0,
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                           VK_IMAGE_LAYOUT_UNDEFINED, &o->image, &o->image_mem) != 0)
+        return -1;
+    VkImageViewCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = o->image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+    };
+    if (vkCreateImageView(dev, &vi, NULL, &o->view) != VK_SUCCESS) return -1;
+    VkSamplerCreateInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .maxAnisotropy = 1.0f, .maxLod = 0.0f,
+    };
+    if (vkCreateSampler(dev, &si, NULL, &o->sampler) != VK_SUCCESS) return -1;
+    VkDescriptorSetLayoutBinding bind = {
+        .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+    };
+    VkDescriptorSetLayoutCreateInfo dsl = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1, .pBindings = &bind,
+    };
+    if (vkCreateDescriptorSetLayout(dev, &dsl, NULL, &o->set_layout) != VK_SUCCESS) return -1;
+    VkPushConstantRange pcr = {
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16,
+    };
+    VkPipelineLayoutCreateInfo pli = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &o->set_layout,
+        .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr,
+    };
+    if (vkCreatePipelineLayout(dev, &pli, NULL, &o->pipe_layout) != VK_SUCCESS) return -1;
+    VkDescriptorPoolSize psz = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolCreateInfo pool = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &psz,
+    };
+    if (vkCreateDescriptorPool(dev, &pool, NULL, &o->desc_pool) != VK_SUCCESS) return -1;
+    VkDescriptorSetAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = o->desc_pool, .descriptorSetCount = 1, .pSetLayouts = &o->set_layout,
+    };
+    if (vkAllocateDescriptorSets(dev, &ai, &o->desc_set) != VK_SUCCESS) return -1;
+    VkDescriptorImageInfo di = {o->sampler, o->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wds = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = o->desc_set, .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di,
+    };
+    vkUpdateDescriptorSets(dev, 1, &wds, 0, NULL);
+    o->image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return 0;
+}
+
+static int osd_swap_prepare(NxVk *vk, osd_state *o) {
+    if (o->rp && o->swapchain == vk->swapchain) return 0;
+    osd_swap_teardown(vk);
+    if (osd_base_init(vk, o) != 0) return -1;
+    VkDevice dev = vk->device;
+    VkShaderModuleCreateInfo vsi = {0}, fsi = {0};
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    vsi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vsi.codeSize = sizeof kPresentOverlayVertSpv; vsi.pCode = kPresentOverlayVertSpv;
+    fsi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fsi.codeSize = sizeof kPresentOverlayFragSpv; fsi.pCode = kPresentOverlayFragSpv;
+    int ok = vkCreateShaderModule(dev, &vsi, NULL, &vs) == VK_SUCCESS &&
+             vkCreateShaderModule(dev, &fsi, NULL, &fs) == VK_SUCCESS;
+    if (ok) {
+        VkAttachmentDescription att = {0};
+        att.format = vk->swap_format;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub = {0};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1; sub.pColorAttachments = &cref;
+        VkSubpassDependency deps[2] = {
+            {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+             VK_DEPENDENCY_BY_REGION_BIT},
+            {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0,
+             VK_DEPENDENCY_BY_REGION_BIT},
+        };
+        VkRenderPassCreateInfo rpi = {0};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 1; rpi.pAttachments = &att;
+        rpi.subpassCount = 1; rpi.pSubpasses = &sub;
+        rpi.dependencyCount = 2; rpi.pDependencies = deps;
+        ok = vkCreateRenderPass(dev, &rpi, NULL, &o->rp) == VK_SUCCESS;
+    }
+    if (ok) {
+        VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = vs; stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fs; stages[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi = {0};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        VkPipelineInputAssemblyStateCreateInfo ia = {0};
+        ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp = {0};
+        vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vp.viewportCount = 1; vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs = {0};
+        rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms = {0};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba = {0};
+        cba.blendEnable = VK_TRUE;
+        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cba.colorBlendOp = VK_BLEND_OP_ADD;
+        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cba.alphaBlendOp = VK_BLEND_OP_ADD;
+        cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb = {0};
+        cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cb.attachmentCount = 1; cb.pAttachments = &cba;
+        VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dy = {0};
+        dy.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dy.dynamicStateCount = 2; dy.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo gpi = {0};
+        gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpi.stageCount = 2; gpi.pStages = stages;
+        gpi.pVertexInputState = &vi; gpi.pInputAssemblyState = &ia;
+        gpi.pViewportState = &vp; gpi.pRasterizationState = &rs;
+        gpi.pMultisampleState = &ms; gpi.pColorBlendState = &cb;
+        gpi.pDynamicState = &dy;
+        gpi.layout = o->pipe_layout;
+        gpi.renderPass = o->rp;
+        gpi.subpass = 0;
+        ok = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpi, NULL, &o->pipe) == VK_SUCCESS;
+    }
+    if (vs) vkDestroyShaderModule(dev, vs, NULL);
+    if (fs) vkDestroyShaderModule(dev, fs, NULL);
+    if (ok) {
+        for (uint32_t i = 0; i < vk->swap_count && i < 8; i++) {
+            VkImageViewCreateInfo vinfo = {0};
+            vinfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vinfo.image = vk->swap_images[i];
+            vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vinfo.format = vk->swap_format;
+            vinfo.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(dev, &vinfo, NULL, &o->swap_views[i]) != VK_SUCCESS) { ok = 0; break; }
+            VkFramebufferCreateInfo fbi = {0};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = o->rp;
+            fbi.attachmentCount = 1; fbi.pAttachments = &o->swap_views[i];
+            fbi.width = vk->swap_extent.width; fbi.height = vk->swap_extent.height;
+            fbi.layers = 1;
+            if (vkCreateFramebuffer(dev, &fbi, NULL, &o->fbs[i]) != VK_SUCCESS) { ok = 0; break; }
+        }
+    }
+    if (!ok) {
+        osd_swap_teardown(vk);
+        NX_LOGW("stats overlay: Vulkan setup failed; overlay disabled");
+        return -1;
+    }
+    o->swapchain = vk->swapchain;
+    o->swap_format = vk->swap_format;
+    o->swap_count = vk->swap_count;
+    return 0;
+}
+
+static void osd_record_upload(NxVk *vk, osd_state *o, VkCommandBuffer cb, NxVkPresentSlot *slot) {
+    if (!o->dirty) return;
+    if (!slot->osd_buf) {
+        if (nx_vk_create_buffer(vk, (VkDeviceSize)OSD_TEX_W * OSD_TEX_H * 4,
+                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                &slot->osd_buf, &slot->osd_mem, &slot->osd_map) != 0 || !slot->osd_map)
+            return;
+    }
+    memcpy(slot->osd_map, o->pixels, sizeof o->pixels);
+    VkImageMemoryBarrier b = {0};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = o->image;
+    b.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (o->image_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &b);
+    } else {
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &b);
+    }
+    VkBufferImageCopy c = {0};
+    c.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.imageExtent = (VkExtent3D){OSD_TEX_W, OSD_TEX_H, 1};
+    vkCmdCopyBufferToImage(cb, slot->osd_buf, o->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &b);
+    o->image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    o->uploaded = 1;
+    o->dirty = 0;
+}
+
+static osd_state *osd_begin_frame(NxVk *vk, VkCommandBuffer cb, NxVkPresentSlot *slot) {
+    if (!vk || !vk->surface || !vk->swapchain) return NULL;
+    if (!(vk->swap_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return NULL;
+    if (vk->swap_color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return NULL;
+    if (vk->swap_extent.width < 200 || vk->swap_extent.height < 120) return NULL;
+    osd_state *o = (osd_state *)vk->osd;
+    if (!o) {
+        if (!nx_env_bool("NX_OSD", 1)) return NULL;
+        o = calloc(1, sizeof *o);
+        if (!o) return NULL;
+        o->image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        vk->osd = o;
+    }
+    if (o->failed) return NULL;
+    if (osd_swap_prepare(vk, o) != 0) { o->failed = 1; return NULL; }
+    osd_observe(vk, o, nx_monotonic_ns());
+    osd_record_upload(vk, o, cb, slot);
+    return o;
+}
+
+static void osd_on_fail(NxVk *vk) {
+    osd_state *o = (osd_state *)vk->osd;
+    if (!o || !o->uploaded) return;
+    // The recorded upload was not submitted (or the present failed): keep the
+    // next frame's upload path consistent and discard the stale image layout.
+    o->image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    o->dirty = 1;
+}
+
+static void osd_record_draw(NxVk *vk, VkCommandBuffer cb, uint32_t swap_index) {
+    osd_state *o = (osd_state *)vk->osd;
+    if (!o || !o->uploaded || !o->rp || !o->pipe || o->swapchain != vk->swapchain) return;
+    if (o->image_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+    if (swap_index >= 8 || !o->fbs[swap_index]) return;
+    if (vk->swap_extent.width < o->panel_w + 2 * o->margin ||
+        vk->swap_extent.height < o->panel_h + 2 * o->margin) return;
+    int32_t vx = (int32_t)(vk->swap_extent.width - o->panel_w - o->margin);
+    int32_t vy = (int32_t)o->margin;
+    VkImageMemoryBarrier ob = {0};
+    ob.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    ob.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    ob.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    ob.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    ob.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ob.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ob.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ob.image = vk->swap_images[swap_index];
+    ob.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cb,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &ob);
+    VkRenderPassBeginInfo rpb = {0};
+    rpb.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpb.renderPass = o->rp;
+    rpb.framebuffer = o->fbs[swap_index];
+    rpb.renderArea = (VkRect2D){{0, 0}, vk->swap_extent};
+    vkCmdBeginRenderPass(cb, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp = {(float)vx, (float)vy, (float)o->panel_w, (float)o->panel_h, 0.0f, 1.0f};
+    VkRect2D sc = {{vx, vy}, {o->panel_w, o->panel_h}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, o->pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, o->pipe_layout, 0, 1, &o->desc_set, 0, NULL);
+    float pc[4] = {(float)o->panel_w / (float)OSD_TEX_W,
+                   (float)o->panel_h / (float)OSD_TEX_H,
+                   present_srgb_format(vk->swap_format) != VK_FORMAT_UNDEFINED ? 1.0f : 0.0f, 0.0f};
+    vkCmdPushConstants(cb, o->pipe_layout,
+                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                       0, sizeof pc, pc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cb);
+}
+
 static int present_slot_prepare(NxVk *vk, NxVkPresentSlot *slot) {
     if (slot->ticket && vkWaitForFences(vk->device, 1, &slot->copied, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         return -1;
@@ -1423,6 +1991,7 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) goto fail;
+    osd_begin_frame(vk, cb, slot);
     VkFormat dst_srgb = present_srgb_format(vk->swap_format);
     int preserve_encoded = encoded_window && src_srgb != VK_FORMAT_UNDEFINED && dst_srgb != VK_FORMAT_UNDEFINED &&
                            vk->swap_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -1561,6 +2130,7 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &rb);
     }
     }
+    osd_record_draw(vk, cb, index);
     // Verification aid (NX_VK_SWAP_DUMP=<dir>:<every>): copy the presented
     // swapchain image to host memory for a pixel comparison without a compositor.
     {
@@ -1669,6 +2239,7 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
     return 0;
 
 fail:
+    osd_on_fail(vk);
     vk->swap_dirty = 1;
     return -1;
 }

@@ -100,7 +100,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 0 | 0 | 0 | 2 | 0 | `game` |
 | [The Great Ace Attorney Chronicles](#the-great-ace-attorney-chronicles) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 7 | 0 | 45 | 0 | 0 | `build` → `game` ×3 |
+| [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 9 | 0 | 45 | 0 | 0 | `build` → `game` ×3 |
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 23 | 3 | 0 | `game` ×7 |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 |
@@ -655,7 +655,12 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `game`**, frame rate, gap, judgement: interval controller: the lower bound and the GPU-time path. Sead::GameFrameworkNx's interval controller in this build; Tears of the Kingdom shares sead but not this code
 - **`build` → `game`**, frame rate, kept: 44 sites in 34 functions to fingerprint for an update that may not come (1.9.0, the Switch 2 Edition release); convert when a new build appears, checked: nso_fnmap of its 44 sites into those 13 mains (2026-11-09): 60 fps frame step and render scale (ksys::VFR). The game's own frame code; the frame-step state page is general. No engine sibling shares it: none of its 34 functions has an exact match in Tears of the Kingdom, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, Metroid Dread or Origami King (only the widescreen stubs' sead::PerspectiveProjection functions recur)
 
-- **1.9.0 `main`** `cd57b23f…` ([patches.py:14](../../dm/games/01007EF00011E000/patches.py#L14))
+- **1.5.0 `main`** `16a91992…` ([patches.py:10](../../dm/games/01007EF00011E000/patches.py#L10))
+  - cut `+0xdcb16c`: setWaitVsyncInterval stored interval floor: cmp w1,#2 → cmp w1,#1
+  - cut `+0xdcb174`: setWaitVsyncInterval stored interval floor: fmov s0,#2.0 → fmov s0,#1.0
+  - frame step `+0xdcad20`: setWaitVsyncInterval: the host's step unless the VFR override is set (state page target fps; 0 = the game's interval)
+  - frame step `+0x11c10fc`: VFR::updateInterval: its own override published for the host (state page target fps; 0 = original)
+- **1.9.0 `main`** `cd57b23f…` ([patches.py:22](../../dm/games/01007EF00011E000/patches.py#L22))
   - cut `+0x112670c`: lower bound of the candidate interval: fmov s0,s11 (2.0) → fmov s0,s10 (1.0)
   - cut `+0x1126710`: lower bound of the candidate interval: cmp w27,#2 → cmp w27,#1
   - cut `+0x112665c`: step-down target recorded when stepping up, max(candidate, w24) − 1: mov w24,#3 → mov w24,#2
@@ -712,9 +717,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   </details>
 
   - render scale stub (the launcher offers DM_RENDER_SCALE)
-- **1.5.0 `main`** `16a91992…` ([patches.py:490](../../dm/games/01007EF00011E000/patches.py#L490))
-  - frame step `+0xdcad20`: setWaitVsyncInterval: the host's step unless the VFR override is set (state page target fps; 0 = the game's interval)
-  - frame step `+0x11c10fc`: VFR::updateInterval: its own override published for the host (state page target fps; 0 = original)
 
 ### The Legend of Zelda: Link's Awakening
 

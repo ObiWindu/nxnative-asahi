@@ -113,6 +113,27 @@ esac
 EOF
 chmod +x "$APPDIR/AppRun"
 
+# .DirIcon must be a PNG (appimagetool warns on SVG and will refuse it).
+# Render one when a converter is available; the scalable SVG still ships
+# in usr/share/icons for desktop themes.
+if command -v rsvg-convert >/dev/null 2>&1; then
+    rsvg-convert -w 256 -h 256 "$ROOT/packaging/nxnative-asahi.svg" \
+        -o "$APPDIR/nxnative-asahi.png"
+    rm -f "$APPDIR/.DirIcon"
+elif command -v magick >/dev/null 2>&1 || command -v convert >/dev/null 2>&1; then
+    CONVERTER="$(command -v magick || command -v convert)"
+    "$CONVERTER" -background none -density 256 \
+        "$ROOT/packaging/nxnative-asahi.svg" -resize 256x256 \
+        "$APPDIR/nxnative-asahi.png"
+    rm -f "$APPDIR/.DirIcon"
+fi
+
+# Trees with restrictive default ACLs/umask stage 0660/0770 files, which
+# appimagetool rejects (other users could not run the AppImage). Normalize
+# permissions for everyone (after any file generation above); X keeps
+# execute only on directories and already-executable files.
+chmod -R a+rX "$APPDIR"
+
 OUT_FILE="$OUT_DIR/nxnative-asahi-${VERSION}-${ARCH}.AppImage"
 TOOL="${APPIMAGETOOL:-}"
 if [[ -z "$TOOL" ]]; then

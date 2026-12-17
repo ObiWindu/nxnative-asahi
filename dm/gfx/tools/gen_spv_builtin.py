@@ -125,6 +125,8 @@ def main():
     present_shaders = [
         ("kPresentExposureVertSpv", "present.vert", 0),
         ("kPresentExposureFragSpv", "present.frag", 1),
+        ("kPresentOverlayVertSpv", "overlay.vert", 0),
+        ("kPresentOverlayFragSpv", "overlay.frag", 1),
     ]
     write_header(lib, present_shaders, present_header, PRESENT_OUT, check)
 

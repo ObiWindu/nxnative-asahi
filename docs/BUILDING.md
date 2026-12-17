@@ -297,6 +297,7 @@ It is a local package, not a signed release repository.
 | `NX_VK_DEVICE=<text>` | Select a Vulkan device by name substring |
 | `NX_VK_VALIDATION=1` | Enable `VK_LAYER_KHRONOS_validation` when installed |
 | `NX_VK_ALLOW_CPU=1` | Allow llvmpipe for diagnostics (not a supported game path) |
+| `NX_OSD=0` | Disable the top-right performance overlay (FPS, CPU%, GPU%, memory) in the Linux window |
 | `SDL_VIDEODRIVER=dummy` | Headless front end |
 | `DM_GAME` / `GAME` | Profile selection for the legacy tools |
 | `DM_NVN_*`, `DM_*` | Existing host diagnostic switches, where the corresponding service is linked |

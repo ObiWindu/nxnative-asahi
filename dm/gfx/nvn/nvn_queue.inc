@@ -131,6 +131,7 @@ void nx_sampler_thread(const char *name);   // nx_sampler.c: NX_PROF_SAMPLE
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay"); nx_sampler_thread("queue replay");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+    nx_thread_pin_fast("NVN queue replay");
     void *rt=nvn_rt_join("queue replay thread");   // it carries the frame's submissions: it declares the frame's deadline too (hle_nvn.c rt_tick)
     uint64_t frame=UINT64_MAX;
     for(;;) {
@@ -261,6 +262,7 @@ static void nq_flatten(nq_job *j,const uint8_t *list) {
 }
 static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; else q->first=j; q->last=j; nq_put(q->tail); q->tail=j->receipt; q->tail->refs++; pthread_cond_broadcast(&nq_cv); }
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
+    nx_thread_pin_fast("nvn submit");
     pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
     // No scheduler lock while copying descriptors or resolving shader libraries.

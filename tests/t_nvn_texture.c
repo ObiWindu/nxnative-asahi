@@ -448,7 +448,7 @@ int main(void) {
     NVNF(nvnQueueSubmitCommands)(&q, 1, &block_h);
     NVNF(nvnQueueFinish)(&q);
     mtl_stats(&passes_after, NULL);
-    CHECK(passes_after == passes_before + 2, "an NVN memory barrier splits the open Vulkan render pass");
+    CHECK(passes_after == passes_before + 1, "a barrier after attachment-only draws keeps their Vulkan render pass open");
     CHECK(memcmp(generated_vertices, full_triangle, sizeof full_triangle) == 0,
           "queue completion publishes generated vertices to guest memory");
     NVNcopyRegion written_slice = {0, 0, 1, 8, 8, 1};

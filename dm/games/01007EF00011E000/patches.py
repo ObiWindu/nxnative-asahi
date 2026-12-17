@@ -3,6 +3,14 @@
 import struct
 from nso_asm import ADDI, ADRP, B, LDRX
 CUTS = {
+  # The Legend of Zelda: Breath of the Wild 1.5.0 (v720896) main: the framework's setWaitVsyncInterval (main+0xdcad20) stores the interval through main+0xdcb15c,
+  # which clamps it to at least 2 vsyncs (framework+0x238, read by getter vtable+0x130 and fe into ksys::VFR::updateInterval). The 60 fps frame-step stub hands
+  # the setter a step of 1, so without this cut the stored interval stayed 2 while frames were presented every vsync: the VFR ratio was 2/2 = 1.0 and the game
+  # ran at double speed (while the stub's game-time counter, counting the pre-clamp w1 = 1, logged 1.000). Lift the floor to 1 as the 1.9.0 controller cuts do.
+  '16a91992bba71201e98756f3bc8f5d2f': [
+    (0xdcb16c, '3f080071', '3f040071', 'setWaitVsyncInterval stored interval floor: cmp w1,#2 → cmp w1,#1'),
+    (0xdcb174, '0010201e', '00102e1e', 'setWaitVsyncInterval stored interval floor: fmov s0,#2.0 → fmov s0,#1.0'),
+  ],
   # The Legend of Zelda: Breath of the Wild 1.9.0 (v1114112) main: 60 fps. The main loop of sead::GameFrameworkNx (main+0x112660c) runs a dynamic interval (framework +0x267 = 1):
   # every frame it computes how many vsyncs the last frame needed (rounded up), clamped to [2, max 3] (the max comes from the interval controller +0xc, constructed at main+0x1126c04); it steps up after 3 overrunning frames in a row,
   # steps down one level every 6 frames until 2, and hands the result through setWaitVsyncInterval (vtable +0x130, main+0x11269b8) to presentation (nvnWindowSetPresentInterval).

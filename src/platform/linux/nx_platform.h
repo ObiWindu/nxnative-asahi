@@ -62,3 +62,9 @@ int nx_read_file(const char *path, void **data, size_t *size);
 const char *nx_env(const char *name);
 int nx_env_int(const char *name, int fallback);
 int nx_env_bool(const char *name, int fallback);
+
+// Keep latency-critical host threads on the fast CPU capacity class on
+// heterogeneous (big.LITTLE) machines. A no-op on uniform CPUs, when sysfs
+// has no capacity data, or when NX_CPU_PIN=off. NX_CPU_PIN=all applies the
+// fast-core mask to every existing task too (diagnostic/reference mode).
+void nx_thread_pin_fast(const char *role);

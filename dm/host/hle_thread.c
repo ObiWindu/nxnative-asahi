@@ -21,6 +21,7 @@
 #include <pthread/qos.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
+#include "platform/linux/nx_platform.h"
 
 #define R_TIMEOUT     0xEA01u   // Kernel module 1, description 117
 #define R_CANCELLED   0xEC01u   // 118
@@ -445,6 +446,11 @@ static void *thread_main(void *p) {
 #if defined(__aarch64__)
     __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"((uint64_t)t->init_fpcr), "r"((uint64_t)t->init_fpsr) : "memory");
 #endif
+    // The guest's main/high-priority threads are the frame's acquire/render
+    // threads; keep them on fast cores on big.LITTLE Asahi hosts. The helper
+    // only handles threads that ask for it (see nx_thread_pin_fast).
+    if (t->prio <= 44) nx_thread_pin_fast("guest critical");
+
     if (g_is_arm32) {
         arm32_thread_init((uint32_t)(t->stack_top - (uintptr_t)g_guest32_base));
         arm32_call((uint32_t)(t->entry - (uintptr_t)g_guest32_base), (uint32_t)t->arg, 0, 0, 0);
@@ -656,6 +662,7 @@ uint32_t svc_thread_main_init(void) {
     // The iOS boot pthread inherits default QoS. Apply the guest policy before
     // publishing the main thread, just as workers do before running guest code.
     qos_apply(t);
+    nx_thread_pin_fast("guest main");
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
     g_lock(); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; g_unlock();

@@ -47,6 +47,9 @@ typedef struct {
     VkFence copied;
     uint64_t ticket;
     VkImageView expo_view;   // exposure-present source view (destroyed at slot reuse)
+    VkBuffer osd_buf;        // performance-overlay staging buffer (owned by the slot)
+    VkDeviceMemory osd_mem;
+    void *osd_map;
 } NxVkPresentSlot;
 
 typedef struct {
@@ -101,6 +104,7 @@ typedef struct {
     PFN_vkSetHdrMetadataEXT hdr_set_metadata;
     PFN_vkMapMemory2KHR map_memory2;
     PFN_vkUnmapMemory2KHR unmap_memory2;
+    void *osd;                     // performance overlay state (nx_vk.c)
 } NxVk;
 
 typedef struct {

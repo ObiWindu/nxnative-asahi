@@ -209,7 +209,8 @@ translation and direct guest Vulkan forwarding.
 - Bindless pools and transform feedback. Buffer textures are supported through
   `samplerBuffer` / `UNIFORM_TEXEL_BUFFER`.
 - The Proton/guest OpenGL path.
-- GPU timing/overlay integration.
+- Game-facing GPU timing (`mtl_gpu_ms` remains stubbed; the Linux window's
+  performance overlay measures replay GPU busy time for its own GPU% readout).
 - Explicit memory aliasing for NVN pools (the design is in progress).
 - A full Asahi-specific performance profile; the code queries capabilities but
   has not been tuned on M1/M2 beyond the reference device.

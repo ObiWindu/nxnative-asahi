@@ -7,8 +7,9 @@
 Prints, per sampled thread, the functions with the most self samples and the
 most inclusive samples (a function anywhere in the recorded frame chain). Code
 in the host executable is symbolized with addr2line (with inlined frames);
-code in shared libraries is shown as library+offset or, when `nm -D` has it,
-by dynamic symbol.
+code in shared libraries is shown by the containing symbol when the library's
+symbol table records its size, else as library+offset (stripped and static code
+must not be attributed to the nearest exported symbol).
 """
 import argparse, bisect, collections, struct, subprocess, sys
 from pathlib import Path
@@ -36,12 +37,20 @@ def find(maps, a):
 def dyn_symbols(lib, cache={}):
     if lib in cache: return cache[lib]
     syms = []
-    try:
-        out = subprocess.run(['nm', '-D', '--defined-only', '-n', lib], capture_output=True, text=True).stdout
+    for flags in (['-S', '-n'], ['-D', '-S', '-n']):
+        try:
+            out = subprocess.run(['nm'] + flags + ['--defined-only', lib], capture_output=True, text=True).stdout
+        except OSError:
+            continue
         for ln in out.splitlines():
             p = ln.split()
-            if len(p) == 3: syms.append((int(p[0], 16), p[2]))
-    except OSError: pass
+            # "address size type name"; a zero size means the symbol does not
+            # say where it ends, so it cannot label an interior address.
+            if len(p) != 4: continue
+            try: addr, size = int(p[0], 16), int(p[1], 16)
+            except ValueError: continue
+            syms.append((addr, size, p[3]))
+        if syms: break
     cache[lib] = (syms, [s[0] for s in syms])
     return cache[lib]
 
@@ -85,11 +94,16 @@ def main():
         syms, keys = dyn_symbols(name)
         rel = x - lo + off
         k = bisect.bisect_right(keys, rel) - 1
-        sym[x] = [((syms[k][1] if k >= 0 else '?') , Path(name).name)]
+        f = None
+        if k >= 0:
+            saddr, ssize, sname = syms[k]
+            if ssize and rel - saddr < ssize: f = sname
+        if f: sym[x] = [(f, Path(name).name)]
+        else: sym[x] = [(f'{Path(name).name}+0x{rel:x}', '')]
     def label(x, outer=False):
         fr = sym[x]
         f, loc = fr[0]
-        return f'{f} ({loc})' if a.lines else f
+        return f'{f} ({loc})' if a.lines and loc else f
     for tid in sorted({r[0] for r in sel}):
         rs = [r for r in sel if r[0] == tid]
         selfc, incl = collections.Counter(), collections.Counter()
