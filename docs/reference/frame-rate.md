@@ -44,6 +44,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#frame-rate) on an M4 Max at 144 Hz ([issue #1823](https://github.com/seedds/nxnative/issues/1823), the 2026-11-12 retest after the fix above): five rises in a few races, four of them just after a stall (texture uploads, a pipeline built during play, two with nothing listed), each back after about 32 presents and once after 61.
 - **Check:** `t_fstep` (lone stalls of 43 to 68 ms at the report's presents among near-misses, three of every 20 frames late by 5 ms at a cost of 0.45 vsyncs: hold 1 throughout. Before the fix: 4 rises, 151 frames at hold 2). A 10-minute simulation with a random stall every 8 s among late frames in runs of 1 to 3: the stalls added 29 rises to the near-misses' own at 10% late frames and 28 at 15%; now 4 and 7.
 
+### A pipeline-compile hitch stepped the hold up
+
+- **Symptom:** loading a new area or entering a scene with new materials drops the game to 30 fps (`frame step: hold 1 → 2` or `3`, `3 late frames`) or moves at 30 for a second, with the late frames' `[longframe]` lines showing new pipelines; the scene itself holds 60 before and after.
+- **Cause:** the frame-step controller treated a one-time host pipeline compile hitch as the scene's steady cost. The late frame entered `over`, `last_cost`, the hold's cost averages and the fit/trial runs; three such frames in a row stepped the hold up, and if a compile landed during a trial or probe it consumed trial/probe frames.
+- **Fix:** a `hitch` flag in `nvn_fstep.h` (`nvn_fstep_next`): `fstep_tick` (`hle_nvn.c`) sets it when `mtl_create_stats` reports new pipelines or shader libraries since the previous present and the frame is late. A hitch frame's excess time still becomes debt (paid back by a longer step), but it is not late, does not enter `over`/`last_cost`/`crun`/`ccur`, and consumes no trial or probe frame. The scene cost is then judged on the frames that did not compile.
+- **Found on:** [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#asahi-linux) (Hateno load: 171 new pipelines in one frame at ~115 ms, stepping hold 1 to 2/3 for ~60 presents, then probing back).
+- **Check:** `t_fstep` (`pipeline-compile hitches`: 8 late frames of 1.6 vsyncs with `hitch` keep hold 1, pay back their debt and report no late frames; the same frames without `hitch` step hold 1 → 2 as the control). BotW's Hateno headless route stays at hold 1 through the pipeline-compile burst (see the game note).
+
 ### Frames held longer than the game's largest step
 
 - **Symptom:** a game plays slightly slow (`game time … 0.977 of real time`) in windows where the frame step held frames 3 vsyncs.

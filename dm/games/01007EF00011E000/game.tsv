@@ -25,6 +25,10 @@ op_mode	console
 # behind the console sampler but leaves grazing-angle ground and walls smeared on desktop GPUs: at least 8x here (NX_VK_ANISO
 # overrides; measured free of charge at 16x in the shrine and Zora routes, 2026-12-14)
 nvn_aniso	8
+# The docked 1600x900 scene samples 1024 world textures a mip coarser than desktop players expect on a 1080p display:
+# foliage cards, plaster and brick read as smooth smears (especially trees and vines). A -1 LOD bias on surface samplers
+# sharpens textures one mip level (NX_VK_LOD_BIAS overrides; a same-frame A/B raised wall texture detail about 18%, 2026-12-17)
+nvn_lod_bias	-1
 
 # ---- Graphics ----
 # 60 fps (30 on the Switch): the host decides each frame's step in whole vsyncs and holds the frame that long (rewriter stubs at setWaitVsyncInterval and VFR::updateInterval,

@@ -73,6 +73,25 @@ int main(void) {
         snprintf(b, sizeof b, "  game time %.0f against real time %.2f (debt %.2f)", game, real, s.debt);
         check(real - game - s.debt > -1.01 && real - game - s.debt < 1.01, b);
     }
+    {   // Host pipeline-compile hitches (nvn_fstep.h hitch): frames that compiled pipelines are paid back as debt, not read as the scene's cost (BotW's Hateno load)
+        sim m = {0}; run(&m, 120, 0.5, 1, 3, 0);
+        for (int i = 0; i < 8; i++) {
+            int step = m.next ? m.next : 1; double w = 1.6;
+            m.real += w; m.game += step; m.s.hitch = 1;
+            m.next = nvn_fstep_next(&m.s, w, w, 1, 3, 0, 0);
+        }
+        check(m.s.k == 1 && m.s.ups == 0 && m.s.late == 0, "pipeline-compile hitches (8 frames of 1.6 vsyncs): hold 1, not late");
+        run(&m, 120, 0.5, 1, 3, 0);
+        check(m.s.k == 1 && m.s.ups == 0 && m.real - m.game - m.s.debt > -1.01 && m.real - m.game - m.s.debt < 1.01 && m.s.debt < 1,
+              "  after them: hold 1, debt paid back, game time = real time");
+        sim c = {0}; run(&c, 120, 0.5, 1, 3, 0);
+        for (int i = 0; i < 8; i++) {
+            int step = c.next ? c.next : 1; double w = 1.6;
+            c.real += w; c.game += step;
+            c.next = nvn_fstep_next(&c.s, w, w, 1, 3, 0, 0);
+        }
+        check(c.s.k == 2, "  without the flag the same frames step the hold to 2 (control)");
+    }
     {   // a scene at 1.3 vsyncs whose twelfth late frame is a 50 ms hitch: the step goes to the cheapest of the last three (2), not to the hitch (3)
         sim m = {0}; run(&m, 120, 0.5, 1, 3, 0); run(&m, 11, 1.3, 1, 3, 0);
         check(m.s.k == 1, "scene at 1.3 vsyncs: eleven late frames are 3 vsyncs behind without the longest, not yet short of hold 1");

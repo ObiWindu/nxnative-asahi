@@ -40,12 +40,11 @@ void front_run(void (*guest)(void)) {
        imports eglGetDisplay renders through OpenGL instead (hle_gl_linux.c):
        its window carries no Vulkan surface, and the guest's own swap presents. */
     int gl_title = dm_game_imports("eglGetDisplay") != 0;
-#ifndef DM_GAME_OPMODE
-#define DM_GAME_OPMODE 1
-#endif
-    // The window defaults to the profile operation mode's output: docked (console) games start at 1920x1080, handheld at
-    // 1280x720. The swapchain follows the window, so a docked game no longer presents into a 720p window by default.
-    g_run_window = nx_window_create(DM_GAME_NAME, DM_GAME_OPMODE ? 1920 : 1280, DM_GAME_OPMODE ? 1080 : 720, gl_title ? 0 : 1, 1);
+    // Every game starts docked (console mode, 1920x1080 output) on Linux unless
+    // DM_OPMODE=0 asks for handheld mode and its 1280x720 window.
+    if (!getenv("DM_OPMODE")) setenv("DM_OPMODE", "1", 1);
+    int opmode = dm_opmode();
+    g_run_window = nx_window_create(DM_GAME_NAME, opmode ? 1920 : 1280, opmode ? 1080 : 720, gl_title ? 0 : 1, 1);
     if (!g_run_window) {
         NX_LOGW("frontend: no window; the guest runs headless (Vulkan titles will not present)");
         guest();

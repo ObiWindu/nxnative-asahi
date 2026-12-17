@@ -2650,6 +2650,16 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.per_vsync = fstep_hz() / 60;
     g_fs.smax = dm_fps_step_max;   // the stub's largest step (Mario Kart World: 2): frames held longer than the game steps would play in slow motion
     g_fs.no_payback = fps_high();   // at 120 fps the game steps by its target, not by the step: a late frame is slow motion, so three raise the hold whatever the average
+    {   // A frame that compiled pipelines is a one-time host hitch (new scene, shader library or pipeline
+        // specialisation), not the scene's cost: pay the time back as debt, but do not let it step the hold to 30.
+        static uint64_t lib_seen, pso_seen;
+        uint64_t lib_now = 0, pso_now = 0;
+        mtl_create_stats(&lib_now, &pso_now);
+        int made = pso_now > pso_seen || lib_now > lib_seen;
+        lib_seen = lib_now; pso_seen = pso_now;
+        int held_now = g_fs.k ? g_fs.k : kmin;
+        g_fs.hitch = made && (shown > held_now + FSTEP_LATE || cost > held_now + FSTEP_LATE);
+    }
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow || gslow);
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_k, g_fs.k);

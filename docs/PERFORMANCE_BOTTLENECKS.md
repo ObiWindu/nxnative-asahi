@@ -1853,17 +1853,34 @@ set `NX_CPU_PIN=off` to reproduce the unpinned baseline placement.
   (native speed) and target 60 after the fix show matching displacement over
   the same walk window; `bench/speedfix30/` and `bench/speedfix60/`.
 - **Added the Linux window performance overlay.** The Vulkan presenter now
-  draws FPS, process CPU% (100% = one core), GPU busy% (from pooled timestamp
-  queries around NVN replay batches) and RSS memory in the top-right corner by
-  default (`NX_OSD=0` disables it); see
+  draws one-second rolling FPS, process CPU% (100% = all logical CPUs, capped
+  at 100%), GPU busy% (from pooled timestamp queries around NVN replay
+  batches, capped at 100%) and RSS memory in the top-right corner by default
+  (`NX_OSD=0` disables it); the overlay render pass is restricted to the panel
+  rectangle. `DM_OPMODE` now defaults to docked (console, 1920×1080) for every
+  game on the Linux front end, and the launcher's Console mode row defaults to
+  Docked; see
   [Performance overlay in the Linux Vulkan window](reference/rendering.md#performance-overlay-in-the-linux-vulkan-window).
   Headless runs do not create it and pay no timestamp-query cost.
-- **Windowed check (virtual KWin Wayland, 36–48 s Hateno route,**
-  `NX_VK_SWAP_DUMP`): 58.8 FPS, frame p50 16.60 ms, p95 20.41 ms, p99 26.43 ms,
-  0 red lines; captured title and gameplay swapchains show the overlay
-  (`FPS 57.7 CPU 142% GPU 72% MEM 422 MB` in gameplay) and the Hateno scene
-  renders normally. `bench-osd-test`/`bench-osd-game` and `/tmp/opencode/swap*`
-  hold the captures.
+- **Soft textures and frame-step hitches (2026-12-17).** The docked 1600×900
+  world textures sampled one mip coarser than desktop players expect; the
+  coherent BC1 mip chains (`24e61`, `24d02`) were verified by dumping them.
+  `nvn_lod_bias -1` on BOTW surfaces (shared `nvn_aniso.h` surface-sampler
+  predicate; `NX_VK_LOD_BIAS` override) sharpened a same-frame A/B (sampler
+  alternated every present at frame 2396) by about 18% high-pass texture
+  detail without touching lookups, shadow maps or single-LOD reads. Pipeline
+  compile hitches no longer step the frame hold: `nvn_fstep.h` `hitch` from
+  `fstep_tick`/`mtl_create_stats` keeps hold 1 through the Hateno load's
+  190-new-pipeline / 261 ms frames while still paying their time back as debt.
+  Checks: CTest 47/47, docs/env-switch/launcher-settings tests 24 passed,
+  `t_aniso` passed, and the new `t_fstep` hitch cases passed.
+- **Windowed check (virtual 1920×1080 KWin Wayland, 36–44 s Hateno route,**
+  `NX_VK_SWAP_DUMP`, warm pipeline cache): 58.0 FPS, frame p50 16.48 ms,
+  p95 21.53 ms, p99 40.84 ms, 11 over budget, no hold changes, 0 red lines;
+  the captured frame shows the overlay (`FPS 59.9 CPU 12% GPU 76% MEM 398 MB`)
+  and the Hateno scene with the sharper textures. Headless same route/cache:
+  59.2 FPS, p50 16.58 ms, p95 20.83 ms, p99 33.4 ms, 5 over budget, no hold
+  changes, 0 red lines.
 - **Final checks (2026-12-17):** CTests **47/47 passed**; tool tests **1695
   passed, 99 skipped, 1436 subtests passed**; docs tests **6 passed**. Final
   headless run on the current Hateno save (`zora-pan` keys, 45–100 s window,

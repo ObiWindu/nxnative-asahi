@@ -13,6 +13,7 @@
 #include "nvn_tex.h"
 #include "nvn_deswizzle.h"
 #include "nvn_timestamp.h"
+#include "nvn_aniso.h"
 #include "nvn_vk_state.h"
 #include "nvn_spv_builtin.h"
 #include "graphics/vulkan/nx_vk.h"

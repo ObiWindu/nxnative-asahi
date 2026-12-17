@@ -1338,10 +1338,11 @@ void nx_vk_set_present_exposure(NxVk *vk, float exposure) {
 }
 
 // ---------------------------------------------------------------- stats overlay (OSD)
-// Top-right in-game stats panel: FPS, process CPU% (100% = one core), GPU
-// busy% and resident memory. Enabled for windowed presentation by default;
-// NX_OSD=0 disables it. The panel is a 256x160 UNORM texture refreshed four
-// times a second, drawn after the game image with one alpha-blended pass.
+// Top-right in-game stats panel: FPS (one-second rolling average), process
+// CPU% (100% = all logical CPUs), GPU busy% and resident memory. Enabled for
+// windowed presentation by default; NX_OSD=0 disables it. The panel is a
+// 256x160 UNORM texture refreshed four times a second, drawn after the game
+// image with one alpha-blended pass.
 #define OSD_TEX_W 256
 #define OSD_TEX_H 160
 #define OSD_LINES 4
@@ -1407,11 +1408,18 @@ typedef struct {
     uint8_t pixels[OSD_TEX_W * OSD_TEX_H * 4];
     int dirty, uploaded;
     uint64_t frames, frames_prev, t_prev, cpu_prev, gpu_prev, next_sample;
+    uint64_t fps_frames[4], fps_dt[4];
+    int fps_next;
     uint64_t rss_bytes;
     int have_prev, have_gpu;
     double fps, cpu_pct, gpu_pct;
     char lines[OSD_LINES][32];
 } osd_state;
+
+static int osd_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+}
 
 static uint64_t osd_cpu_ns(void) {
     FILE *f = fopen("/proc/self/stat", "r");
@@ -1527,6 +1535,9 @@ static void osd_observe(NxVk *vk, osd_state *o, uint64_t now) {
         o->have_gpu = have_gpu;
         o->rss_bytes = osd_rss_bytes();
         o->next_sample = now + 250000000ull;
+        memset(o->fps_frames, 0, sizeof o->fps_frames);
+        memset(o->fps_dt, 0, sizeof o->fps_dt);
+        o->fps_next = 0;
         osd_set_text(o, 1);
         return;
     }
@@ -1535,12 +1546,21 @@ static void osd_observe(NxVk *vk, osd_state *o, uint64_t now) {
     uint64_t dt = now - o->t_prev;
     if (dt < 50000000ull) return;
     uint64_t df = o->frames - o->frames_prev;
-    o->fps = (double)df * 1e9 / (double)dt;
+    // Report a one-second rolling average (four 250 ms buckets) so a single
+    // late frame or a brief hold-2 stretch does not blink the readout to 30.
+    o->fps_frames[o->fps_next] = df;
+    o->fps_dt[o->fps_next] = dt;
+    o->fps_next = (o->fps_next + 1) % 4;
+    uint64_t fsum = 0, dsum = 0;
+    for (int i = 0; i < 4; i++) { fsum += o->fps_frames[i]; dsum += o->fps_dt[i]; }
+    o->fps = dsum ? (double)fsum * 1e9 / (double)dsum : (double)df * 1e9 / (double)dt;
     uint64_t dc = cpu >= o->cpu_prev ? cpu - o->cpu_prev : 0;
-    o->cpu_pct = 100.0 * (double)dc / (double)dt;
+    o->cpu_pct = 100.0 * (double)dc / ((double)dt * (double)osd_cpu_count());
+    if (o->cpu_pct > 100.0) o->cpu_pct = 100.0;
     if (have_gpu) {
         uint64_t dg = gpu >= o->gpu_prev ? gpu - o->gpu_prev : 0;
         double g = 100.0 * (double)dg / (double)dt;
+        if (g < 0.0) g = 0.0;
         if (g > 100.0) g = 100.0;
         o->gpu_pct = g;
     } else o->gpu_pct = 0;
@@ -1881,7 +1901,9 @@ static void osd_record_draw(NxVk *vk, VkCommandBuffer cb, uint32_t swap_index) {
     rpb.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rpb.renderPass = o->rp;
     rpb.framebuffer = o->fbs[swap_index];
-    rpb.renderArea = (VkRect2D){{0, 0}, vk->swap_extent};
+    // Restrict the LOAD/STORE pass to the panel rectangle: the rest of the
+    // swapchain image is untouched and does not need to be loaded or stored.
+    rpb.renderArea = (VkRect2D){{vx, vy}, {o->panel_w, o->panel_h}};
     vkCmdBeginRenderPass(cb, &rpb, VK_SUBPASS_CONTENTS_INLINE);
     VkViewport vp = {(float)vx, (float)vy, (float)o->panel_w, (float)o->panel_h, 0.0f, 1.0f};
     VkRect2D sc = {{vx, vy}, {o->panel_w, o->panel_h}};

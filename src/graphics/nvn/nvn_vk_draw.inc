@@ -1479,13 +1479,35 @@ static VkSampler sampler_get_impl(int sid, uint64_t *generation, int nocmp) {
         ci.minFilter = vkfilter_min(p.minf);
         ci.mipmapMode = vkmip(p.minf);
         ci.addressModeU = vkwrap(p.ws); ci.addressModeV = vkwrap(p.wt); ci.addressModeW = vkwrap(p.wr);
-        ci.mipLodBias = p.lod_bias;
+        // Mipmap LOD bias (NX_VK_LOD_BIAS, or the profile's nvn_lod_bias): a
+        // negative offset samples finer mips, countering the console picture's
+        // softness at desktop output sizes on surface textures.
+        static float lod_bias_force = -999.0f;
+        if (lod_bias_force < -900.0f) {
+#ifndef DM_GAME_NVn_LOD_BIAS
+#define DM_GAME_NVn_LOD_BIAS 0.0f
+#endif
+            lod_bias_force = DM_GAME_NVn_LOD_BIAS;
+            const char *lb = nx_env("NX_VK_LOD_BIAS");
+            if (lb && *lb) lod_bias_force = (float)strtod(lb, NULL);
+            if (lod_bias_force > 4.0f) lod_bias_force = 4.0f;
+            if (lod_bias_force < -4.0f) lod_bias_force = -4.0f;
+            if (lod_bias_force != 0.0f) LOG("[nvn/vk] sampler LOD bias offset %+.3g (profile, NX_VK_LOD_BIAS overrides)", lod_bias_force);
+        }
+        float lod_bias = nvn_lod_bias_add(p.lod_bias, lod_bias_force,
+                                          p.minf, p.magf, p.cmp_mode != NVN_COMPARE_MODE_NONE, p.reduction, p.lod_min, p.lod_max);
+        float lod_bias_max = g_vk.caps.props.limits.maxSamplerLodBias;
+        if (lod_bias_max > 0.0f) {
+            if (lod_bias > lod_bias_max) lod_bias = lod_bias_max;
+            else if (lod_bias < -lod_bias_max) lod_bias = -lod_bias_max;
+        }
+        ci.mipLodBias = lod_bias;
         // Forced anisotropy (NX_VK_ANISO, or the profile's nvn_aniso): many games
         // ask for none (aniso 1) because the console's fixed-function sampler
         // hides it, which leaves grazing-angle ground mush on a desktop GPU.
         // The guest's own request wins when it is higher.
-        static float aniso_force = -1.0f;
-        if (aniso_force < 0.0f) {
+        static float aniso_force = -999.0f;
+        if (aniso_force < -900.0f) {
 #ifndef DM_GAME_NVn_ANISO
 #define DM_GAME_NVn_ANISO 1.0f
 #endif
@@ -1495,9 +1517,8 @@ static VkSampler sampler_get_impl(int sid, uint64_t *generation, int nocmp) {
             if (aniso_force > 1.0f && g_vk.caps.features.samplerAnisotropy)
                 LOG("[nvn/vk] sampler anisotropy at least %.3g (profile, NX_VK_ANISO overrides)", aniso_force);
         }
-        float aniso = p.aniso;
-        if (aniso_force > aniso && p.minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST &&
-            p.cmp_mode == NVN_COMPARE_MODE_NONE) aniso = aniso_force;
+        float aniso = nvn_aniso_floor(p.minf, p.magf, p.cmp_mode != NVN_COMPARE_MODE_NONE, p.reduction,
+                                      p.lod_min, p.lod_max, p.aniso, aniso_force);
         float aniso_max = g_vk.caps.props.limits.maxSamplerAnisotropy;
         if (aniso_max >= 1.0f && aniso > aniso_max) aniso = aniso_max;
         ci.anisotropyEnable = aniso > 1.0f && g_vk.caps.features.samplerAnisotropy;

@@ -39,7 +39,7 @@ Hades II goes up to 300 %: it renders its whole picture, the HUD and text includ
 
 ### Console mode
 
-**Docked** renders at the Switch's TV resolution, **Handheld** at its lower handheld resolution, which is lighter on the phone and can give a higher frame rate.
+**Docked** renders at the Switch's TV resolution, **Handheld** at its lower handheld resolution, which is lighter on the phone and can give a higher frame rate. Both the launcher and the Linux front end default every game to **Docked**; `DM_OPMODE=0` (or choosing Handheld for a game) switches to handheld mode.
 
 ### Upscaling
 

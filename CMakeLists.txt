@@ -188,7 +188,7 @@ target_compile_options(nxnative_nvn PRIVATE $<$<COMPILE_LANGUAGE:C>:-include${CM
 target_link_libraries(nxnative_nvn PUBLIC nxnative_core nxnative_vk nxnative_shader nxnative_memory nxnative_platform Threads::Threads m ${CMAKE_DL_LIBS})
 # Ninja's depfile misses the included implementation block; make it explicit.
 set_source_files_properties(src/graphics/nvn/nvn_vk.c PROPERTIES OBJECT_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_vk_draw.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_vk_state.h")
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_vk_draw.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_vk_state.h;${CMAKE_CURRENT_SOURCE_DIR}/dm/gfx/nvn/nvn_aniso.h")
 endif()
 
 # ---------------------------------------------------------------------------
