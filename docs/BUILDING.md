@@ -173,7 +173,10 @@ and `$XDG_DATA_HOME/nxnative/games`. A game folder may contain `game.tsv`
 directly or the profile may sit beside a `<title-id>_build` folder. It writes
 settings under `$XDG_CONFIG_HOME/nxnative/launcher`, and launches with
 `DM_ROMFS`, `DM_SAVE`, `DM_TEMP`, an optional `NX_NVN_SHADER_CACHE` from
-`<folder>/shaders`, and any per-game `nxnative.env` overrides.
+`<folder>/shaders`, the per-game present upscaler settings
+(`DM_PRESENT_UPSCALE`, `DM_PRESENT_SHARPNESS`), the game's own NDSR upscaler
+replacement settings (`DM_UPSCALER`, `DM_UPSCALER_SHARPNESS`), and any per-game
+`nxnative.env` overrides.
 
 NVN shader caches: `dm/gfx/tools/dmsh_build.py` writes `<key>_b.spv` and
 `<key>_b.json` (geometry shaders also get `<key>_bg0.spv` ... `_bg4.spv`, one
@@ -255,7 +258,9 @@ Forty-three tests (profile build):
 | `nvn_alpha` | Alpha test across LESS/GREATER/ALWAYS/NEVER with one program, proving the pipeline key carries the alpha state |
 | `nvn_logicop` | Logic operations COPY/AND/OR/XOR/INVERT/COPY_INVERTED over a clear |
 | `nvn_advblend` | Porter-Duff advanced blend modes through fixed-function factors |
-| `vk_present` | Swapchain create/blit/present on a headless surface when the driver supports it |
+| `vk_present` | Swapchain create/blit/present and the present upscalers (nearest, bicubic, FSR 1 with sharpness) on a headless surface when the driver supports it |
+| `upscaler` | Device-free rules for `DM_UPSCALER`: mode parsing, key-list validation, push-constant rectangles, FSR 1 origin/non-shrinking checks and sharpness parsing |
+| `nvn_upscaler_linear` / `nvn_upscaler_fsr1` | Synthetic NDSR-like NVN compute dispatch replaced by the linear or FSR 1 compute scaler (RGB9E5 sqrt input to R11G11B10F squared output), offset/equal-size fallbacks to the game network, when `libshaderc` is available |
 | `vk_window` | SDL offscreen window and Vulkan surface/device; presentation skips when unsupported |
 | `synth_guest_window` | Synthetic guest under an SDL offscreen window and clean frontend exit |
 | `synth_vk_guest_window` | Vulkan-importing synthetic guest under an SDL offscreen window |
@@ -264,7 +269,7 @@ Forty-three tests (profile build):
 | `launcher_list` | Launcher profile discovery and runtime resolution |
 | `launcher_ui` | Launcher window, renderer and two UI frames under the dummy video driver |
 | `launcher_saves` | Save backup and delete confined to the game folder |
-| `launcher_settings` | Per-game settings become the runtime environment (fps, render scale, mute) |
+| `launcher_settings` | Per-game settings become the runtime environment (fps, render scale, mute, present upscaler and FSR 1 sharpness, game's upscaler and Game FSR 1 sharpness) |
 
 The NVN draw tests use shaders compiled by the system's shaderc library at test
 time; no game shader data is needed. `libshaderc_shared.so.1` is optional: the
@@ -298,6 +303,11 @@ It is a local package, not a signed release repository.
 | `NX_VK_VALIDATION=1` | Enable `VK_LAYER_KHRONOS_validation` when installed |
 | `NX_VK_ALLOW_CPU=1` | Allow llvmpipe for diagnostics (not a supported game path) |
 | `NX_OSD=0` | Disable the top-right performance overlay (FPS, CPU%, GPU%, memory) in the Linux window |
+| `DM_PRESENT_UPSCALE=off\|nearest\|bicubic\|fsr1` | Present-path spatial upscaler in the Linux window (default `off`, bilinear; read live) |
+| `DM_PRESENT_SHARPNESS=<stops>` | FSR 1 RCAS sharpness (0 strongest, default 0.25, larger softer; used with `fsr1`) |
+| `DM_UPSCALER=game\|linear\|fsr1\|probe` | Replaces a profile-named NDSR tensor-network upscaler stage on the Linux NVN replay with a bilinear scale, AMD FSR 1, or logs the stage and keeps the network (`metalfx` warns and keeps the network) |
+| `DM_UPSCALER_SHARPNESS=<stops>` | Game FSR 1 RCAS sharpness for `DM_UPSCALER=fsr1` (0 strongest, default 0.25, up to 8) |
+| `DM_UPSCALER_KEYS=<keys>` | Diagnostic comma-separated 16-digit shader keys replacing the profile's `DM_GAME_UPSCALER_KEYS` for `DM_UPSCALER=probe\|linear\|fsr1` |
 | `SDL_VIDEODRIVER=dummy` | Headless front end |
 | `DM_GAME` / `GAME` | Profile selection for the legacy tools |
 | `DM_NVN_*`, `DM_*` | Existing host diagnostic switches, where the corresponding service is linked |

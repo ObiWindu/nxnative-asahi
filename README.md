@@ -51,7 +51,10 @@ Implemented and exercised by the Linux build:
   uniforms, storage buffers, storage images, compute dispatches, alpha tests,
   logic operations, Porter-Duff advanced blending, geometry shaders (one
   variant per input topology), tessellation, 2D-array/cube/3D textures, MSAA
-  resolve, guest texture readback and swapchain presentation;
+  resolve, guest texture readback and swapchain presentation with selectable
+  nearest, bicubic (Catmull-Rom) and AMD FSR 1 (EASU + RCAS, with sharpness)
+  present upscaling, plus optional replacement of a game's own NDSR tensor-network
+  upscaler compute stage with a linear or FSR 1 compute scale on Honeykrisp;
 - guest-facing Vulkan interception for titles that ship a Vulkan loader;
 - SDL3 audio through PipeWire/ALSA for `AudioOut` and `OutputStream`, with a
   timed silent fallback;
@@ -61,8 +64,10 @@ Implemented and exercised by the Linux build:
   cover-art library rail and Library / Builds / Settings / Saves tabs, plus a
   lightweight SDL3 fallback (`nxnative-launcher`); both offer game library
   discovery, in-app NSP/NUP/dump compilation with live progress, global and
-  per-game settings/profiles (FPS target/hold, 3D render scale, fullscreen,
-  HDR, mute, network, extra env), local save `.tar.gz` backup/restore, local
+  per-game settings/profiles (FPS target/hold, 3D render scale, present
+  upscaler and FSR 1 sharpness, game's upscaler and Game FSR 1 sharpness,
+  fullscreen, HDR, mute, network, extra env),
+  local save `.tar.gz` backup/restore, local
   user management, and AArch64 AppImage packaging
   (`packaging/build_appimage.sh`);
 - a Linux-native preparation path for NSP folders, Switch 2 `.nup` containers

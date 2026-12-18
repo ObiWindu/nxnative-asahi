@@ -80,6 +80,8 @@ typedef struct {
     char id[32], name[160], dir[1600], runtime[1800], runtime_note[200];
     int has_files, has_runtime;
     int fps, scale_index, mute;
+    int upscale_index, sharpness_index;
+    int game_upscale_index, game_sharpness_index;
 } game_t;
 
 static game_t *games;
@@ -148,8 +150,19 @@ static int tsv_value(const char *path, const char *key, char *out, size_t n) {
 static void settings_path(const game_t *g, char *out, size_t n) {
     snprintf(out, n, "%s/%s.conf", cfg_root(), g->id);
 }
+static const char *const upscale_labels[4] = {"Standard (bilinear)", "Nearest neighbor", "Bicubic (Catmull-Rom)", "AMD FSR 1 (EASU + RCAS)"};
+static const char *const upscale_values[4] = {"off", "nearest", "bicubic", "fsr1"};
+static const char *const game_upscale_labels[3] = {"Game's own", "Linear (bilinear)", "AMD FSR 1 (EASU + RCAS)"};
+static const char *const game_upscale_values[3] = {"game", "linear", "fsr1"};
+static const char *const sharpness_labels[5] = {"0.00 (max)", "0.25 (default)", "0.50 (soft)", "1.00 (softer)", "2.00 (very soft)"};
+static const float sharpness_values[5] = {0.0f, 0.25f, 0.5f, 1.0f, 2.0f};
+static const char *upscale_label(int i) { return upscale_labels[i < 0 ? 0 : i > 3 ? 3 : i]; }
+static const char *game_upscale_label(int i) { return game_upscale_labels[i < 0 ? 0 : i > 2 ? 2 : i]; }
+static const char *sharpness_label(int i) { return sharpness_labels[i < 0 ? 1 : i > 4 ? 4 : i]; }
 static void settings_load(game_t *g) {
     g->fps = 0; g->scale_index = 0; g->mute = 0;   // default: game's own frame rate, 1.0, sound on
+    g->upscale_index = 0; g->sharpness_index = 1;  // Standard upscale, FSR 1 sharpness 0.25 stops
+    g->game_upscale_index = 0; g->game_sharpness_index = 1;  // Game's own upscaler, FSR 1 sharpness 0.25 stops
     char p[1300], line[256];
     settings_path(g, p, sizeof p);
     FILE *f = fopen(p, "r");
@@ -160,16 +173,26 @@ static void settings_load(game_t *g) {
             if (!strcmp(k, "fps")) g->fps = atoi(v);
             else if (!strcmp(k, "scale")) g->scale_index = atoi(v);
             else if (!strcmp(k, "mute")) g->mute = atoi(v);
+            else if (!strcmp(k, "upscale")) g->upscale_index = atoi(v);
+            else if (!strcmp(k, "sharpness")) g->sharpness_index = atoi(v);
+            else if (!strcmp(k, "game_upscale")) g->game_upscale_index = atoi(v);
+            else if (!strcmp(k, "game_sharpness")) g->game_sharpness_index = atoi(v);
         }
     }
     fclose(f);
+    if (g->upscale_index < 0 || g->upscale_index > 3) g->upscale_index = 0;
+    if (g->sharpness_index < 0 || g->sharpness_index > 4) g->sharpness_index = 1;
+    if (g->game_upscale_index < 0 || g->game_upscale_index > 2) g->game_upscale_index = 0;
+    if (g->game_sharpness_index < 0 || g->game_sharpness_index > 4) g->game_sharpness_index = 1;
 }
 static void settings_save(const game_t *g) {
     char p[1300];
     settings_path(g, p, sizeof p);
     FILE *f = fopen(p, "w");
     if (!f) { set_status("Cannot write %s", p); return; }
-    fprintf(f, "fps=%d\nscale=%d\nmute=%d\n", g->fps, g->scale_index, g->mute);
+    fprintf(f, "fps=%d\nscale=%d\nmute=%d\nupscale=%d\nsharpness=%d\ngame_upscale=%d\ngame_sharpness=%d\n",
+            g->fps, g->scale_index, g->mute, g->upscale_index, g->sharpness_index,
+            g->game_upscale_index, g->game_sharpness_index);
     fclose(f);
     set_status("Settings saved");
 }
@@ -521,6 +544,20 @@ static char **env_build(const game_t *g, char **buf, int *n) {
     }
     if (g->fps) { snprintf(tmp, sizeof tmp, "DM_FPS_TARGET=%d", g->fps); v[(*n)++] = strdup(tmp); }
     if (g->scale_index != 0) { snprintf(tmp, sizeof tmp, "DM_RENDER_SCALE=%.2f", scale_values[g->scale_index]); v[(*n)++] = strdup(tmp); }
+    if (g->upscale_index > 0 && g->upscale_index < 4) {
+        snprintf(tmp, sizeof tmp, "DM_PRESENT_UPSCALE=%s", upscale_values[g->upscale_index]); v[(*n)++] = strdup(tmp);
+        if (g->upscale_index == 3) {
+            int si = g->sharpness_index < 0 ? 1 : g->sharpness_index > 4 ? 4 : g->sharpness_index;
+            snprintf(tmp, sizeof tmp, "DM_PRESENT_SHARPNESS=%.2f", sharpness_values[si]); v[(*n)++] = strdup(tmp);
+        }
+    }
+    if (g->game_upscale_index > 0 && g->game_upscale_index < 3) {
+        snprintf(tmp, sizeof tmp, "DM_UPSCALER=%s", game_upscale_values[g->game_upscale_index]); v[(*n)++] = strdup(tmp);
+        if (g->game_upscale_index == 2) {
+            int si = g->game_sharpness_index < 0 ? 1 : g->game_sharpness_index > 4 ? 4 : g->game_sharpness_index;
+            snprintf(tmp, sizeof tmp, "DM_UPSCALER_SHARPNESS=%.2f", sharpness_values[si]); v[(*n)++] = strdup(tmp);
+        }
+    }
     if (g->mute) v[(*n)++] = strdup("DM_AUDIO_MUTE=1");
     {   // the chosen user (the picker in the UI, or the launcher preference): DM_USER for slot > 0;
         // the game's nxnative.env below still wins, as it does over the preference in the picker
@@ -721,11 +758,15 @@ static void draw_settings(SDL_Renderer *r, int w, int h) {
     if (!ngames) return;
     game_t *g = &games[selected];
     text(r, 24, 84, 1.2f, 150, 160, 180, g->name);
-    const char *rows[3], *vals[3];
+    const char *rows[7], *vals[7];
     rows[0] = "Frame rate"; vals[0] = fps_label(g->fps);
     rows[1] = "Render scale"; vals[1] = scale_label(g->scale_index);
     rows[2] = "Mute audio"; vals[2] = g->mute ? "on" : "off";
-    for (int i = 0; i < 3; i++) {
+    rows[3] = "Present upscaler"; vals[3] = upscale_label(g->upscale_index);
+    rows[4] = "FSR 1 sharpness"; vals[4] = g->upscale_index == 3 ? sharpness_label(g->sharpness_index) : "FSR 1 only";
+    rows[5] = "Game's upscaler"; vals[5] = game_upscale_label(g->game_upscale_index);
+    rows[6] = "Game FSR 1 sharpness"; vals[6] = g->game_upscale_index == 2 ? sharpness_label(g->game_sharpness_index) : "FSR 1 only";
+    for (int i = 0; i < 7; i++) {
         float y = 150 + 56 * (float)i;
         if (i == settings_row) rect(r, 20, y - 8, (float)w - 40, 48, 52, 82, 124, 255);
         text(r, 36, y, 1.4f, 235, 238, 250, rows[i]);
@@ -882,8 +923,8 @@ static int run_ui(void) {
             if (q || esc) running = 0;
         } else if (view == 1) {
             if (ngames) {
-                if (up) settings_row = (settings_row + 2) % 3;
-                if (down) settings_row = (settings_row + 1) % 3;
+                if (up) settings_row = (settings_row + 6) % 7;
+                if (down) settings_row = (settings_row + 1) % 7;
                 game_t *g = &games[selected];
                 int dir = right ? 1 : left ? -1 : 0;
                 if (dir) {
@@ -892,7 +933,17 @@ static int run_ui(void) {
                         k = (k + dir + 4) % 4; g->fps = fps_values[k];
                     } else if (settings_row == 1) {
                         g->scale_index = (g->scale_index + dir + 5) % 5;
-                    } else g->mute = !g->mute;
+                    } else if (settings_row == 2) {
+                        g->mute = !g->mute;
+                    } else if (settings_row == 3) {
+                        g->upscale_index = (g->upscale_index + dir + 4) % 4;
+                    } else if (settings_row == 4) {
+                        g->sharpness_index = (g->sharpness_index + dir + 5) % 5;
+                    } else if (settings_row == 5) {
+                        g->game_upscale_index = (g->game_upscale_index + dir + 3) % 3;
+                    } else {
+                        g->game_sharpness_index = (g->game_sharpness_index + dir + 5) % 5;
+                    }
                 }
             }
             if (PRESS(SDL_SCANCODE_S)) settings_save(&games[selected]);

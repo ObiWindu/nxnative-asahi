@@ -16,6 +16,8 @@
 #include "nvn_aniso.h"
 #include "nvn_vk_state.h"
 #include "nvn_spv_builtin.h"
+#include "nvn_upscaler_spv.h"
+#include "nvn_upscaler.h"
 #include "graphics/vulkan/nx_vk.h"
 #include "memory/nx_mem.h"
 #include "platform/linux/nx_front.h"
@@ -3890,6 +3892,12 @@ static int upload_guest_texture_impl(const tex_t *t, tex_ent *e) {
     e->up_valid = 1; e->up_flush = up_flush; e->up_flush_epoch = up_epoch; e->up_size = (size_t)t->L.size;
     return 0;
 }
+
+// DM_UPSCALER switches, read by nvn_upscaler.inc (kept here so the source
+// scan of env_switches.tsv sees the names in the tracked replay file).
+static const char *nvn_up_env_mode(void) { return nx_env("DM_UPSCALER"); }
+static const char *nvn_up_env_sharpness(void) { return nx_env("DM_UPSCALER_SHARPNESS"); }
+static const char *nvn_up_env_keys(void) { return nx_env("DM_UPSCALER_KEYS"); }
 
 #include "nvn_vk_draw.inc"
 

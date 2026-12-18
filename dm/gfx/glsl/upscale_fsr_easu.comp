@@ -1,0 +1,50 @@
+#version 450
+
+// DM_UPSCALER=fsr1, pass 1: AMD FSR 1 EASU from the game upscaler network's
+// sqrt(linear) RGB9E5 input into an RGBA16F intermediate of the output size.
+// The rectangles start at the texture origin; the gather is clamped to the
+// input viewport so a smaller input rectangle does not sample outside it.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D mid;
+layout(push_constant) uniform P {
+    vec2 in_view;
+    vec2 in_size;
+    vec2 out_size;
+} p;
+
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx_a.h"
+
+AF4 FsrEasuGatherF(AF2 q, int comp) {
+    vec2 size = vec2(textureSize(src, 0));
+    vec2 at = q * size - 0.5;
+    ivec2 i0 = ivec2(floor(at));
+    ivec2 i1 = i0 + ivec2(1);
+    ivec2 lo = ivec2(0);
+    ivec2 hi = ivec2(p.in_view) - 1;
+    vec4 t0 = texelFetch(src, clamp(ivec2(i0.x, i1.y), lo, hi), 0);
+    vec4 t1 = texelFetch(src, clamp(ivec2(i1.x, i1.y), lo, hi), 0);
+    vec4 t2 = texelFetch(src, clamp(ivec2(i1.x, i0.y), lo, hi), 0);
+    vec4 t3 = texelFetch(src, clamp(ivec2(i0.x, i0.y), lo, hi), 0);
+    if (comp == 0) return AF4(t0.r, t1.r, t2.r, t3.r);
+    if (comp == 1) return AF4(t0.g, t1.g, t2.g, t3.g);
+    return AF4(t0.b, t1.b, t2.b, t3.b);
+}
+
+#define FSR_EASU_F 1
+AF4 FsrEasuRF(AF2 q) { return FsrEasuGatherF(q, 0); }
+AF4 FsrEasuGF(AF2 q) { return FsrEasuGatherF(q, 1); }
+AF4 FsrEasuBF(AF2 q) { return FsrEasuGatherF(q, 2); }
+#include "ffx_fsr1.h"
+
+void main() {
+    AU2 ip = AU2(gl_GlobalInvocationID.xy);
+    if (ip.x >= uint(p.out_size.x) || ip.y >= uint(p.out_size.y)) return;
+    AU4 c0, c1, c2, c3;
+    FsrEasuCon(c0, c1, c2, c3, p.in_view.x, p.in_view.y, p.in_size.x, p.in_size.y, p.out_size.x, p.out_size.y);
+    AF3 c;
+    FsrEasuF(c, ip, c0, c1, c2, c3);
+    imageStore(mid, ivec2(ip), vec4(c, 1.0));
+}

@@ -59,10 +59,11 @@ Breath of the Wild renders 1280x720 in handheld mode. Docked it renders its worl
 - **When to change it:** turn it on if the picture looks soft and the device has GPU time to spare: on a Mac, or on an iPhone in handheld mode at 30 fps. For long sessions at 60 fps on an iPhone leave it at Standard.
 - **Cost:** more GPU time each frame, which can increase heat on an iPhone. [Breath of the Wild's measurements](../dm/games/01007EF00011E000/README.md#upscaling-current) cover Mac and iPhone; the matching iPhone Standard run and MetalFX's share of the thermal cost remain unmeasured. Nothing changes while the game's picture is as large as the screen. Unsupported devices and sizes use Standard scaling.
 - **On the Mac:** choose **MetalFX** under **Upscaling** in the [settings window](#the-mac-settings-window)'s Advanced settings, or set `DM_PRESENT_UPSCALE=metalfx` in its `env.txt` (off by default). It helps in a large window or on a 4K screen.
+- **On Linux (Honeykrisp):** the Qt and SDL launchers offer **Present upscaler** with **Standard (bilinear)**, **Nearest neighbor**, **Bicubic (Catmull-Rom)** and **AMD FidelityFX FSR 1 (EASU + RCAS)**, plus **FSR 1 sharpness** in stops (0 is strongest, 0.25 is AMD's default, larger values soften). They set `DM_PRESENT_UPSCALE` and `DM_PRESENT_SHARPNESS` and apply to a picture smaller than its window; the spatial filters run on Honeykrisp in the present pass. Temporal/tensor upscalers such as DLSS, XeSS, FSR 3.1 and MetalFX are not available there. The mechanism is [Present upscalers in the Linux Vulkan window](reference/rendering.md#present-upscalers-in-the-linux-vulkan-window).
 
 ### Game's upscaler
 
-Shown only for games that upscale their own picture with a network of their own before the app sees it: agl's NDSR network, in Donkey Kong Bananza and Splatoon Raiders. **Game's own**, the default, keeps the game's upscaler. **MetalFX** replaces it with Apple's MetalFX spatial scaler: the same input and output sizes, at a fraction of the GPU time, but Apple's scaler's picture rather than the game's.
+Shown on the Mac and iPhone/iPad only for games that upscale their own picture with a network of their own before the app sees it: agl's NDSR network, in Donkey Kong Bananza and Splatoon Raiders. **Game's own**, the default, keeps the game's upscaler. **MetalFX** replaces it with Apple's MetalFX spatial scaler: the same input and output sizes, at a fraction of the GPU time, but Apple's scaler's picture rather than the game's.
 
 ```mermaid
 flowchart LR
@@ -75,6 +76,7 @@ flowchart LR
 
 - **When to change it:** when the game falls short of its frame rate in busy scenes because of GPU time: Donkey Kong Bananza's upscaler is the largest single piece of a heavy frame on an M1 (3.5-5 ms of about 24 in handheld mode). Compare the look side by side before keeping it.
 - **Cost:** none in GPU time (it saves 2.5-4 ms a frame in that case); the picture is Apple's scaler's rather than the game's. Frames where the game renders at its output size are not upscaled and keep the game's shader either way. Devices without MetalFX keep the game's upscaler.
+- **On Linux (Honeykrisp):** the Qt and SDL launchers offer **Game's upscaler** with **Game's own**, **Linear (bilinear)** and **AMD FidelityFX FSR 1 (EASU + RCAS)**, plus **Game FSR 1 sharpness** in stops (0 is strongest, 0.25 is AMD's default, larger values soften), setting `DM_UPSCALER` and `DM_UPSCALER_SHARPNESS`. At a game's NDSR compute dispatch whose key its profile names, Honeykrisp replaces the tensor-network stage with a compute bilinear scale or FSR 1 (EASU into an RGBA16F image, then RCAS) in the network's square-root colour space, squaring the linear output; unsupported encodings, shapes or rectangles, or a non-upscale dispatch, keep the game's network. Games whose profile names no NDSR shader simply keep their own frame path, and NVN2 DLSS evaluations (`nvnCommandBufferEvaluateDlss`) are not implemented in the Linux replay so they stay unchanged. `DM_UPSCALER=metalfx` from a Mac/iOS settings file is reported as unavailable and keeps the game's network. The mechanism is [A game's own NDSR upscaler replaced on Honeykrisp](reference/rendering.md#a-games-own-ndsr-upscaler-replaced-on-honeykrisp).
 - **Not the same as [Upscaling](#upscaling):** that one scales the finished picture, HUD included, to the screen; this one replaces the game's own step inside the frame. Both can be on.
 
 ### Game language
@@ -279,8 +281,10 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Rumble strength | `DM_RUMBLE_GAIN` | `0` to `3` |
 | Rumble cutoff | `DM_RUMBLE_MIN` | `0` to `0.9` |
 | Press a button to join | `DM_PAD_PRESS_TO_JOIN` | `1`, `0` |
-| Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |
-| Game's upscaler | `DM_UPSCALER` | `game`, `metalfx` |
+| Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` (Mac/iOS); `off`, `nearest`, `bicubic`, `fsr1` (Linux Honeykrisp) |
+| FSR 1 sharpness | `DM_PRESENT_SHARPNESS` | stops, `0` strongest to `2.0` softer (Linux Honeykrisp; default `0.25`) |
+| Game's upscaler | `DM_UPSCALER` | `game`, `metalfx` (Mac/iOS); `game`, `linear`, `fsr1` (Linux Honeykrisp; `probe` diagnostic) |
+| Game FSR 1 sharpness | `DM_UPSCALER_SHARPNESS` | stops, `0` strongest to `2.0` softer in the launchers (the host accepts `0` to `8`; default `0.25`; Linux Honeykrisp) |
 | Frame buffering | `DM_PRESENT_SNAP` | `1`, `0` |
 | Metal 4 pipelines | `DM_PSO_MTL4` | `1`, `0` |
 | Pipeline prebuild | `DM_PSO_PREBUILD` | `1`, `0` |

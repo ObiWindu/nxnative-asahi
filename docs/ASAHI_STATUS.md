@@ -85,7 +85,8 @@ The same claim discipline applies to everything the tests cover; see
   (near-black surfaces, cream accent, centred Library / Builds / Settings /
   Saves tabs, a full-bleed key-art hero and a cover-art library rail), and the
   SDL3 fallback keeps the table view with keyboard navigation. Both scan the
-  game library, offer per-game settings (frame rate, render scale, mute), local
+  game library, offer per-game settings (frame rate, render scale, present
+  upscaler, FSR 1 sharpness, game's upscaler, Game FSR 1 sharpness, mute), local
   users (the F3 picker: select/add/rename over the host's `<save>.users`
   registry, passed to the game as `DM_USER`), local save
   backup/restore/delete, and launch with the prepared game folder and
@@ -132,9 +133,16 @@ The same claim discipline applies to everything the tests cover; see
   - direct and indirect compute dispatches from translated SPIR-V with
     SSBO/image/UBO bindings, `imageStore` and storage-buffer copy-back to guest
     memory; indirect counts are bounds-checked against device limits;
+  - optional replacement of a game's own NDSR tensor-network upscaler compute
+    stage with a Honeykrisp bilinear (`linear`) or AMD FSR 1 EASU+RCAS (`fsr1`)
+    compute scale via `DM_UPSCALER` / `DM_UPSCALER_SHARPNESS` (falling back to
+    the game's shader on unsupported shapes, encodings or rectangles), plus
+    `probe` logging;
   - presentation through a Vulkan swapchain created from the SDL3 window
-    (letterboxed blit), plus a headless path that reports "no surface" instead
-    of pretending to present.
+    (letterboxed blit, exposure colour conversion, and selectable nearest,
+    Catmull-Rom bicubic and AMD FSR 1 EASU+RCAS spatial upscaling with RCAS
+    sharpness via `DM_PRESENT_UPSCALE` / `DM_PRESENT_SHARPNESS`), plus a
+    headless path that reports "no surface" instead of pretending to present.
 
 The NVN replay is deliberately fail-closed: unsupported stage combinations,
 bindless pool bindings and unknown reflection kinds produce a `[RED]` line and
@@ -182,14 +190,15 @@ the 42–65 s window, 0 red lines). The SDL offscreen and headless surface tests
 | `nvn_alpha` | Alpha test with one program and four functions: LESS/GREATER keep the matching half, ALWAYS/NEVER keep both/none; also proves the reference and function are in the pipeline key |
 | `nvn_logicop` | Logic operations over a blue clear: COPY, AND, OR, XOR, INVERT and COPY_INVERTED give their Vulkan results, and a logic op wins over an enabled blend |
 | `nvn_advblend` | Porter-Duff advanced modes (ZERO/SRC/DST/SRC_OVER both premultiplied and not/PLUS/SRC_IN) give the fixed-function results |
-| `vk_present` | Swapchain blit/present path on a `VK_EXT_headless_surface`; skips when the driver cannot present to one |
+| `vk_present` | Swapchain blit/present path on a `VK_EXT_headless_surface`, including encoded colour, exposure and nearest/bicubic/FSR 1 upscaling with sharpness and flip; skips when the driver cannot present to one |
+| `nvn_upscaler_linear` / `nvn_upscaler_fsr1` | Synthetic NDSR-like NVN compute dispatch (RGB9E5 sqrt input to R11G11B10F squared output) replaced by the linear or FSR 1 compute scaler, with offset/equal-size fallback to the game network; skips when `libshaderc` is missing |
 | `vk_window` | SDL offscreen window, Vulkan surface and device; skips presentation when the surface cannot present |
 | `synth_guest_window` | The synthetic guest under a real SDL offscreen window; frontend exits when `nnMain` returns |
 | `synth_vk_guest_window` | The Vulkan-importing synthetic guest under the offscreen window |
 | `launcher_list` | The launcher discovers the repository profiles and their runtime path |
 | `launcher_ui` | Launcher window, renderer and two UI frames under `SDL_VIDEODRIVER=dummy` |
 | `launcher_saves` | Save backup and delete confined to the game folder |
-| `launcher_settings` | Per-game settings become the runtime environment (fps, render scale, mute) |
+| `launcher_settings` | Per-game settings become the runtime environment (fps, render scale, mute, present upscaler and FSR 1 sharpness, game's upscaler and Game FSR 1 sharpness) |
 | `launcher_users` | Local users: registry read/write in the host format, preference, `DM_USER` at launch, corrupt-registry fallback |
 
 The launcher UI is exercised through SDL's dummy driver. The Vulkan blit and

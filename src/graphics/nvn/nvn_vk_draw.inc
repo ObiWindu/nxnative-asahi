@@ -2686,12 +2686,12 @@ static VkImageView dref_view_for(VkCommandBuffer cb, tex_ent *te, const nvn_desc
     return tw->view;
 }
 
-static tex_ent *texid_image(int id, VkImageViewType type, VkImageView *view, const feedback_draw *draw) {
+static tex_ent *texid_image(int id, VkImageViewType type, VkImageView *view, const feedback_draw *draw, VkFormat *fmt_out) {
     uint64_t _tt = prof_start();
     uint64_t ep0 = atomic_load_explicit(&g_tid_epoch, memory_order_acquire);
     // A miss reason for the counters below; a hit returns before fast_miss.
     int miss_reason = (ep0 & 1) ? TEXID_MISS_EPOCH : TEXID_MISS_NO_ENTRY;
-    if (!(ep0 & 1)) {
+    if (!fmt_out && !(ep0 & 1)) {
         int slot = id & (TID_FAST_N - 1);
         uint32_t sg = atomic_load_explicit(&g_tid_slot_gen[slot], memory_order_acquire);
         tid_fast_ent *fc = &g_tid_fast[slot];
@@ -2806,13 +2806,15 @@ fast_miss:
     const view_t *sampled = has_view ? &sampled_copy : NULL;
     e = feedback_sample(draw, e, sampled, type);
     if (!e) return NULL;
+    VkFormat actual_fmt = e->fmt;
     if (!sampled && (type == e->view_type || type == VK_IMAGE_VIEW_TYPE_MAX_ENUM) && e->plain_view_state == 1) {
         *view = e->view;
         if (!*view) return NULL;
     } else {
-        *view = cached_view(e, sampled, NULL, 1, type);
+        *view = cached_view(e, sampled, &actual_fmt, 1, type);
         if (!*view) return NULL;
     }
+    if (fmt_out) *fmt_out = actual_fmt;
     if (e == e_pre && !(locked_ep & 1)) {
         // The resolved entry's serial (an alias resolves to its owner): the
         // fast path compares it against the slot's current serial, so a
@@ -3027,7 +3029,7 @@ static int nvn_direct_array_image(VkCommandBuffer cb, int stage, const nvn_refl_
         int tid = (int)(h & 0xfffff) + g_st.tex_base;
         int sid = (int)(h >> 20) + (slot >= NVN_SEPTEX_SLOT0 ? 0 : g_st.samp_base);
         if ((h >> 20) == 0) sid = 0;
-        tex_ent *te = texid_image(tid, desc->view_type, &out->imageView, feedback);
+        tex_ent *te = texid_image(tid, desc->view_type, &out->imageView, feedback, NULL);
         if (!te) {
             LOG("[RED] [nvn/vk] array texture id %d (slot %d) is not registered", tid, slot);
             return -1;
@@ -4164,7 +4166,7 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
                 uint32_t h = 0;
                 if (ubo_handle(st, r->reg, r->off, &h) != 0) { LOG("[RED] [nvn/vk] bindless texture handle at stage %d c[%d]+%#x is not in a bound uniform buffer", st, r->reg, r->off); ok = 0; break; }
                 int tid = (int)(h & 0xfffff) + g_st.tex_base;
-                tex_ent *te = texid_image(tid, d->view_type, &iv, &feedback);
+                tex_ent *te = texid_image(tid, d->view_type, &iv, &feedback, NULL);
                 if (!te) { LOG("[RED] [nvn/vk] bindless texture id %d is not registered", tid); ok = 0; break; }
                 iv = dref_view_for(cb, te, d, d->view_type, iv, dref_in_pass(te, &feedback));
                 if (nvn_image_use_add(image_uses, &nimage_uses, total, te, 0) != 0) { ok = 0; break; }
@@ -4201,7 +4203,7 @@ static void nvkd_draw_common(const prog_t *const stg[6], int indexed, const p_dr
                         break;
                     }
                     int tid = (int)(h & 0xfffff) + g_st.tex_base;
-                    tex_ent *te = texid_image(tid, d->view_type, &iv, &feedback);
+                    tex_ent *te = texid_image(tid, d->view_type, &iv, &feedback, NULL);
                     if (!te) { LOG("[RED] [nvn/vk] texture id %d (slot %d) is not registered", tid, r->reg); ok = 0; break; }
                     iv = dref_view_for(cb, te, d, d->view_type, iv, dref_in_pass(te, &feedback));
                     {
@@ -5011,6 +5013,8 @@ static int compute_defer_outputs(const ssbo_out *outputs, int count) {
     return 1;
 }
 
+#include "nvn_upscaler.inc"
+
 static void nvkd_dispatch(const p_dispatch *d) {
     if (++g_draw_use_epoch == 0) g_draw_use_epoch = 1;
     const VkPhysicalDeviceLimits *const vk_limits = &g_vk.caps.props.limits;
@@ -5049,6 +5053,7 @@ static void nvkd_dispatch(const p_dispatch *d) {
     }
     g_st.dispatch[0] = groups[0]; g_st.dispatch[1] = groups[1]; g_st.dispatch[2] = groups[2];
     if (!groups[0] || !groups[1] || !groups[2]) return;
+    if (nvn_up_active() && nvn_upscaler_dispatch(&pv->sh[5], d)) return;
     if (!pv->cpipe) {
         VkComputePipelineCreateInfo ci = {0};
         ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -5322,7 +5327,7 @@ static void nvkd_dispatch(const p_dispatch *d) {
                 }
                 sm = sampler_get_for(sid, db);
             }
-            tex_ent *te = texid_image(tid, db->view_type, &iv, NULL);
+            tex_ent *te = texid_image(tid, db->view_type, &iv, NULL, NULL);
             if (!te) { LOG("[RED] [nvn/vk] compute bindless texture id %d is not registered", tid); ok = 0; break; }
             iv = dref_view_for(cb, te, db, db->view_type, iv, 0);
             if (nvn_image_use_add(images, &nimg, desc_total, te, 0) != 0) { ok = 0; break; }
@@ -5339,7 +5344,7 @@ static void nvkd_dispatch(const p_dispatch *d) {
                     sm = sampler_get_for(sid, db);
                 if (db->type != VK_DESCRIPTOR_TYPE_SAMPLER) {
                     int tid = (int)(h & 0xfffff) + g_st.tex_base;
-                    tex_ent *te = texid_image(tid, db->view_type, &iv, NULL);
+                    tex_ent *te = texid_image(tid, db->view_type, &iv, NULL, NULL);
                     if (!te) { LOG("[RED] [nvn/vk] compute texture id %d is not registered", tid); ok = 0; break; }
                     iv = dref_view_for(cb, te, db, db->view_type, iv, 0);
                     if (nvn_image_use_add(images, &nimg, desc_total, te,
@@ -6608,7 +6613,7 @@ static void draw_tex_record(const p_draw_tex *c) {
     int sid = (c->h >> 20) ? (int)(c->h >> 20) + g_st.samp_base : 0;
     if ((g_compute_write_count || g_submitted_compute_batches || g_sample_reports_pending) && compute_texture_ranges_changed()) sub_flush();
     VkImageView src_view = VK_NULL_HANDLE;
-    tex_ent *src = texid_image(tid, VK_IMAGE_VIEW_TYPE_2D, &src_view, NULL);
+    tex_ent *src = texid_image(tid, VK_IMAGE_VIEW_TYPE_2D, &src_view, NULL, NULL);
     if (!src) {
         LOG("[RED] [nvn/vk] DrawTexture: texture id %d (handle %#llx) is not registered",
             tid, (unsigned long long)c->h);

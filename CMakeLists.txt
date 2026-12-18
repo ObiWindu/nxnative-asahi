@@ -105,7 +105,7 @@ target_include_directories(nxnative_vk PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/dm/third_party/vulkan-headers/include
 )
-target_link_libraries(nxnative_vk PUBLIC nxnative_platform Vulkan::Vulkan Threads::Threads)
+target_link_libraries(nxnative_vk PUBLIC nxnative_platform Vulkan::Vulkan Threads::Threads m)
 
 # ---------------------------------------------------------------------------
 # Vulkan API interception for titles that ship a Vulkan loader.
@@ -188,7 +188,7 @@ target_compile_options(nxnative_nvn PRIVATE $<$<COMPILE_LANGUAGE:C>:-include${CM
 target_link_libraries(nxnative_nvn PUBLIC nxnative_core nxnative_vk nxnative_shader nxnative_memory nxnative_platform Threads::Threads m ${CMAKE_DL_LIBS})
 # Ninja's depfile misses the included implementation block; make it explicit.
 set_source_files_properties(src/graphics/nvn/nvn_vk.c PROPERTIES OBJECT_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_vk_draw.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_vk_state.h;${CMAKE_CURRENT_SOURCE_DIR}/dm/gfx/nvn/nvn_aniso.h")
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_vk_draw.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_vk_state.h;${CMAKE_CURRENT_SOURCE_DIR}/dm/gfx/nvn/nvn_aniso.h;${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_upscaler.h;${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_upscaler.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/nvn/nvn_upscaler_spv.h")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -268,6 +268,10 @@ if(NXNATIVE_BUILD_TESTS)
   target_link_libraries(t_vk_present PRIVATE nxnative_vk nxnative_memory nxnative_platform m)
   add_test(NAME vk_present COMMAND t_vk_present)
 
+  add_executable(t_upscaler tests/t_upscaler.c)
+  target_include_directories(t_upscaler PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME upscaler COMMAND t_upscaler)
+
   if(NXNATIVE_GAME)
     add_executable(t_audio_out tests/t_audio_out.c)
     target_link_libraries(t_audio_out PRIVATE
@@ -316,6 +320,11 @@ if(NXNATIVE_BUILD_TESTS)
     add_executable(t_nvn_compute_image tests/t_nvn_compute_image.c)
     target_link_libraries(t_nvn_compute_image PRIVATE nxnative_nvn ${CMAKE_DL_LIBS})
     add_test(NAME nvn_compute_image COMMAND t_nvn_compute_image)
+
+    add_executable(t_nvn_upscaler tests/t_nvn_upscaler.c)
+    target_link_libraries(t_nvn_upscaler PRIVATE nxnative_nvn ${CMAKE_DL_LIBS})
+    add_test(NAME nvn_upscaler_linear COMMAND t_nvn_upscaler linear)
+    add_test(NAME nvn_upscaler_fsr1 COMMAND t_nvn_upscaler fsr1)
 
     add_executable(t_nvn_cube tests/t_nvn_cube.c)
     target_link_libraries(t_nvn_cube PRIVATE nxnative_nvn ${CMAKE_DL_LIBS})

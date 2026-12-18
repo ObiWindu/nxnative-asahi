@@ -47,6 +47,12 @@ typedef struct {
     VkFence copied;
     uint64_t ticket;
     VkImageView expo_view;   // exposure-present source view (destroyed at slot reuse)
+    VkImageView up_src_view; // upscaler-present source view (destroyed at slot reuse)
+    VkImage up_mid;          // FSR 1 EASU intermediate image (sized to the destination rectangle)
+    VkDeviceMemory up_mid_mem;
+    VkImageView up_mid_view;
+    VkFramebuffer up_mid_fb;
+    uint32_t up_mid_w, up_mid_h;
     VkBuffer osd_buf;        // performance-overlay staging buffer (owned by the slot)
     VkDeviceMemory osd_mem;
     void *osd_map;
@@ -100,6 +106,20 @@ typedef struct {
     VkDeviceMemory expo_dump_mem;
     void *expo_dump_map;
     char expo_dump_path[600];
+    // Present upscaler pipelines (bicubic, FSR 1 EASU + RCAS) drawn into the
+    // exposure render pass's swapchain framebuffers; the EASU pass draws into
+    // a per-slot intermediate image.
+    VkDescriptorSetLayout fx_set_layout;
+    VkPipelineLayout fx_layout;
+    VkDescriptorPool fx_pool;
+    VkDescriptorSet fx_sets[4][2];
+    VkPipeline fx_bic_pipe;
+    VkPipeline fx_easu_pipe;
+    VkPipeline fx_rcas_pipe;
+    VkRenderPass fx_mid_rp;
+    int fx_ready;
+    VkSwapchainKHR fx_swapchain;
+    VkFormat fx_format;
     int hdr_mode_applied;   // DM_HDR mode (0/1/2) the current swapchain was created for (nx_vk.c HDR state)
     PFN_vkSetHdrMetadataEXT hdr_set_metadata;
     PFN_vkMapMemory2KHR map_memory2;

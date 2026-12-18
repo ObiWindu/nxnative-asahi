@@ -624,6 +624,10 @@ def default_settings() -> dict:
     return {
         "fps_mode": "60",          # "60", "30", "uncapped"
         "render_scale": 100,       # 50..100 (%)
+        "present_upscale": "off",  # off, nearest, bicubic, fsr1
+        "present_sharpness": DEFAULT_PRESENT_SHARPNESS,  # FSR 1 RCAS stops, hundredths (0..200 => 0..2.0)
+        "game_upscaler": "game",   # game, linear, fsr1 (NDSR game-upscaler replacement)
+        "game_sharpness": DEFAULT_GAME_SHARPNESS,  # DM_UPSCALER_SHARPNESS stops, hundredths (0..200)
         "fullscreen": False,
         "audio_mute": False,
         "hdr": False,
@@ -680,6 +684,32 @@ class ConfigStore:
         scale = int(cfg.get("render_scale", 100))
         if 50 <= scale < 100:
             env["DM_RENDER_SCALE"] = f"{scale / 100.0:.2f}"
+
+        upscaler = str(cfg.get("present_upscale", "off"))
+        if upscaler not in ("off", "nearest", "bicubic", "fsr1"):
+            upscaler = "off"
+        if upscaler != "off":
+            env["DM_PRESENT_UPSCALE"] = upscaler
+        if upscaler == "fsr1":
+            try:
+                sharpness = int(cfg.get("present_sharpness", DEFAULT_PRESENT_SHARPNESS))
+            except (TypeError, ValueError):
+                sharpness = DEFAULT_PRESENT_SHARPNESS
+            sharpness = max(0, min(200, sharpness))
+            env["DM_PRESENT_SHARPNESS"] = f"{sharpness / 100.0:.2f}"
+
+        game_upscaler = str(cfg.get("game_upscaler", "game"))
+        if game_upscaler not in ("game", "linear", "fsr1"):
+            game_upscaler = "game"
+        if game_upscaler != "game":
+            env["DM_UPSCALER"] = game_upscaler
+        if game_upscaler == "fsr1":
+            try:
+                game_sharpness = int(cfg.get("game_sharpness", DEFAULT_GAME_SHARPNESS))
+            except (TypeError, ValueError):
+                game_sharpness = DEFAULT_GAME_SHARPNESS
+            game_sharpness = max(0, min(200, game_sharpness))
+            env["DM_UPSCALER_SHARPNESS"] = f"{game_sharpness / 100.0:.2f}"
 
         if cfg.get("fullscreen"):
             env["DM_FULLSCREEN"] = "1"
@@ -887,6 +917,51 @@ def format_scale_label(scale_pct: int, render_base: str) -> str:
         sh = max(1, int(round(bh * scale_pct / 100.0)))
         return f"{scale_pct}% ({sw}×{sh})"
     return f"{scale_pct}%"
+
+
+# Present-path spatial upscalers exposed by the Linux Honeykrisp host
+# (DM_PRESENT_UPSCALE, DM_PRESENT_SHARPNESS). Temporal/tensor upscalers such as
+# DLSS, XeSS, FSR 3.1 and MetalFX need motion/depth inputs or Apple/other GPU
+# blocks that Honeykrisp does not provide in the desktop present path.
+PRESENT_UPSCALERS = [
+    ("off", "Standard (bilinear)"),
+    ("nearest", "Nearest neighbor"),
+    ("bicubic", "Bicubic (Catmull-Rom)"),
+    ("fsr1", "AMD FidelityFX FSR 1 (EASU + RCAS)"),
+]
+DEFAULT_PRESENT_SHARPNESS = 25   # hundredths of a stop: 0.25 = AMD's default
+# The game's own NDSR tensor-network upscaler (Switch 2 titles whose profile
+# names its compute shaders) can be replaced at its compute dispatch on
+# Honeykrisp by a plain scale: linear bilinear or AMD FSR 1 (EASU + RCAS).
+GAME_UPSCALERS = [
+    ("game", "Game's own"),
+    ("linear", "Linear (bilinear)"),
+    ("fsr1", "AMD FidelityFX FSR 1 (EASU + RCAS)"),
+]
+DEFAULT_GAME_SHARPNESS = 25      # hundredths of a stop: 0.25 = AMD's default
+UPSCALE_TOOLTIP = (
+    "Scales the finished game picture to the window when it is smaller than the screen. "
+    "Bicubic and FSR 1 run on Honeykrisp's VkFragmentShader/VkSampler pipeline in the present pass."
+)
+GAME_UPSCALE_TOOLTIP = (
+    "Replaces a game's own NDSR tensor-network upscaler (used by some Switch 2 titles) "
+    "with a Honeykrisp compute scale inside the frame. Linear is a bilinear scale; "
+    "FSR 1 adds edge-adaptive EASU upscaling and RCAS sharpening. Games whose profile "
+    "names no NDSR shader keep their own frame path."
+)
+
+
+def format_sharpness_label(value: int) -> str:
+    stops = max(0, min(200, int(value))) / 100.0
+    if value == 0:
+        return "0.00 (maximum sharpening)"
+    if abs(value - DEFAULT_PRESENT_SHARPNESS) <= 1:
+        return f"{stops:.2f} stops (default)"
+    if stops < 0.625:
+        return f"{stops:.2f} stops (soft)"
+    if stops < 1.25:
+        return f"{stops:.2f} stop (softer)"
+    return f"{stops:.2f} stops (very soft)"
 
 
 def _status_color(status: str) -> str:
@@ -1167,7 +1242,7 @@ class GameSettingsDialog(QDialog):
         self.game = game
         self.cfg = cfg
         self.setWindowTitle(f"Options — {game.name}")
-        self.resize(580, 520)
+        self.resize(640, 740)
 
         per_game = cfg.data.get("per_game", {})
         existing = per_game.get(game.title_id) if isinstance(per_game, dict) else None
@@ -1236,6 +1311,62 @@ class GameSettingsDialog(QDialog):
         scale_row.addWidget(self.scale_lbl)
         form.addRow("Render scale", scale_row)
 
+        self.upscaler_combo = QComboBox()
+        for value, label in PRESENT_UPSCALERS:
+            self.upscaler_combo.addItem(label, value)
+        self.upscaler_combo.setToolTip(UPSCALE_TOOLTIP)
+        uidx = self.upscaler_combo.findData(initial.get("present_upscale", "off"))
+        self.upscaler_combo.setCurrentIndex(uidx if uidx >= 0 else 0)
+        form.addRow("Present upscaler", self.upscaler_combo)
+
+        self._sharpness_row = QHBoxLayout()
+        self.sharpness_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sharpness_slider.setRange(0, 200)
+        self.sharpness_slider.setSingleStep(5)
+        self.sharpness_slider.setTickInterval(25)
+        try:
+            initial_sharpness = int(initial.get("present_sharpness", DEFAULT_PRESENT_SHARPNESS))
+        except (TypeError, ValueError):
+            initial_sharpness = DEFAULT_PRESENT_SHARPNESS
+        self.sharpness_slider.setValue(max(0, min(200, initial_sharpness)))
+        self.sharpness_slider.setToolTip(
+            "FSR 1 RCAS sharpening in stops: 0 is strongest, 0.25 is AMD's default; larger values soften sharpening."
+        )
+        self.sharpness_lbl = QLabel(format_sharpness_label(self.sharpness_slider.value()))
+        self.sharpness_slider.valueChanged.connect(self._on_sharpness_changed)
+        self._sharpness_row.addWidget(self.sharpness_slider, 1)
+        self._sharpness_row.addWidget(self.sharpness_lbl)
+        form.addRow("FSR 1 sharpness", self._sharpness_row)
+        self.upscaler_combo.currentIndexChanged.connect(self._on_upscaler_changed)
+
+        self.game_upscaler_combo = QComboBox()
+        for value, label in GAME_UPSCALERS:
+            self.game_upscaler_combo.addItem(label, value)
+        self.game_upscaler_combo.setToolTip(GAME_UPSCALE_TOOLTIP)
+        guidx = self.game_upscaler_combo.findData(initial.get("game_upscaler", "game"))
+        self.game_upscaler_combo.setCurrentIndex(guidx if guidx >= 0 else 0)
+        form.addRow("Game's upscaler", self.game_upscaler_combo)
+
+        self._game_sharpness_row = QHBoxLayout()
+        self.game_sharpness_slider = QSlider(Qt.Orientation.Horizontal)
+        self.game_sharpness_slider.setRange(0, 200)
+        self.game_sharpness_slider.setSingleStep(5)
+        self.game_sharpness_slider.setTickInterval(25)
+        try:
+            initial_game_sharpness = int(initial.get("game_sharpness", DEFAULT_GAME_SHARPNESS))
+        except (TypeError, ValueError):
+            initial_game_sharpness = DEFAULT_GAME_SHARPNESS
+        self.game_sharpness_slider.setValue(max(0, min(200, initial_game_sharpness)))
+        self.game_sharpness_slider.setToolTip(
+            "Game FSR 1 RCAS sharpening in stops: 0 is strongest, 0.25 is AMD's default; larger values soften sharpening."
+        )
+        self.game_sharpness_lbl = QLabel(format_sharpness_label(self.game_sharpness_slider.value()))
+        self.game_sharpness_slider.valueChanged.connect(self._on_game_sharpness_changed)
+        self._game_sharpness_row.addWidget(self.game_sharpness_slider, 1)
+        self._game_sharpness_row.addWidget(self.game_sharpness_lbl)
+        form.addRow("Game FSR 1 sharpness", self._game_sharpness_row)
+        self.game_upscaler_combo.currentIndexChanged.connect(self._on_game_upscaler_changed)
+
         self.fullscreen_cb = QCheckBox("Start in fullscreen (DM_FULLSCREEN=1)")
         self.fullscreen_cb.setChecked(bool(initial.get("fullscreen", False)))
         self.fullscreen_cb.toggled.connect(self._update_preview)
@@ -1276,6 +1407,7 @@ class GameSettingsDialog(QDialog):
         btns.rejected.connect(self.reject)
         vbox.addWidget(btns)
 
+        self._sync_upscaler_controls()
         self._on_toggle_custom(has_custom)
         self._update_preview()
 
@@ -1285,6 +1417,32 @@ class GameSettingsDialog(QDialog):
 
     def _on_scale_changed(self, value: int) -> None:
         self.scale_lbl.setText(format_scale_label(value, self.game.render_base))
+        self._update_preview()
+
+    def _sync_upscaler_controls(self) -> None:
+        fsr = self.upscaler_combo.currentData() == "fsr1"
+        self.sharpness_slider.setEnabled(fsr)
+        if hasattr(self, "_sharpness_row"):
+            self._sharpness_row.setEnabled(fsr)
+        gfsr = self.game_upscaler_combo.currentData() == "fsr1"
+        self.game_sharpness_slider.setEnabled(gfsr)
+        if hasattr(self, "_game_sharpness_row"):
+            self._game_sharpness_row.setEnabled(gfsr)
+
+    def _on_upscaler_changed(self, _index: int = 0) -> None:
+        self._sync_upscaler_controls()
+        self._update_preview()
+
+    def _on_sharpness_changed(self, value: int) -> None:
+        self.sharpness_lbl.setText(format_sharpness_label(value))
+        self._update_preview()
+
+    def _on_game_upscaler_changed(self, _index: int = 0) -> None:
+        self._sync_upscaler_controls()
+        self._update_preview()
+
+    def _on_game_sharpness_changed(self, value: int) -> None:
+        self.game_sharpness_lbl.setText(format_sharpness_label(value))
         self._update_preview()
 
     def _apply_preset(self, fps_mode: str, scale: int) -> None:
@@ -1301,6 +1459,10 @@ class GameSettingsDialog(QDialog):
         return {
             "fps_mode": self.fps_combo.currentData(),
             "render_scale": self.scale_slider.value(),
+            "present_upscale": self.upscaler_combo.currentData(),
+            "present_sharpness": self.sharpness_slider.value(),
+            "game_upscaler": self.game_upscaler_combo.currentData(),
+            "game_sharpness": self.game_sharpness_slider.value(),
             "fullscreen": self.fullscreen_cb.isChecked(),
             "hdr": self.hdr_cb.isChecked(),
             "audio_mute": self.mute_cb.isChecked(),
@@ -1981,6 +2143,55 @@ class MainWindow(QMainWindow):
         scale_row.addWidget(self.set_scale_lbl)
         gform.addRow("Render scale", scale_row)
 
+        self.set_upscaler = QComboBox()
+        for value, label in PRESENT_UPSCALERS:
+            self.set_upscaler.addItem(label, value)
+        self.set_upscaler.setToolTip(UPSCALE_TOOLTIP)
+        self.set_upscaler.currentIndexChanged.connect(self._sync_upscaler_controls)
+        gform.addRow("Present upscaler", self.set_upscaler)
+
+        sharp_row = QHBoxLayout()
+        self.set_sharpness = QSlider(Qt.Orientation.Horizontal)
+        self.set_sharpness.setRange(0, 200)
+        self.set_sharpness.setSingleStep(5)
+        self.set_sharpness.setTickInterval(25)
+        self.set_sharpness.setToolTip(
+            "FSR 1 RCAS sharpening in stops: 0 is strongest, 0.25 is AMD's default; larger values soften sharpening."
+        )
+        self.set_sharpness_lbl = QLabel(format_sharpness_label(DEFAULT_PRESENT_SHARPNESS))
+        self.set_sharpness_slider_lbl = self.set_sharpness_lbl
+        self.set_sharpness.valueChanged.connect(
+            lambda v: self.set_sharpness_lbl.setText(format_sharpness_label(v))
+        )
+        sharp_row.addWidget(self.set_sharpness, 1)
+        sharp_row.addWidget(self.set_sharpness_lbl)
+        self._set_sharpness_row = sharp_row
+        gform.addRow("FSR 1 sharpness", sharp_row)
+
+        self.set_game_upscaler = QComboBox()
+        for value, label in GAME_UPSCALERS:
+            self.set_game_upscaler.addItem(label, value)
+        self.set_game_upscaler.setToolTip(GAME_UPSCALE_TOOLTIP)
+        self.set_game_upscaler.currentIndexChanged.connect(self._sync_upscaler_controls)
+        gform.addRow("Game's upscaler", self.set_game_upscaler)
+
+        gsharp_row = QHBoxLayout()
+        self.set_game_sharpness = QSlider(Qt.Orientation.Horizontal)
+        self.set_game_sharpness.setRange(0, 200)
+        self.set_game_sharpness.setSingleStep(5)
+        self.set_game_sharpness.setTickInterval(25)
+        self.set_game_sharpness.setToolTip(
+            "Game FSR 1 RCAS sharpening in stops: 0 is strongest, 0.25 is AMD's default; larger values soften sharpening."
+        )
+        self.set_game_sharpness_lbl = QLabel(format_sharpness_label(DEFAULT_GAME_SHARPNESS))
+        self.set_game_sharpness.valueChanged.connect(
+            lambda v: self.set_game_sharpness_lbl.setText(format_sharpness_label(v))
+        )
+        gsharp_row.addWidget(self.set_game_sharpness, 1)
+        gsharp_row.addWidget(self.set_game_sharpness_lbl)
+        self._set_game_sharpness_row = gsharp_row
+        gform.addRow("Game FSR 1 sharpness", gsharp_row)
+
         self.set_fullscreen = QCheckBox("Start games in fullscreen (DM_FULLSCREEN=1)")
         self.set_hdr = QCheckBox("HDR PQ output (DM_HDR=on)")
         self.set_mute = QCheckBox("Mute audio (DM_AUDIO_MUTE=1)")
@@ -2037,11 +2248,39 @@ class MainWindow(QMainWindow):
         self._sync_settings_ui()
         return page
 
+    def _sync_upscaler_controls(self, _index: int = 0) -> None:
+        if not hasattr(self, "set_sharpness"):
+            return
+        fsr = self.set_upscaler.currentData() == "fsr1"
+        self.set_sharpness.setEnabled(fsr)
+        if hasattr(self, "_set_sharpness_row"):
+            self._set_sharpness_row.setEnabled(fsr)
+        if hasattr(self, "set_game_sharpness"):
+            gfsr = self.set_game_upscaler.currentData() == "fsr1"
+            self.set_game_sharpness.setEnabled(gfsr)
+            if hasattr(self, "_set_game_sharpness_row"):
+                self._set_game_sharpness_row.setEnabled(gfsr)
+
     def _sync_settings_ui(self) -> None:
         d = self.cfg.data
         idx = self.set_fps.findData(d.get("fps_mode", "60"))
         self.set_fps.setCurrentIndex(idx if idx >= 0 else 0)
         self.set_scale.setValue(int(d.get("render_scale", 100)))
+        uidx = self.set_upscaler.findData(d.get("present_upscale", "off"))
+        self.set_upscaler.setCurrentIndex(uidx if uidx >= 0 else 0)
+        try:
+            sharpness = int(d.get("present_sharpness", DEFAULT_PRESENT_SHARPNESS))
+        except (TypeError, ValueError):
+            sharpness = DEFAULT_PRESENT_SHARPNESS
+        self.set_sharpness.setValue(max(0, min(200, sharpness)))
+        guidx = self.set_game_upscaler.findData(d.get("game_upscaler", "game"))
+        self.set_game_upscaler.setCurrentIndex(guidx if guidx >= 0 else 0)
+        try:
+            game_sharpness = int(d.get("game_sharpness", DEFAULT_GAME_SHARPNESS))
+        except (TypeError, ValueError):
+            game_sharpness = DEFAULT_GAME_SHARPNESS
+        self.set_game_sharpness.setValue(max(0, min(200, game_sharpness)))
+        self._sync_upscaler_controls()
         self.set_fullscreen.setChecked(bool(d.get("fullscreen", False)))
         self.set_hdr.setChecked(bool(d.get("hdr", False)))
         self.set_mute.setChecked(bool(d.get("audio_mute", False)))
@@ -2071,6 +2310,10 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         self.cfg.data["fps_mode"] = self.set_fps.currentData()
         self.cfg.data["render_scale"] = self.set_scale.value()
+        self.cfg.data["present_upscale"] = self.set_upscaler.currentData()
+        self.cfg.data["present_sharpness"] = self.set_sharpness.value()
+        self.cfg.data["game_upscaler"] = self.set_game_upscaler.currentData()
+        self.cfg.data["game_sharpness"] = self.set_game_sharpness.value()
         self.cfg.data["fullscreen"] = self.set_fullscreen.isChecked()
         self.cfg.data["hdr"] = self.set_hdr.isChecked()
         self.cfg.data["audio_mute"] = self.set_mute.isChecked()
@@ -2290,6 +2533,25 @@ def run_self_test(repo_root: Path) -> int:
         assert env.get("DM_FPS_HOLD") == "off"
         assert env.get("DM_RENDER_SCALE") == "0.85"
 
+        cfg2.data["present_upscale"] = "fsr1"
+        cfg2.data["present_sharpness"] = 50
+        cfg2.data["game_upscaler"] = "linear"
+        env = cfg2.build_launch_env()
+        assert env.get("DM_PRESENT_UPSCALE") == "fsr1"
+        assert env.get("DM_PRESENT_SHARPNESS") == "0.50"
+        assert env.get("DM_UPSCALER") == "linear"
+        assert "DM_UPSCALER_SHARPNESS" not in env
+        cfg2.data["game_upscaler"] = "fsr1"
+        cfg2.data["game_sharpness"] = 75
+        env = cfg2.build_launch_env()
+        assert env.get("DM_UPSCALER") == "fsr1"
+        assert env.get("DM_UPSCALER_SHARPNESS") == "0.75"
+        cfg2.data["present_upscale"] = "off"
+        cfg2.data["present_sharpness"] = DEFAULT_PRESENT_SHARPNESS
+        cfg2.data["game_upscaler"] = "game"
+        cfg2.data["game_sharpness"] = DEFAULT_GAME_SHARPNESS
+        cfg2.save()
+
         cmd = build_compile_command(repo_root, "/tmp/fake_nsp", keys="/tmp/prod.keys", jobs=4)
         assert "build_asahi_from_nsp.py" in cmd[2]
         assert "-k" in cmd and "--jobs" in cmd
@@ -2299,6 +2561,37 @@ def run_self_test(repo_root: Path) -> int:
         win = MainWindow(repo_root, cfg2)
         assert win.stack.count() == 4
         assert len(win.nav_buttons) == 4
+        # Global settings page: upscaler and FSR 1 sharpness save and forward.
+        win.set_upscaler.setCurrentIndex(win.set_upscaler.findData("fsr1"))
+        assert win.set_sharpness.isEnabled()
+        win.set_sharpness.setValue(50)
+        win._save_settings()
+        assert cfg2.data["present_upscale"] == "fsr1"
+        assert cfg2.data["present_sharpness"] == 50
+        genv = cfg2.build_launch_env()
+        assert genv.get("DM_PRESENT_UPSCALE") == "fsr1"
+        assert genv.get("DM_PRESENT_SHARPNESS") == "0.50"
+        win.set_upscaler.setCurrentIndex(win.set_upscaler.findData("off"))
+        assert not win.set_sharpness.isEnabled()
+        win.set_sharpness.setValue(DEFAULT_PRESENT_SHARPNESS)
+        win._save_settings()
+        assert "DM_PRESENT_UPSCALE" not in cfg2.build_launch_env()
+        # Game's upscaler (NDSR network replacement) and its FSR 1 sharpness.
+        win.set_game_upscaler.setCurrentIndex(win.set_game_upscaler.findData("fsr1"))
+        assert win.set_game_sharpness.isEnabled()
+        win.set_game_sharpness.setValue(75)
+        win._save_settings()
+        assert cfg2.data["game_upscaler"] == "fsr1"
+        assert cfg2.data["game_sharpness"] == 75
+        genv = cfg2.build_launch_env()
+        assert genv.get("DM_UPSCALER") == "fsr1"
+        assert genv.get("DM_UPSCALER_SHARPNESS") == "0.75"
+        win.set_game_upscaler.setCurrentIndex(win.set_game_upscaler.findData("game"))
+        assert not win.set_game_sharpness.isEnabled()
+        win.set_game_sharpness.setValue(DEFAULT_GAME_SHARPNESS)
+        win._save_settings()
+        genv = cfg2.build_launch_env()
+        assert "DM_UPSCALER" not in genv and "DM_UPSCALER_SHARPNESS" not in genv
         # Profile-only games are hidden until "Show profiles" is toggled.
         win.show_profiles.setChecked(True)
         assert len(win.cover_cards) == len(win._visible_games)
@@ -2314,10 +2607,23 @@ def run_self_test(repo_root: Path) -> int:
         )
         dlg = GameSettingsDialog(sample, cfg2, win)
         dlg._apply_preset("30", 75)
+        assert not dlg.sharpness_slider.isEnabled()
+        assert not dlg.game_sharpness_slider.isEnabled()
+        uidx = dlg.upscaler_combo.findData("fsr1")
+        dlg.upscaler_combo.setCurrentIndex(uidx)
+        dlg.sharpness_slider.setValue(50)
+        assert dlg.sharpness_slider.isEnabled()
+        dlg.game_upscaler_combo.setCurrentIndex(dlg.game_upscaler_combo.findData("fsr1"))
+        assert dlg.game_sharpness_slider.isEnabled()
+        dlg.game_sharpness_slider.setValue(75)
         dlg._save_and_accept()
         botw_env = cfg2.build_launch_env("01007EF00011E000")
         other_env = cfg2.build_launch_env("010015100B514000")
         assert botw_env.get("DM_FPS_TARGET") == "30" and botw_env.get("DM_RENDER_SCALE") == "0.75"
+        assert botw_env.get("DM_PRESENT_UPSCALE") == "fsr1" and botw_env.get("DM_PRESENT_SHARPNESS") == "0.50"
+        assert botw_env.get("DM_UPSCALER") == "fsr1" and botw_env.get("DM_UPSCALER_SHARPNESS") == "0.75"
+        assert "DM_PRESENT_UPSCALE" not in other_env
+        assert "DM_UPSCALER" not in other_env and "DM_UPSCALER_SHARPNESS" not in other_env
         assert other_env.get("DM_FPS_HOLD") == "off" and other_env.get("DM_RENDER_SCALE") == "0.85"
         win.close()
     print("nxnative_gui self-test: OK")

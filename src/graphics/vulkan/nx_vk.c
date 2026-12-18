@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -61,6 +62,7 @@ static void version_str(uint32_t v, char *out, size_t n) {
 
 static void osd_swap_teardown(NxVk *vk);
 static void osd_destroy(NxVk *vk);
+static void fx_teardown(NxVk *vk);
 
 int nx_vk_init(NxVk *vk, const NxVkConfig *cfg) {
     memset(vk, 0, sizeof *vk);
@@ -1151,6 +1153,7 @@ static int swap_create(NxVk *vk, int prefer_unorm) {
 // window pixels, or apply a linear exposure adjustment. Clear the swapchain
 // image black outside the letterbox rectangle.
 static void expo_teardown(NxVk *vk) {
+    fx_teardown(vk);
     if (vk->expo_pipe) vkDestroyPipeline(vk->device, vk->expo_pipe, NULL);
     if (vk->expo_layout) vkDestroyPipelineLayout(vk->device, vk->expo_layout, NULL);
     if (vk->expo_rp) vkDestroyRenderPass(vk->device, vk->expo_rp, NULL);
@@ -1231,7 +1234,7 @@ static int expo_setup(NxVk *vk) {
         ok = vkCreateDescriptorSetLayout(dev, &dsl, NULL, &setl) == VK_SUCCESS;
         if (ok) vk->expo_set_layout = setl;
         if (ok) {
-            VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 40};
+            VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48};
             VkPipelineLayoutCreateInfo pli = {0};
             pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
             pli.setLayoutCount = 1; pli.pSetLayouts = &setl;
@@ -1335,6 +1338,302 @@ static int expo_setup(NxVk *vk) {
 
 void nx_vk_set_present_exposure(NxVk *vk, float exposure) {
     if (vk) vk->present_exposure = exposure;
+}
+
+// ---------------------------------------------------------------- present upscalers
+// The presented picture is scaled with a spatial filter chosen by
+// DM_PRESENT_UPSCALE: standard (bilinear blit, default), nearest, bicubic
+// (Catmull-Rom in nine bilinear reads, clamped to the source crop) or fsr1
+// (AMD FidelityFX Super Resolution 1: EASU into a per-slot intermediate image,
+// then RCAS with DM_PRESENT_SHARPNESS stops). Bicubic and FSR 1 only run when
+// the picture is enlarged; exposure, HDR, non-8-bit and encoded-view cases
+// that cannot use the shader fall back to the existing blit/exposure present.
+// The env variables are live (read at every present).
+enum { PF_STANDARD, PF_NEAREST, PF_BICUBIC, PF_FSR1 };
+static const char *const g_pf_name[] = {"standard", "nearest", "bicubic", "fsr1"};
+
+static int present_upscale_filter(float *sharpness_out) {
+    const char *e = nx_env("DM_PRESENT_UPSCALE");
+    int f = PF_STANDARD;
+    static char warned_bad[32];
+    if (e && *e) {
+        if (!strcasecmp(e, "off") || !strcasecmp(e, "standard") || !strcasecmp(e, "bilinear") || !strcasecmp(e, "linear") || !strcmp(e, "0")) f = PF_STANDARD;
+        else if (!strcasecmp(e, "nearest") || !strcasecmp(e, "point") || !strcmp(e, "1")) f = PF_NEAREST;
+        else if (!strcasecmp(e, "bicubic") || !strcasecmp(e, "catmull-rom") || !strcasecmp(e, "catmullrom") || !strcmp(e, "2")) f = PF_BICUBIC;
+        else if (!strcasecmp(e, "fsr1") || !strcasecmp(e, "fsr") || !strcasecmp(e, "amd-fsr1") || !strcasecmp(e, "amd_fsr1") || !strcmp(e, "3")) f = PF_FSR1;
+        else {
+            if (strncmp(warned_bad, e, sizeof warned_bad - 1)) {
+                snprintf(warned_bad, sizeof warned_bad, "%s", e);
+                if (!strcasecmp(e, "metalfx")) NX_LOGW("present upscaler: MetalFX is not available on Honeykrisp; using standard scaling");
+                else NX_LOGW("present upscaler: %s is not off/standard, nearest, bicubic or fsr1; using standard scaling", e);
+            }
+            f = PF_STANDARD;
+        }
+    }
+    float sharp = 0.25f;
+    const char *s = nx_env("DM_PRESENT_SHARPNESS");
+    if (s && *s) {
+        char *end = NULL;
+        float v = strtof(s, &end);
+        if (end != s && isfinite(v)) sharp = v;
+        else NX_LOGW("present sharpness: %s is not a number; using 0.25 stops", s);
+    }
+    if (sharp < 0.0f) sharp = 0.0f;
+    if (sharp > 2.0f) sharp = 2.0f;
+    if (sharpness_out) *sharpness_out = sharp;
+    static int logged = -1;
+    if (logged != f) {
+        logged = f;
+        if (f == PF_FSR1) NX_LOGI("present upscaler: fsr1 (EASU + RCAS, sharpness %.2f stops)", sharp);
+        else NX_LOGI("present upscaler: %s", g_pf_name[f]);
+    }
+    return f;
+}
+
+static uint32_t fx_float_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return u;
+}
+
+static void fx_slot_clear(NxVk *vk, NxVkPresentSlot *slot) {
+    if (!vk || !vk->device || !slot) return;
+    if (slot->up_mid_fb) vkDestroyFramebuffer(vk->device, slot->up_mid_fb, NULL);
+    if (slot->up_mid_view) vkDestroyImageView(vk->device, slot->up_mid_view, NULL);
+    if (slot->up_mid) nx_vk_destroy_image(vk, slot->up_mid, slot->up_mid_mem);
+    if (slot->up_src_view) vkDestroyImageView(vk->device, slot->up_src_view, NULL);
+    slot->up_mid_fb = VK_NULL_HANDLE;
+    slot->up_mid_view = VK_NULL_HANDLE;
+    slot->up_mid = VK_NULL_HANDLE;
+    slot->up_mid_mem = VK_NULL_HANDLE;
+    slot->up_src_view = VK_NULL_HANDLE;
+    slot->up_mid_w = slot->up_mid_h = 0;
+}
+
+static void fx_teardown(NxVk *vk) {
+    if (!vk) return;
+    if (vk->device) {
+        if (vk->fx_bic_pipe) vkDestroyPipeline(vk->device, vk->fx_bic_pipe, NULL);
+        if (vk->fx_easu_pipe) vkDestroyPipeline(vk->device, vk->fx_easu_pipe, NULL);
+        if (vk->fx_rcas_pipe) vkDestroyPipeline(vk->device, vk->fx_rcas_pipe, NULL);
+        if (vk->fx_mid_rp) vkDestroyRenderPass(vk->device, vk->fx_mid_rp, NULL);
+        if (vk->fx_pool) vkDestroyDescriptorPool(vk->device, vk->fx_pool, NULL);
+        if (vk->fx_layout) vkDestroyPipelineLayout(vk->device, vk->fx_layout, NULL);
+        if (vk->fx_set_layout) vkDestroyDescriptorSetLayout(vk->device, vk->fx_set_layout, NULL);
+        for (size_t i = 0; i < sizeof vk->present_slots / sizeof *vk->present_slots; i++)
+            fx_slot_clear(vk, &vk->present_slots[i]);
+    }
+    vk->fx_bic_pipe = vk->fx_easu_pipe = vk->fx_rcas_pipe = VK_NULL_HANDLE;
+    vk->fx_mid_rp = VK_NULL_HANDLE;
+    vk->fx_pool = VK_NULL_HANDLE;
+    vk->fx_layout = VK_NULL_HANDLE;
+    vk->fx_set_layout = VK_NULL_HANDLE;
+    memset(vk->fx_sets, 0, sizeof vk->fx_sets);
+    vk->fx_ready = 0;
+    vk->fx_swapchain = VK_NULL_HANDLE;
+    vk->fx_format = VK_FORMAT_UNDEFINED;
+}
+
+static int fx_make_pipeline(NxVk *vk, const uint32_t *frag, size_t frag_size, VkRenderPass rp, VkPipeline *out) {
+    *out = VK_NULL_HANDLE;
+    VkShaderModule vs = nx_vk_shader_module(vk, kPresentExposureVertSpv, sizeof kPresentExposureVertSpv);
+    VkShaderModule fs = nx_vk_shader_module(vk, frag, frag_size);
+    int ok = vs && fs;
+    if (ok) {
+        VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = vs; stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fs; stages[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1; vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba = {0};
+        cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1; cb.pAttachments = &cba;
+        VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dy.dynamicStateCount = 2; dy.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo gpi = {0};
+        gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpi.stageCount = 2; gpi.pStages = stages;
+        gpi.pVertexInputState = &vi; gpi.pInputAssemblyState = &ia;
+        gpi.pViewportState = &vp; gpi.pRasterizationState = &rs;
+        gpi.pMultisampleState = &ms; gpi.pColorBlendState = &cb;
+        gpi.pDynamicState = &dy;
+        gpi.layout = vk->fx_layout;
+        gpi.renderPass = rp;
+        gpi.subpass = 0;
+        if (vkCreateGraphicsPipelines(vk->device, vk->pipeline_cache, 1, &gpi, NULL, out) != VK_SUCCESS) *out = VK_NULL_HANDLE;
+    }
+    if (vs) vkDestroyShaderModule(vk->device, vs, NULL);
+    if (fs) vkDestroyShaderModule(vk->device, fs, NULL);
+    return *out ? 0 : -1;
+}
+
+static int fx_setup(NxVk *vk) {
+    if (vk->fx_ready && vk->fx_swapchain == vk->swapchain && vk->fx_format == vk->swap_format) return 0;
+    if (vk->fx_swapchain || vk->fx_format || vk->fx_ready) fx_teardown(vk);
+    if (expo_setup(vk) != 0) return -1;
+    VkDevice dev = vk->device;
+    VkResult r;
+    VkDescriptorSetLayoutBinding bind = {0};
+    bind.binding = 0;
+    bind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bind.descriptorCount = 1;
+    bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo dsl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dsl.bindingCount = 1; dsl.pBindings = &bind;
+    r = vkCreateDescriptorSetLayout(dev, &dsl, NULL, &vk->fx_set_layout);
+    if (r != VK_SUCCESS) goto fail;
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1; pli.pSetLayouts = &vk->fx_set_layout;
+    pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
+    r = vkCreatePipelineLayout(dev, &pli, NULL, &vk->fx_layout);
+    if (r != VK_SUCCESS) goto fail;
+    VkDescriptorPoolSize psz = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8};
+    VkDescriptorPoolCreateInfo pool = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool.maxSets = 8; pool.poolSizeCount = 1; pool.pPoolSizes = &psz;
+    r = vkCreateDescriptorPool(dev, &pool, NULL, &vk->fx_pool);
+    if (r != VK_SUCCESS) goto fail;
+    VkDescriptorSet sets[8];
+    for (int i = 0; i < 8; i++) sets[i] = VK_NULL_HANDLE;
+    VkDescriptorSetLayout layouts[8];
+    for (int i = 0; i < 8; i++) layouts[i] = vk->fx_set_layout;
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = vk->fx_pool;
+    ai.descriptorSetCount = 8;
+    ai.pSetLayouts = layouts;
+    r = vkAllocateDescriptorSets(dev, &ai, sets);
+    if (r != VK_SUCCESS) goto fail;
+    for (int s = 0; s < 4; s++) {
+        vk->fx_sets[s][0] = sets[2 * s];
+        vk->fx_sets[s][1] = sets[2 * s + 1];
+    }
+    VkAttachmentDescription att = {0};
+    att.format = VK_FORMAT_R8G8B8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub = {0};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &cref;
+    VkSubpassDependency deps[2] = {
+        {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_DEPENDENCY_BY_REGION_BIT},
+        {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT},
+    };
+    VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rpi.attachmentCount = 1; rpi.pAttachments = &att;
+    rpi.subpassCount = 1; rpi.pSubpasses = &sub;
+    rpi.dependencyCount = 2; rpi.pDependencies = deps;
+    r = vkCreateRenderPass(dev, &rpi, NULL, &vk->fx_mid_rp);
+    if (r != VK_SUCCESS) goto fail;
+    if (fx_make_pipeline(vk, kPresentBicubicFragSpv, sizeof kPresentBicubicFragSpv, vk->expo_rp, &vk->fx_bic_pipe) != 0 ||
+        fx_make_pipeline(vk, kPresentFsrEasuFragSpv, sizeof kPresentFsrEasuFragSpv, vk->fx_mid_rp, &vk->fx_easu_pipe) != 0 ||
+        fx_make_pipeline(vk, kPresentFsrRcasFragSpv, sizeof kPresentFsrRcasFragSpv, vk->expo_rp, &vk->fx_rcas_pipe) != 0)
+        goto fail;
+    vk->fx_ready = 1;
+    vk->fx_swapchain = vk->swapchain;
+    vk->fx_format = vk->swap_format;
+    return 0;
+fail:
+    NX_LOGW("present upscaler setup failed; using standard scaling");
+    fx_teardown(vk);
+    return -1;
+}
+
+static int fx_prepare_mid(NxVk *vk, NxVkPresentSlot *slot, uint32_t w, uint32_t h) {
+    if (slot->up_mid && slot->up_mid_view && slot->up_mid_fb && slot->up_mid_w == w && slot->up_mid_h == h) return 1;
+    if (slot->up_mid_fb) { vkDestroyFramebuffer(vk->device, slot->up_mid_fb, NULL); slot->up_mid_fb = VK_NULL_HANDLE; }
+    if (slot->up_mid_view) { vkDestroyImageView(vk->device, slot->up_mid_view, NULL); slot->up_mid_view = VK_NULL_HANDLE; }
+    if (slot->up_mid) { nx_vk_destroy_image(vk, slot->up_mid, slot->up_mid_mem); slot->up_mid = VK_NULL_HANDLE; slot->up_mid_mem = VK_NULL_HANDLE; }
+    slot->up_mid_w = slot->up_mid_h = 0;
+    if (nx_vk_create_image(vk, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, (VkExtent3D){w, h, 1}, 1, 1, 1,
+                           VK_IMAGE_TILING_OPTIMAL, 0,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                           VK_IMAGE_LAYOUT_UNDEFINED, &slot->up_mid, &slot->up_mid_mem) != 0)
+        return 0;
+    VkImageViewCreateInfo vinfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vinfo.image = slot->up_mid;
+    vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vinfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vinfo.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(vk->device, &vinfo, NULL, &slot->up_mid_view) != VK_SUCCESS) goto fail;
+    VkFramebufferCreateInfo fbi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fbi.renderPass = vk->fx_mid_rp;
+    fbi.attachmentCount = 1; fbi.pAttachments = &slot->up_mid_view;
+    fbi.width = w; fbi.height = h; fbi.layers = 1;
+    if (vkCreateFramebuffer(vk->device, &fbi, NULL, &slot->up_mid_fb) != VK_SUCCESS) goto fail;
+    slot->up_mid_w = w;
+    slot->up_mid_h = h;
+    return 1;
+fail:
+    fx_slot_clear(vk, slot);
+    return 0;
+}
+
+static int fx_prepare_src_view(NxVk *vk, NxVkPresentSlot *slot, VkImage src, VkFormat src_format, VkFormat view_format) {
+    if (slot->up_src_view) { vkDestroyImageView(vk->device, slot->up_src_view, NULL); slot->up_src_view = VK_NULL_HANDLE; }
+    VkImageViewUsageCreateInfo usage = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImageViewCreateInfo vinfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vinfo.image = src;
+    vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vinfo.format = view_format;
+    vinfo.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (view_format != src_format) vinfo.pNext = &usage;
+    if (vkCreateImageView(vk->device, &vinfo, NULL, &slot->up_src_view) != VK_SUCCESS) {
+        slot->up_src_view = VK_NULL_HANDLE;
+        return -1;
+    }
+    return 0;
+}
+
+static void fx_update_set(NxVk *vk, VkDescriptorSet set, VkImageView view) {
+    VkDescriptorImageInfo di = {vk->expo_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &di;
+    vkUpdateDescriptorSets(vk->device, 1, &w, 0, NULL);
+}
+
+static void fx_draw_swap(NxVk *vk, VkCommandBuffer cb, uint32_t index, VkPipeline pipe,
+                         VkDescriptorSet set, const uint32_t pc[16], int32_t dx, int32_t dy, int32_t dw, int32_t dh) {
+    VkClearValue clear = {{{0.0f, 0.0f, 0.0f, 1.0f}}};
+    VkRenderPassBeginInfo rpb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rpb.renderPass = vk->expo_rp;
+    rpb.framebuffer = vk->expo_fbs[index];
+    rpb.renderArea = (VkRect2D){{0, 0}, vk->swap_extent};
+    rpb.clearValueCount = 1;
+    rpb.pClearValues = &clear;
+    vkCmdBeginRenderPass(cb, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp = {(float)dx, (float)dy, (float)dw, (float)dh, 0.0f, 1.0f};
+    VkRect2D sc = {{dx, dy}, {(uint32_t)dw, (uint32_t)dh}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->fx_layout, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, vk->fx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64, pc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cb);
 }
 
 // ---------------------------------------------------------------- stats overlay (OSD)
@@ -1926,6 +2225,7 @@ static int present_slot_prepare(NxVk *vk, NxVkPresentSlot *slot) {
         return -1;
     slot->ticket = 0;
     if (slot->expo_view) { vkDestroyImageView(vk->device, slot->expo_view, NULL); slot->expo_view = VK_NULL_HANDLE; }
+    if (slot->up_src_view) { vkDestroyImageView(vk->device, slot->up_src_view, NULL); slot->up_src_view = VK_NULL_HANDLE; }
     VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkCommandBufferAllocateInfo ai = {
@@ -2007,6 +2307,8 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
     if (dw > (int32_t)vk->swap_extent.width) dw = (int32_t)vk->swap_extent.width;
     if (dh > (int32_t)vk->swap_extent.height) dh = (int32_t)vk->swap_extent.height;
     int32_t dx = ((int32_t)vk->swap_extent.width - dw) / 2, dy = ((int32_t)vk->swap_extent.height - dh) / 2;
+    float present_sharpness = 0.25f;
+    int present_filter = present_upscale_filter(&present_sharpness);
     VkCommandBuffer cb = slot->commands;
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -2025,8 +2327,133 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
     if (preserve_encoded && (needs_view || adjust_exposure))
         view_format = dst_encodes || adjust_exposure ? src_srgb : present_unorm_format(src_srgb);
     int encode_output = preserve_encoded && adjust_exposure && !dst_encodes;
-    int use_expo = (needs_view || adjust_exposure) && expo_setup(vk) == 0;
+    // Present upscalers: bicubic (Catmull-Rom) and FSR 1 (EASU + RCAS) use
+    // their own fragment shaders into the swapchain framebuffers; nearest uses
+    // the existing blit/exposure path with point sampling. Bicubic and FSR 1
+    // require an enlargement, an 8-bit 2D source and target, sRGB colorspace
+    // and no exposure adjustment; otherwise the existing path handles it.
+    int fx_eligible = (present_filter == PF_BICUBIC || present_filter == PF_FSR1) &&
+                      (dw > (int32_t)sw || dh > (int32_t)sh) &&
+                      src_srgb != VK_FORMAT_UNDEFINED && dst_srgb != VK_FORMAT_UNDEFINED &&
+                      vk->swap_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+                      vk->present_exposure == 1.0f;
+    int use_fx = 0;
+    int fx_linearize = 0;
+    if (fx_eligible && fx_setup(vk) == 0) {
+        VkFormat fx_src_view_format = preserve_encoded ? present_unorm_format(src_srgb) : src_format;
+        fx_linearize = preserve_encoded && dst_encodes;
+        int enc_ok = preserve_encoded || (src_decodes == dst_encodes);
+        if (enc_ok && fx_prepare_src_view(vk, slot, src, src_format, fx_src_view_format) == 0 &&
+            (present_filter != PF_FSR1 || fx_prepare_mid(vk, slot, (uint32_t)dw, (uint32_t)dh))) {
+            size_t sfx = (size_t)(slot - vk->present_slots);
+            fx_update_set(vk, vk->fx_sets[sfx][0], slot->up_src_view);
+            if (present_filter == PF_FSR1) fx_update_set(vk, vk->fx_sets[sfx][1], slot->up_mid_view);
+            use_fx = 1;
+        }
+    }
+    int use_expo = !use_fx && (needs_view || adjust_exposure) && expo_setup(vk) == 0;
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (use_fx) {
+        size_t sfx = (size_t)(slot - vk->present_slots);
+        VkImageMemoryBarrier sb = {0};
+        sb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        sb.oldLayout = src_layout;
+        sb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        sb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        sb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        sb.image = src;
+        sb.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        sb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        sb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &sb);
+        if (present_filter == PF_FSR1) {
+            // EASU: crop (sx, sy, sw x sh) of the source image -> dw x dh intermediate.
+            float fx = (float)sw / (float)dw, fy = (float)sh / (float)dh;
+            float con[16] = {
+                fx, fy, 0.5f * fx - 0.5f + (float)sx, 0.5f * fy - 0.5f + (float)sy,
+                1.0f / (float)width, 1.0f / (float)height, 1.0f / (float)width, -1.0f / (float)height,
+                -1.0f / (float)width, 2.0f / (float)height, 1.0f / (float)width, 2.0f / (float)height,
+                0.0f, 4.0f / (float)height, 0.0f, 0.0f,
+            };
+            if (flip_y) {
+                con[1] = -fy;
+                con[3] = (float)sy + (float)sh - 0.5f * fy - 0.5f;
+            }
+            uint32_t pc[20];
+            for (int k = 0; k < 16; k++) pc[k] = fx_float_bits(con[k]);
+            float crop[4] = {(float)sx, (float)sy, (float)sw, (float)sh};
+            memcpy(&pc[16], crop, sizeof crop);
+            VkRenderPassBeginInfo rpb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rpb.renderPass = vk->fx_mid_rp;
+            rpb.framebuffer = slot->up_mid_fb;
+            rpb.renderArea = (VkRect2D){{0, 0}, {(uint32_t)dw, (uint32_t)dh}};
+            rpb.clearValueCount = 0;
+            rpb.pClearValues = NULL;
+            vkCmdBeginRenderPass(cb, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+            VkViewport vp = {0.0f, 0.0f, (float)dw, (float)dh, 0.0f, 1.0f};
+            VkRect2D sc = {{0, 0}, {(uint32_t)dw, (uint32_t)dh}};
+            vkCmdSetViewport(cb, 0, 1, &vp);
+            vkCmdSetScissor(cb, 0, 1, &sc);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->fx_easu_pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->fx_layout, 0, 1, &vk->fx_sets[sfx][0], 0, NULL);
+            vkCmdPushConstants(cb, vk->fx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80, pc);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
+            VkImageMemoryBarrier mb = {0};
+            mb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            mb.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            mb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            mb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            mb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            mb.image = slot->up_mid;
+            mb.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &mb);
+            if (src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                VkImageMemoryBarrier rb = sb;
+                rb.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                rb.newLayout = src_layout;
+                rb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                rb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &rb);
+            }
+            uint32_t rpc[16];
+            memset(rpc, 0, sizeof rpc);
+            rpc[0] = fx_float_bits(exp2f(-present_sharpness));
+            float dst[4] = {(float)dx, (float)dy, (float)dw, (float)dh};
+            float flags[4] = {(float)fx_linearize, 0.0f, 0.0f, 0.0f};
+            memcpy(&rpc[4], dst, sizeof dst);
+            memcpy(&rpc[8], flags, sizeof flags);
+            fx_draw_swap(vk, cb, index, vk->fx_rcas_pipe, vk->fx_sets[sfx][1], rpc, dx, dy, dw, dh);
+        } else {
+            // Bicubic: map the destination rectangle to the source crop. A
+            // lower-left window texture flips the normalized V endpoints.
+            float u0 = (float)sx / (float)width, u1 = (float)(sx + sw) / (float)width;
+            float v0 = (float)sy / (float)height, v1 = (float)(sy + sh) / (float)height;
+            if (flip_y) { float tmp = v0; v0 = v1; v1 = tmp; }
+            uint32_t pc[16];
+            memset(pc, 0, sizeof pc);
+            float src_rect[4] = {u0, v0, u1, v1};
+            float dst[4] = {(float)dx, (float)dy, (float)dw, (float)dh};
+            float crop[4] = {(float)sx, (float)sy, (float)sw, (float)sh};
+            float flags[4] = {(float)fx_linearize, 0.0f, 0.0f, 0.0f};
+            memcpy(&pc[0], src_rect, sizeof src_rect);
+            memcpy(&pc[4], dst, sizeof dst);
+            memcpy(&pc[8], crop, sizeof crop);
+            memcpy(&pc[12], flags, sizeof flags);
+            fx_draw_swap(vk, cb, index, vk->fx_bic_pipe, vk->fx_sets[sfx][0], pc, dx, dy, dw, dh);
+            if (src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                VkImageMemoryBarrier rb = sb;
+                rb.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                rb.newLayout = src_layout;
+                rb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                rb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &rb);
+            }
+        }
+        wait_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    } else {
     if (use_expo) {
         size_t slot_idx = (size_t)(slot - vk->present_slots);
         if (!slot->expo_view) {
@@ -2082,10 +2509,11 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->expo_layout, 0, 1, &vk->expo_sets[(size_t)(slot - vk->present_slots)], 0, NULL);
         float va = (float)sy / (float)height, vb = (float)(sy + sh) / (float)height;
         if (flip_y) { float tmp = va; va = vb; vb = tmp; }
-        float pc[10] = {(float)sx / (float)width, va, (float)(sx + sw) / (float)width, vb,
+        float pc[12] = {(float)sx / (float)width, va, (float)(sx + sw) / (float)width, vb,
                        (float)dx / (float)vk->swap_extent.width, (float)dy / (float)vk->swap_extent.height,
                        (float)(dx + dw) / (float)vk->swap_extent.width, (float)(dy + dh) / (float)vk->swap_extent.height,
-                       vk->present_exposure, (float)encode_output};
+                       vk->present_exposure, (float)encode_output,
+                       present_filter == PF_NEAREST ? 1.0f : 0.0f, 0.0f};
         vkCmdPushConstants(cb, vk->expo_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
         vkCmdDraw(cb, 3, 1, 0, 0);
         vkCmdEndRenderPass(cb);
@@ -2136,7 +2564,8 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
     region.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.dstOffsets[0] = (VkOffset3D){dx, flip_y ? dy + dh : dy, 0};
     region.dstOffsets[1] = (VkOffset3D){dx + dw, flip_y ? dy : dy + dh, 1};
-    vkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk->swap_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+    vkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk->swap_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+                   present_filter == PF_NEAREST ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     VkImageMemoryBarrier pb = db;
     pb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     pb.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -2150,6 +2579,7 @@ int nx_vk_present_image(NxVk *vk, VkImage src, VkFormat src_format, VkImageLayou
         rb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         rb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &rb);
+    }
     }
     }
     osd_record_draw(vk, cb, index);
